@@ -1756,7 +1756,34 @@ local panel: BlockDef<any> = {
 					end
 				end
 			end
-			for _, m in list do
+			local ordered_list: { bots.BotMeta } = {}
+			local lead_count = 0
+			for _, bm in list do
+				if bm.role == "统筹" then
+					lead_count += 1
+					table.insert(ordered_list, bm)
+				end
+			end
+			local team_count = #list - lead_count
+			for _, bm in list do
+				if bm.role ~= "统筹" then
+					table.insert(ordered_list, bm)
+				end
+			end
+			local divider_inserted = false
+			for _, m in ordered_list do
+				local is_lead = m.role == "统筹"
+				if not is_lead and lead_count > 0 and not divider_inserted then
+					divider_inserted = true
+					table.insert(rows, ui.el("div", { key = "lead-divider", class = "tb-lead-div" }, {
+						ui.el("span", { class = "tb-lead-div-line" }),
+						ui.el("span", {
+							class = "tb-lead-div-text",
+							text = "团队成员 · " .. tostring(team_count),
+						}),
+						ui.el("span", { class = "tb-lead-div-line" }),
+					}))
+				end
 				local is_sel = m.name == s.sel
 				local is_exp = m.name == s.expanded and not s.multi_mode
 				local is_checked = s.multi[m.name] == true
@@ -1784,7 +1811,7 @@ local panel: BlockDef<any> = {
 						st_lbl = st_lbl .. "×" .. tostring(#entries)
 					end
 					meta_tag = ui.el("span", { class = "tb-row-age " .. st_cls, text = st_lbl })
-				elseif m.role then
+				elseif not is_lead and m.role then
 					meta_tag = ui.el("span", { class = "tb-row-age", text = m.role })
 				end
 
@@ -1796,11 +1823,17 @@ local panel: BlockDef<any> = {
 					}))
 				end
 				table.insert(row_kids, render_avatar_wrap(s, m, live_entry, docked_in_stack[m.name] == true))
+				local top_kids: { any } = {
+					ui.el("span", { class = "tb-row-name", text = m.name }),
+				}
+				if is_lead then
+					table.insert(top_kids, ui.el("span", { class = "tb-lead-badge", text = "统筹" }))
+				end
+				if meta_tag then
+					table.insert(top_kids, meta_tag)
+				end
 				table.insert(row_kids, ui.el("div", { class = "tb-row-info" }, {
-					ui.el("div", { class = "tb-row-top" }, {
-						ui.el("span", { class = "tb-row-name", text = m.name }),
-						meta_tag,
-					}),
+					ui.el("div", { class = "tb-row-top" }, top_kids),
 					ui.el("span", { class = "tb-row-sub", text = sub }),
 				}))
 				if not s.multi_mode then
@@ -1825,6 +1858,7 @@ local panel: BlockDef<any> = {
 				local row_sel = is_sel and not has_active_sess
 				local st_now = if live_entry then live_entry.state else nil
 				local row_cls = "tb-row"
+					.. (if is_lead then " lead" else "")
 					.. (if row_sel then " sel" else "")
 					.. (if st_now == "working" then " running" elseif st_now == "waiting_input" then " waiting" else "")
 					.. (if is_dispatching then " dispatching" else "")
@@ -1847,7 +1881,7 @@ local panel: BlockDef<any> = {
 				end
 				table.insert(rows, ui.el("div", {
 					key = "botw:" .. m.name,
-					class = "tb-bot" .. (if is_sel then " sel" else ""),
+					class = "tb-bot" .. (if is_lead then " lead" else "") .. (if is_sel then " sel" else ""),
 				}, wrap_kids))
 			end
 		end

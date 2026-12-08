@@ -171,6 +171,42 @@
 			transparent 100%
 		);
 	}
+	.tb-bot.lead > .tb-row.lead:not(.sel) {
+		background: var(--l1);
+		box-shadow: inset 0 0 0 1px rgb(from var(--accent) r g b / 22%);
+	}
+	.tb-row.lead .tb-row-name {
+		font-weight: 600;
+	}
+	.tb-lead-badge {
+		flex: none;
+		padding: 1px 6px;
+		border-radius: 5px;
+		font-size: 10px;
+		font-weight: 600;
+		line-height: 1.3;
+		color: var(--accent-ink);
+		background: rgb(from var(--accent) r g b / 16%);
+		white-space: nowrap;
+	}
+	.tb-lead-div {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 6px 8px 4px;
+	}
+	.tb-lead-div-line {
+		flex: 1 1 auto;
+		height: 1px;
+		background: var(--l2);
+	}
+	.tb-lead-div-text {
+		flex: none;
+		font-size: 10.5px;
+		color: var(--t3);
+		font-variant-numeric: tabular-nums;
+		white-space: nowrap;
+	}
 	.tb-fold-btn {
 		flex: none;
 		width: 18px;
