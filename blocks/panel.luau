@@ -75,8 +75,27 @@ local function avatar_node(s: any, meta: bots.BotMeta, size: string): any
 	return ui.node("avatar", props)
 end
 
-local function read_live_by_bot(): { [string]: { any } }
-	local ok, snap = pcall(tern.kv.get, "live_snapshot")
+local function session_key(sid: number?): string
+	return if sid ~= nil then "s-" .. tostring(math.floor(sid)) else "default"
+end
+
+local function kv_for_session(base: string, sid: number?): string
+	return base .. ":" .. session_key(sid)
+end
+
+local function read_tern_session_id(s: any): number?
+	local ok, map = pcall(tern.kv.get, "panel_sessions")
+	if ok and type(map) == "table" then
+		local sid = map[tostring(s.cx.pane)]
+		if type(sid) == "number" then
+			return math.floor(sid)
+		end
+	end
+	return nil
+end
+
+local function read_live_by_bot(tsid: number?): { [string]: { any } }
+	local ok, snap = pcall(tern.kv.get, kv_for_session("live_snapshot", tsid))
 	local by_bot: { [string]: { any } } = {}
 	if ok and type(snap) == "table" then
 		for _, e in snap do
@@ -91,25 +110,28 @@ end
 
 local HISTORY_LIMIT = 30
 
-local function read_live_sids(): { [string]: boolean }
-	local ok, raw = pcall(tern.kv.get, "live_sids")
+local function open_sids_for_live(live_by_bot: { [string]: { any } }): { [string]: boolean }
 	local out: { [string]: boolean } = {}
-	if ok and type(raw) == "table" then
-		for _, v in raw do
-			if type(v) == "string" then
-				out[v] = true
+	for _, entries in live_by_bot do
+		for _, e in entries do
+			if type(e.sid) == "string" and e.sid ~= "" then
+				out[e.sid] = true
 			end
 		end
 	end
 	return out
 end
 
--- Cached per selected bot; reload_bots() drops the cache so the list stays fresh.
+-- Cached per selected bot and Tern session; reload_bots() drops the cache so the list stays fresh.
 local function history_for(s: any, name: string): ({ any }, number)
+	local tsid = s.tern_session_id
+	if tsid == nil then
+		return {}, 0
+	end
 	local h = s.hist
-	if h == nil or h.bot ~= name then
-		local list, total = bots.list_sessions(name, HISTORY_LIMIT)
-		h = { bot = name, list = list, total = total }
+	if h == nil or h.bot ~= name or h.tsid ~= tsid then
+		local list, total = bots.list_sessions(name, HISTORY_LIMIT, tsid)
+		h = { bot = name, tsid = tsid, list = list, total = total }
 		s.hist = h
 		bots.load_session_heads(list, function()
 			if s.alive then
@@ -120,19 +142,18 @@ local function history_for(s: any, name: string): ({ any }, number)
 	return h.list, h.total
 end
 
-local function read_focused_cwd(): string?
-	local ok, cwd = pcall(tern.kv.get, "focused_cwd")
+local function read_focused_cwd(tsid: number?): string?
+	local ok, cwd = pcall(tern.kv.get, kv_for_session("focused_cwd", tsid))
 	if ok and type(cwd) == "string" and cwd ~= "" then
 		return cwd
 	end
 	return nil
 end
 
-local function read_last_failure(): { [string]: any }?
-	local ok, raw = pcall(tern.kv.get, "last_failure")
+local function read_last_failure(tsid: number?): { [string]: any }?
+	local ok, raw = pcall(tern.kv.get, kv_for_session("last_failure", tsid))
 	return if ok and bots.is_recent_failure(raw) then raw else nil
 end
-
 local function folder_tail(path: string?): string
 	if not path or path == "" then
 		return ""
@@ -241,11 +262,12 @@ end
 
 local function reload_bots(s: any)
 	s.hist = nil
+	s.tern_session_id = read_tern_session_id(s)
 	s.bots = bots.list()
 	apply_bot_order(s.bots)
-	s.live = read_live_by_bot()
-	s.focused_cwd = read_focused_cwd()
-	s.last_failure = read_last_failure()
+	s.live = read_live_by_bot(s.tern_session_id)
+	s.focused_cwd = read_focused_cwd(s.tern_session_id)
+	s.last_failure = read_last_failure(s.tern_session_id)
 	local blobs: { [string]: string } = {}
 	for _, m in s.bots do
 		local b = avatars.load_blob(s.cx, m)
@@ -1270,12 +1292,17 @@ local panel: BlockDef<any> = {
 				end
 				s.tick_n += 1
 				if not s.dialog and not s.confirm then
+					local next_tsid = read_tern_session_id(s)
+					if next_tsid ~= s.tern_session_id then
+						s.tern_session_id = next_tsid
+						s.hist = nil
+					end
 					if s.tick_n % 6 == 0 then
 						reload_bots(s)
 					else
-						s.live = read_live_by_bot()
-						s.focused_cwd = read_focused_cwd()
-						s.last_failure = read_last_failure()
+						s.live = read_live_by_bot(s.tern_session_id)
+						s.focused_cwd = read_focused_cwd(s.tern_session_id)
+						s.last_failure = read_last_failure(s.tern_session_id)
 					end
 					s.cx:render()
 				end
@@ -1496,7 +1523,7 @@ local panel: BlockDef<any> = {
 			end
 
 			local hist, hist_total = history_for(s, cur.name)
-			local open_sids = read_live_sids()
+			local open_sids = open_sids_for_live(s.live)
 			local shown = 0
 			for _, rec in hist do
 				if not open_sids[rec.id] then
@@ -1906,14 +1933,13 @@ local panel: BlockDef<any> = {
 			s.multi[val] = if s.multi[val] then nil else true
 			s.sel = val
 		elseif act == "diagnose" and val then
-			if val == bots.watcher_bot() and read_last_failure() then
+			if val == bots.watcher_bot() and read_last_failure(s.tern_session_id) then
 				dispatch_window(s, { op = "diagnose", bot = val }, ev.window)
 				s.last_failure = nil
 			end
 		elseif act == "dismiss-fail" then
-			pcall(tern.kv.set, "last_failure", nil)
+			pcall(tern.kv.set, kv_for_session("last_failure", s.tern_session_id), nil)
 			s.last_failure = nil
-		elseif act == "new" and not s.dialog then
 			open_new_dialog(s)
 		elseif act == "select" and val then
 			s.sel = val
@@ -1954,7 +1980,7 @@ local panel: BlockDef<any> = {
 				end
 			end
 			if rec and s.sel then
-				dispatch_window(s, { op = "resume", bot = s.sel, sid = rec.id, cwd = rec.cwd }, ev.window)
+				dispatch_window(s, { op = "resume", bot = s.sel, sid = rec.id, cwd = rec.cwd, agent = rec.agent }, ev.window)
 				s.hist = nil
 			end
 		elseif act == "focus-pane" and val then
@@ -1974,7 +2000,7 @@ local panel: BlockDef<any> = {
 					dispatch_window(s, { op = "stop_pane", pane = p }, ev.window)
 					tern.timer(250, function()
 						if s.alive then
-							s.live = read_live_by_bot()
+							s.live = read_live_by_bot(s.tern_session_id)
 							s.cx:render()
 						end
 					end)

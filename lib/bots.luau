@@ -728,11 +728,15 @@ local function prompt_text(name: string, skill_dir: string?): string
 	return prompt
 end
 
-function bots.sessions_dir(name: string): string
-	return bots.dir(name) .. "/sessions"
+function bots.sessions_dir(name: string, tern_session_id: number?): string
+	local base = bots.dir(name) .. "/sessions"
+	if tern_session_id ~= nil then
+		return base .. "/s-" .. tostring(math.floor(tern_session_id))
+	end
+	return base
 end
 
--- Lowercase UUID (v7-shaped) for `omp --session-id`.
+-- Lowercase UUID (v7-shaped) for `omp --session-id` / `pi --session-id`.
 function bots.new_session_id(): string
 	local function hex(n: number): string
 		local t = {}
@@ -746,6 +750,7 @@ end
 
 export type SessionRec = {
 	id: string,
+	agent: string,
 	title: string,
 	ts: number?, -- unix seconds (UTC instant the session was created)
 	cwd: string?,
@@ -764,42 +769,71 @@ local function parse_stamp(stamp: string): number?
 	return local_t + offset
 end
 
--- Newest-first sessions stored under ~/bots/<name>/sessions (omp --session-dir).
--- Titles/cwd are filled by bots.load_session_heads (files can be many MB).
-function bots.list_sessions(name: string, limit: number): ({ SessionRec }, number)
-	local dir = bots.sessions_dir(name)
-	local out: { SessionRec } = {}
+local function collect_session_files(dir: string, agent: string, files: { { file: string, path: string, agent: string } })
 	if not tern.fs.exists(dir) then
-		return out, 0
+		return
 	end
 	local ok, entries = pcall(tern.fs.list, dir)
 	if not ok or type(entries) ~= "table" then
-		return out, 0
+		return
 	end
-	local files: { string } = {}
 	for _, f in entries do
 		if string.match(f, "^%d%d%d%d%-.-_[%w%-]+%.jsonl$") then
-			table.insert(files, f)
+			table.insert(files, { file = f, path = dir .. "/" .. f, agent = agent })
 		end
 	end
+end
+
+-- Newest-first sessions stored under ~/bots/<name>/sessions/s-<tern_session_id>/{omp|pi}
+-- (plus legacy top-level files when tern_session_id == nil).
+-- Titles/cwd are filled by bots.load_session_heads (files can be many MB).
+function bots.list_sessions(name: string, limit: number, tern_session_id: number?): ({ SessionRec }, number)
+	local files: { { file: string, path: string, agent: string } } = {}
+	if tern_session_id ~= nil then
+		local sdir = bots.sessions_dir(name, tern_session_id)
+		collect_session_files(sdir, "omp", files)
+		collect_session_files(sdir .. "/pi", "pi", files)
+	else
+		collect_session_files(bots.sessions_dir(name, nil), "omp", files)
+	end
 	table.sort(files, function(a, b)
-		return a > b
+		return a.file > b.file
 	end)
+	local out: { SessionRec } = {}
 	for i = 1, math.min(limit, #files) do
-		local f = files[i]
-		local stamp, id = string.match(f, "^(.-)_([%w%-]+)%.jsonl$")
-		local rec: SessionRec = { id = id, title = "", ts = parse_stamp(stamp), cwd = nil, path = dir .. "/" .. f }
+		local item = files[i]
+		local stamp, id = string.match(item.file, "^(.-)_([%w%-]+)%.jsonl$")
+		local rec: SessionRec = { id = id, agent = item.agent, title = "", ts = parse_stamp(stamp), cwd = nil, path = item.path }
 		table.insert(out, rec)
 	end
 	return out, #files
 end
 
--- Fills title/cwd from each file's first two lines via one `head` process, then calls done().
+local function extract_pi_title(t: { [string]: any }): string?
+	if t.type == "session_info" and type(t.name) == "string" and t.name ~= "" then
+		return t.name
+	end
+	if t.type == "message" and type(t.message) == "table" and t.message.role == "user" then
+		local content = t.message.content
+		if type(content) == "string" and content ~= "" then
+			return string.gsub(string.sub(content, 1, 80), "%s+", " ")
+		elseif type(content) == "table" then
+			for _, part in content do
+				if type(part) == "table" and part.type == "text" and type(part.text) == "string" and part.text ~= "" then
+					return string.gsub(string.sub(part.text, 1, 80), "%s+", " ")
+				end
+			end
+		end
+	end
+	return nil
+end
+
+-- Fills title/cwd from each file's first lines via one `head` process, then calls done().
 function bots.load_session_heads(recs: { SessionRec }, done: () -> ())
 	if #recs == 0 then
 		return
 	end
-	local argv = { "sh", "-c", 'for f in "$@"; do printf "@@%s\\n" "$f"; head -n 2 "$f"; done', "sh" }
+	local argv = { "sh", "-c", 'for f in "$@"; do printf "@@%s\\n" "$f"; head -n 8 "$f"; done', "sh" }
 	for _, r in recs do
 		table.insert(argv, r.path)
 	end
@@ -819,10 +853,21 @@ function bots.load_session_heads(recs: { SessionRec }, done: () -> ())
 				line_no += 1
 				local ok, t = pcall(tern.json.decode, line)
 				if ok and type(t) == "table" then
-					if line_no == 1 and type(t.title) == "string" then
-						cur.title = t.title
-					elseif line_no == 2 and type(t.cwd) == "string" then
-						cur.cwd = t.cwd
+					if cur.agent == "pi" then
+						if t.type == "session" and type(t.cwd) == "string" then
+							cur.cwd = t.cwd
+						elseif cur.title == "" then
+							local pt = extract_pi_title(t)
+							if pt then
+								cur.title = pt
+							end
+						end
+					else
+						if line_no == 1 and type(t.title) == "string" then
+							cur.title = t.title
+						elseif line_no == 2 and type(t.cwd) == "string" then
+							cur.cwd = t.cwd
+						end
 					end
 				end
 			end
@@ -831,10 +876,10 @@ function bots.load_session_heads(recs: { SessionRec }, done: () -> ())
 	end)
 end
 
--- The sidebar's saved history is OMP; other agents retain their native history.
-function bots.build_command(name: string, sid: string?, prompt: string?, reply_file: string?): (string, string?, string)
+-- Saved sidebar history supports both OMP and Pi, scoped per Tern session id when supplied.
+function bots.build_command(name: string, sid: string?, prompt: string?, reply_file: string?, tern_session_id: number?, resume_agent: string?): (string, string?, string)
 	local json = bots.read_json(name)
-	local agent = if sid then "omp" else agent_for(json)
+	local agent = if sid then (resume_agent or "omp") else agent_for(json)
 	local cmd = if agent == "omp" then "omp" else "tern acp " .. agent
 	local skill_dir = bots.skills_dir(name)
 	local tracked_sid: string? = nil
@@ -842,20 +887,33 @@ function bots.build_command(name: string, sid: string?, prompt: string?, reply_f
 		local prompt_file = bots.dir(name) .. "/.prompt.md"
 		tern.fs.write(prompt_file, prompt_text(name, nil))
 		cmd ..= " --append-system-prompt " .. bots.shq(prompt_file)
-		local sessions = bots.sessions_dir(name)
+		local sessions = bots.sessions_dir(name, tern_session_id)
 		tern.fs.mkdir(sessions)
 		tracked_sid = sid or bots.new_session_id()
 		cmd ..= " --session-dir " .. bots.shq(sessions) .. " --session-id " .. bots.shq(tracked_sid :: string)
 		if skill_dir then cmd ..= " --skill " .. bots.shq(skill_dir) end
 	elseif agent == "pi" then
-		-- pi-acp spawns Pi through this wrapper, which installs the Bot's system prompt.
+		-- pi-acp spawns Pi through this wrapper, which installs the Bot's system prompt and session dir.
 		local prompt_file = bots.dir(name) .. "/.prompt.md"
 		tern.fs.write(prompt_file, prompt_text(name, nil))
+		local pi_sessions = bots.sessions_dir(name, tern_session_id) .. "/pi"
+		tern.fs.mkdir(pi_sessions)
+		tracked_sid = sid or bots.new_session_id()
 		cmd = "PI_ACP_PI_COMMAND=" .. bots.shq(tern.plugin.dir .. "/lib/pi-bot.sh")
-			.. " TERN_BOT_PROMPT_FILE=" .. bots.shq(prompt_file) .. " " .. cmd
+			.. " TERN_BOT_PROMPT_FILE=" .. bots.shq(prompt_file)
+			.. " TERN_BOT_SESSION_DIR=" .. bots.shq(pi_sessions)
+			.. " PI_ACP_SESSION_DIR=" .. bots.shq(pi_sessions)
+			.. " " .. cmd
+		if sid then
+			cmd ..= " --resume " .. bots.shq(sid)
+		else
+			cmd = "TERN_BOT_SESSION_ID=" .. bots.shq(tracked_sid :: string) .. " " .. cmd
+		end
 		if skill_dir then cmd = "TERN_BOT_SKILL_DIR=" .. bots.shq(skill_dir) .. " " .. cmd end
 		if reply_file then cmd = "TERN_BOT_REPLY_FILE=" .. bots.shq(reply_file) .. " " .. cmd end
-		cmd ..= " --prompt " .. bots.shq(if prompt and prompt ~= "" then prompt else "你好")
+		if not sid or (prompt and prompt ~= "") then
+			cmd ..= " --prompt " .. bots.shq(if prompt and prompt ~= "" then prompt else "你好")
+		end
 	else
 		local context = prompt_text(name, skill_dir)
 		local request = if prompt and prompt ~= "" then prompt else "你好"
