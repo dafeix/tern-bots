@@ -45,13 +45,13 @@ local function btn(label: string, act: string?, opts: { variant: string?, size: 
 		table.insert(kids, ui.node("icon", { name = o.icon }))
 	end
 	if label ~= "" then
-		table.insert(kids, ui.el("span", { text = label }))
+		table.insert(kids, ui.el("span", { class = "tb-btn-label", text = label }))
 	end
 	return ui.el("button", {
 		key = o.key,
 		class = cls,
 		title = o.title or label,
-		aria = if label == "" then o.title else nil,
+		aria = o.title,
 		actions = if act and not o.disabled then { click = act } else nil,
 	}, kids)
 end
@@ -135,6 +135,23 @@ local function state_badge(state: string): (string, string)
 		return "在线", "ok"
 	end
 	return "已退出", ""
+end
+
+local function bot_actions(m: bots.BotMeta, live_entry: any?): { any }
+	local items: { any } = {}
+	if live_entry then
+		table.insert(items, { id = "focus-pane=" .. tostring(live_entry.pane), label = "切到活跃会话", icon = "eye" })
+	end
+	table.insert(items, { id = "chat-here=" .. m.name, label = "在当前目录对话", icon = "folder" })
+	table.insert(items, { id = "chat-split=" .. m.name, label = "右侧分屏对话", icon = "split" })
+	table.insert(items, { id = "chat=" .. m.name, label = "在 Bot 目录对话", icon = "terminal" })
+	table.insert(items, { id = "avatar=" .. m.name, label = "设置头像…", icon = "user" })
+	table.insert(items, { id = "soul=" .. m.name, label = "编辑人设…", icon = "pen" })
+	table.insert(items, { id = "mem=" .. m.name, label = "记忆库 & 整理…", icon = "doc" })
+	table.insert(items, { id = "skills=" .. m.name, label = "专属技能…", icon = "wand" })
+	table.insert(items, { id = "settings=" .. m.name, label = "模型与联动…", icon = "sliders" })
+	table.insert(items, { id = "delete=" .. m.name, label = "删除…", icon = "trash", danger = true })
+	return items
 end
 
 local function reload_bots(s: any)
@@ -984,17 +1001,19 @@ local panel: BlockDef<any> = {
 		end
 
 		local header = ui.el("div", { key = "nav", class = "tb-nav" }, {
-			ui.node("icon", { name = "sparkle" }),
-			ui.el("span", { class = "tb-title", text = "Bots" }),
-			ui.el("span", { class = "tb-count", text = tostring(#s.bots) }),
-			btn(if narrow then "" else (if multi_count > 0 then "群发(" .. tostring(multi_count) .. ")" else "群发"), "multi-mode", {
-				variant = if s.multi_mode or multi_count > 0 then "primary" else "ghost",
+			ui.el("div", { class = "tb-heading" }, {
+				ui.node("icon", { name = "sparkle" }),
+				ui.el("span", { class = "tb-title", text = "Bots" }),
+				ui.el("span", { class = "tb-count", text = tostring(#s.bots) }),
+			}),
+			btn(if narrow and multi_count == 0 then "" elseif multi_count > 0 then tostring(multi_count) else "群发", "multi-mode", {
+				variant = if s.multi_mode then "on" else "ghost",
 				size = "sm",
 				icon = "users",
 				title = "多选群发模式",
 			}),
 			btn("", "refresh", { variant = "ghost", size = "sm", icon = "redo", title = "刷新" }),
-			btn(if narrow then "" else "新建", "new", { variant = "primary", size = "sm", icon = "plus", title = "新建 Bot" }),
+			btn(if narrow then "" else "新建", "new", { size = "sm", icon = "plus", title = "新建 Bot" }),
 		})
 
 		local search_box = ui.node("input", {
@@ -1002,7 +1021,7 @@ local panel: BlockDef<any> = {
 			icon = "search",
 			text = s.query.text,
 			cursor = tf.utf16(s.query),
-			placeholder = "过滤 bot…",
+			placeholder = "搜索 Bot…",
 			clearable = true,
 		})
 
@@ -1033,11 +1052,12 @@ local panel: BlockDef<any> = {
 			table.insert(rows, ui.el("div", { key = "empty", class = "tb-empty" }, {
 				ui.node("icon", { name = "sparkle" }),
 				ui.el("span", {
-					text = if #s.bots == 0 then "还没有 bot" else "没有匹配的 bot",
+					class = "tb-empty-title",
+					text = if #s.bots == 0 then "还没有 Bot" else "没有匹配的 Bot",
 				}),
 				ui.el("span", {
 					class = "tb-note",
-					text = if #s.bots == 0 then "点右上角「新建」，创建翠花、嘎子等独立人设。" else "清空搜索关键词试试。",
+					text = if #s.bots == 0 then "创建一个有独立人设和记忆的 Bot。" else "换个关键词试试。",
 				}),
 				if #s.bots == 0 then btn("新建 Bot", "new", { variant = "primary", size = "sm", icon = "plus" }) else nil,
 			}))
@@ -1051,38 +1071,14 @@ local panel: BlockDef<any> = {
 					then live_entry.last_message
 					elseif m.about ~= "" then m.about
 					else "（未写人设）"
-				local top_kids: { any } = {
-					ui.el("span", { class = "tb-row-name", text = m.name }),
-				}
+				local status: any? = nil
 				if live_entry then
 					local st_lbl, st_cls = state_badge(live_entry.state)
 					if #entries > 1 then
 						st_lbl = st_lbl .. "×" .. tostring(#entries)
 					end
-					table.insert(top_kids, ui.el("span", { class = "tb-dot " .. live_entry.state }))
-					table.insert(top_kids, ui.el("span", { class = "tb-badge " .. st_cls, text = st_lbl }))
-				elseif m.memory_count > 0 then
-					table.insert(top_kids, ui.el("span", { class = "tb-badge", text = tostring(m.memory_count) .. " 记" }))
+					status = ui.el("span", { class = "tb-badge " .. st_cls, text = st_lbl })
 				end
-				if #m.skills > 0 then
-					table.insert(top_kids, ui.el("span", { class = "tb-badge", text = tostring(#m.skills) .. " 技" }))
-				end
-				if m.model then
-					table.insert(top_kids, ui.el("span", { class = "tb-badge", text = m.model }))
-				end
-				local menu: { any } = {}
-				if live_entry then
-					table.insert(menu, { id = "focus-pane=" .. tostring(live_entry.pane), label = "切到活跃会话", icon = "eye" })
-				end
-				table.insert(menu, { id = "chat-here=" .. m.name, label = "在当前目录对话", icon = "folder" })
-				table.insert(menu, { id = "chat-split=" .. m.name, label = "右侧分屏对话", icon = "split" })
-				table.insert(menu, { id = "chat=" .. m.name, label = "在 Bot 目录对话", icon = "terminal" })
-				table.insert(menu, { id = "avatar=" .. m.name, label = "设置头像…", icon = "user" })
-				table.insert(menu, { id = "soul=" .. m.name, label = "编辑人设…", icon = "pen" })
-				table.insert(menu, { id = "mem=" .. m.name, label = "记忆库 & 整理…", icon = "doc" })
-				table.insert(menu, { id = "skills=" .. m.name, label = "专属技能…", icon = "wand" })
-				table.insert(menu, { id = "settings=" .. m.name, label = "模型与联动…", icon = "sliders" })
-				table.insert(menu, { id = "delete=" .. m.name, label = "删除…", icon = "trash", danger = true })
 				local row_kids: { any } = {}
 				if s.multi_mode then
 					table.insert(row_kids, ui.el("span", {
@@ -1092,9 +1088,12 @@ local panel: BlockDef<any> = {
 				end
 				table.insert(row_kids, avatar_node(s, m, "md"))
 				table.insert(row_kids, ui.el("div", { class = "tb-row-info" }, {
-					ui.el("div", { class = "tb-row-top" }, top_kids),
+					ui.el("span", { class = "tb-row-name", text = m.name }),
 					ui.el("span", { class = "tb-row-sub", text = sub }),
 				}))
+				if status then
+					table.insert(row_kids, status)
+				end
 				table.insert(rows, ui.el("div", {
 					key = "bot:" .. m.name,
 					class = "tb-row" .. (if is_sel then " sel" else ""),
@@ -1102,18 +1101,22 @@ local panel: BlockDef<any> = {
 					actions = {
 						click = if s.multi_mode then "multi-tog=" .. m.name else "select=" .. m.name,
 						dblclick = if live_entry then "focus-pane=" .. tostring(live_entry.pane) else "chat=" .. m.name,
-						menu = menu,
+						menu = bot_actions(m, live_entry),
 					},
 				}, row_kids))
 			end
 		end
 
-		local main_kids: { any } = {
-			header,
-			search_box,
-			fail_banner,
-			ui.node("scroll", { key = "scroll", class = "tb-scroll", gap = "xs", grow = 1 }, rows),
-		}
+		local main_kids: { any } = { header, search_box }
+		if fail_banner then
+			table.insert(main_kids, fail_banner)
+		end
+		table.insert(main_kids, ui.node("scroll", {
+			key = "scroll",
+			role = "tern-bots.rows",
+			gap = "none",
+			grow = 1,
+		}, rows))
 
 		local dock: any? = nil
 		local cur = selected_bot(s)
@@ -1121,18 +1124,27 @@ local panel: BlockDef<any> = {
 			local entries = s.live[cur.name] or {}
 			local live_entry = best_live_entry(entries)
 			local cur_tail = folder_tail(s.focused_cwd)
-			local model_tag = if cur.model then cur.model .. (if cur.thinking then "/" .. cur.thinking else "") else nil
+			local meta_parts: { string } = {}
+			if cur.model then
+				table.insert(meta_parts, cur.model .. (if cur.thinking then "/" .. cur.thinking else ""))
+			end
+			if cur.memory_count > 0 then
+				table.insert(meta_parts, tostring(cur.memory_count) .. " 条记忆")
+			end
+			if #cur.skills > 0 then
+				table.insert(meta_parts, tostring(#cur.skills) .. " 项技能")
+			end
+			local dock_meta = table.concat(meta_parts, " · ")
 			local dock_sub = if live_entry and live_entry.last_message
 				then live_entry.last_message
 				elseif live_entry then (state_badge(live_entry.state) .. " · " .. folder_tail(live_entry.cwd))
-				elseif model_tag then model_tag .. (if cur.about ~= "" then " · " .. cur.about else "")
 				elseif cur.about ~= "" then cur.about
 				else "~/bots/" .. cur.name
 
 			local act_btns: { any } = {}
 			if s.focused_cwd and s.focused_cwd ~= bots.dir(cur.name) then
-				table.insert(act_btns, btn("在 " .. cur_tail, "chat-here=" .. cur.name, {
-					variant = if live_entry then nil else "primary",
+				table.insert(act_btns, btn("对话", "chat-here=" .. cur.name, {
+					variant = "primary",
 					size = "sm",
 					icon = "folder",
 					title = "在 " .. s.focused_cwd .. " 新标签页对话",
@@ -1142,10 +1154,9 @@ local panel: BlockDef<any> = {
 					icon = "split",
 					title = "在右侧分屏中启动对话",
 				}))
-				table.insert(act_btns, btn("Home", "chat=" .. cur.name, { size = "sm", icon = "terminal", title = "在 ~/bots/" .. cur.name .. " 启动" }))
 			else
 				table.insert(act_btns, btn("对话", "chat=" .. cur.name, {
-					variant = if live_entry then nil else "primary",
+					variant = "primary",
 					size = "sm",
 					icon = "play",
 				}))
@@ -1155,12 +1166,14 @@ local panel: BlockDef<any> = {
 					title = "在右侧分屏中启动对话",
 				}))
 			end
-			table.insert(act_btns, btn("头像", "avatar=" .. cur.name, { size = "sm", icon = "user" }))
-			table.insert(act_btns, btn("人设", "soul=" .. cur.name, { size = "sm", icon = "pen" }))
-			table.insert(act_btns, btn("记忆", "mem=" .. cur.name, { size = "sm", icon = "doc" }))
-			table.insert(act_btns, btn("技能", "skills=" .. cur.name, { size = "sm", icon = "wand" }))
-			table.insert(act_btns, btn("", "settings=" .. cur.name, { size = "sm", icon = "sliders", title = "模型与联动设置" }))
-			table.insert(act_btns, btn("", "delete=" .. cur.name, { variant = "danger", size = "sm", icon = "trash", title = "删除 Bot" }))
+			table.insert(act_btns, ui.node("menu", {
+				key = "bot-actions",
+				role = "tern-bots.actions",
+				title = "更多 Bot 操作",
+				align = "end",
+				size = "sm",
+				items = bot_actions(cur, live_entry),
+			}))
 
 			local ask_placeholder = if multi_count > 0
 				then "群发给已选的 " .. tostring(multi_count) .. " 个 Bot…"
@@ -1170,13 +1183,11 @@ local panel: BlockDef<any> = {
 
 			local dock_kids: { any } = {
 				ui.el("div", { class = "tb-dock-head" }, {
-					avatar_node(s, cur, "lg"),
+					avatar_node(s, cur, "md"),
 					ui.el("div", { class = "tb-row-info" }, {
-						ui.el("div", { class = "tb-row-top" }, {
-							ui.el("span", { class = "tb-row-name", text = cur.name }),
-							if model_tag then ui.el("span", { class = "tb-badge", text = model_tag }) else nil,
-						}),
+						ui.el("span", { class = "tb-row-name", text = cur.name }),
 						ui.el("span", { class = "tb-row-sub", text = dock_sub }),
+						if dock_meta ~= "" then ui.el("span", { class = "tb-dock-meta", text = dock_meta, title = dock_meta }) else nil,
 					}),
 				}),
 			}
@@ -1185,13 +1196,13 @@ local panel: BlockDef<any> = {
 				local live_rows: { any } = {}
 				for idx, le in entries do
 					if idx <= 3 then
-						local st_lbl, st_cls = state_badge(le.state)
+						local st_lbl = state_badge(le.state)
 						table.insert(live_rows, ui.el("div", { key = "live:" .. tostring(le.pane), class = "tb-live-row" }, {
 							ui.el("span", { class = "tb-dot " .. le.state }),
 							ui.el("span", { class = "tb-live-label", text = folder_tail(le.cwd) .. " · " .. st_lbl }),
-							btn("切过去", "focus-pane=" .. tostring(le.pane), { size = "sm", variant = if idx == 1 then "primary" else nil }),
-							if le.state == "working" then btn("", "interrupt-pane=" .. tostring(le.pane), { size = "sm", icon = "stop", title = "中断 (Ctrl-C)" }) else nil,
+							btn("切过去", "focus-pane=" .. tostring(le.pane), { size = "sm", variant = "ghost" }),
 							btn("", "stop-pane=" .. tostring(le.pane), { size = "sm", variant = "ghost", icon = "x", title = "关闭会话" }),
+							if le.state == "working" then btn("", "interrupt-pane=" .. tostring(le.pane), { size = "sm", icon = "stop", title = "中断 (Ctrl-C)" }) else nil,
 						}))
 					end
 				end
@@ -1205,7 +1216,7 @@ local panel: BlockDef<any> = {
 					cursor = tf.utf16(s.ask),
 					placeholder = ask_placeholder,
 				}),
-				btn("", "ask-send=" .. cur.name, { variant = "primary", size = "sm", icon = "play", title = "发送 (Enter)" }),
+				btn("", "ask-send=" .. cur.name, { icon = "play", title = "发送 (Enter)" }),
 			}))
 			table.insert(dock_kids, ui.el("div", { class = "tb-dock-actions" }, act_btns))
 
@@ -1538,6 +1549,13 @@ local panel: BlockDef<any> = {
 		end
 		local act = ev.act or ""
 		local val = if type(ev.value) == "string" then ev.value else nil
+		-- Native menu picks can carry the unsplit item ID instead of an action value.
+		if val == nil and is_field(ev.id, "bot-actions") then
+			local menu_act, menu_val = string.match(act, "^([^=]+)=(.+)$")
+			if menu_act then
+				act, val = menu_act, menu_val
+			end
+		end
 
 		if act == "clear" and ev.id == SEARCH_FIELD then
 			tf.set(s.query, "")
