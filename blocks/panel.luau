@@ -36,7 +36,7 @@ local function pane_alive(id: number): boolean
 	return false
 end
 
-local function btn(label: string, act: string?, opts: { variant: string?, size: string?, icon: string?, disabled: boolean?, title: string?, key: string? }?): any
+local function btn(label: string, act: string?, opts: { variant: string?, size: string?, icon: string?, disabled: boolean?, title: string?, key: string?, menu: { { id: string, label: string, icon: string? } }? }?): any
 	local o = opts or {}
 	local cls = "tb-btn"
 	if o.variant then cls ..= " " .. o.variant end
@@ -49,12 +49,16 @@ local function btn(label: string, act: string?, opts: { variant: string?, size: 
 	if label ~= "" then
 		table.insert(kids, ui.el("span", { class = "tb-btn-label", text = label }))
 	end
+	local actions: any = nil
+	if not o.disabled and (act or o.menu) then
+		actions = { click = act, menu = o.menu }
+	end
 	return ui.el("button", {
 		key = o.key,
 		class = cls,
 		title = o.title or label,
 		aria = o.title,
-		actions = if act and not o.disabled then { click = act } else nil,
+		actions = actions,
 	}, kids)
 end
 
@@ -150,6 +154,21 @@ local function read_focused_cwd(tsid: number?): string?
 	return nil
 end
 
+local function read_focused_pane(tsid: number?): number?
+	local ok, p = pcall(tern.kv.get, kv_for_session("focused_pane", tsid))
+	if ok and type(p) == "number" then
+		return p
+	end
+	return nil
+end
+
+local function read_window_nav(tsid: number?): { any }
+	local ok, raw = pcall(tern.kv.get, kv_for_session("window_nav", tsid))
+	if ok and type(raw) == "table" then
+		return raw
+	end
+	return {}
+end
 local function read_last_failure(tsid: number?): { [string]: any }?
 	local ok, raw = pcall(tern.kv.get, kv_for_session("last_failure", tsid))
 	return if ok and bots.is_recent_failure(raw) then raw else nil
@@ -189,28 +208,298 @@ local function state_badge(state: string): (string, string)
 	return "已退出", ""
 end
 
-local function bot_tools(s: any, m: bots.BotMeta): any
-	local here = s.focused_cwd ~= nil and s.focused_cwd ~= bots.dir(m.name)
-	local function tool(id: string, act: string, icon: string, title: string): any
-		return btn("", act .. "=" .. m.name, { key = "t:" .. id, variant = "ghost", size = "sm", icon = icon, title = title })
+local function render_avatar_wrap(s: any, m: bots.BotMeta, live_entry: any?, docked: boolean?): any
+	local st = if live_entry then live_entry.state else nil
+	local active_cls = if st == "working" then " working" elseif st == "waiting_input" then " waiting_input" else ""
+	local kids: { any } = { avatar_node(s, m, "md") }
+	if not docked then
+		table.insert(kids, ui.el("span", {
+			key = "da:" .. m.name,
+			motionKey = "disp-token:" .. m.name,
+			class = "tb-disp-anchor",
+		}, { avatar_node(s, m, "xs") }))
 	end
-	return ui.el("div", { key = "tools", class = "tb-tools" }, {
-		tool("chat", if here then "chat-here" else "chat", "play", "在右侧新建会话"),
-		tool("avatar", "avatar", "user", "设置头像…"),
-		tool("soul", "soul", "pen", "编辑人设…"),
-		tool("mem", "mem", "doc", "记忆库 & 整理…"),
-		tool("skills", "skills", "wand", "专属技能…"),
-		tool("settings", "settings", "sliders", "模型与联动…"),
-		tool("delete", "delete", "trash", "删除…"),
-	})
+	if live_entry then
+		table.insert(kids, ui.el("span", { class = "tb-av-dot " .. live_entry.state }))
+	end
+	return ui.el("div", { class = "tb-av-wrap" .. active_cls }, kids)
 end
 
+local function render_dispatch_stack(s: any, bots_by_name: { [string]: bots.BotMeta }, targets: { string }): any
+	local kids: { any } = {}
+	local shown = 0
+	for _, name in targets do
+		if shown >= 3 then
+			break
+		end
+		local tm = bots_by_name[name]
+		if tm then
+			shown += 1
+			local tle = best_live_entry(s.live[name] or {})
+			local tcls = if tle and tle.state == "waiting_input" then " waiting_input" else " working"
+			table.insert(kids, ui.el("span", {
+				key = "da:" .. name,
+				motionKey = "disp-token:" .. name,
+				class = "tb-disp-mini" .. tcls,
+				title = name,
+			}, { avatar_node(s, tm, "xs") }))
+		end
+	end
+	if #targets > shown then
+		table.insert(kids, ui.el("span", {
+			key = "da:more",
+			class = "tb-disp-more",
+			text = "+" .. tostring(#targets - shown),
+		}))
+	end
+	return ui.el("span", {
+		key = "disp-stack",
+		class = "tb-disp-stack",
+		title = "正在调度：" .. table.concat(targets, "、"),
+	}, kids)
+end
+
+local function render_bot_tree(s: any, m: bots.BotMeta, entries: { any }, titles: { [number]: string }, cur_tail: string, here: boolean): any
+	local kids: { any } = {}
+	local hist = history_for(s, m.name)
+	local open_sids = open_sids_for_live(s.live)
+	local hist_items: { any } = {}
+	for _, rec in hist do
+		if not open_sids[rec.id] and rec.has_msg ~= false then
+			table.insert(hist_items, rec)
+		end
+	end
+
+	for _, le in entries do
+		local st_lbl, st_cls = state_badge(le.state)
+		local cwd_tail = folder_tail(le.cwd)
+		local ttl = titles[le.pane]
+		if not ttl or ttl == "" then
+			ttl = cwd_tail
+		end
+		local sub = if ttl == cwd_tail then "" else cwd_tail
+		if le.last_message then
+			sub = if sub ~= "" then (sub .. " · " .. le.last_message) else le.last_message
+		end
+		local is_active = s.focused_pane ~= nil and s.focused_pane == le.pane
+		table.insert(kids, ui.el("div", {
+			key = "sess:" .. tostring(le.pane),
+			class = "tb-tree-row tb-sess" .. (if is_active then " sel" else ""),
+			title = ttl .. "\n" .. (le.cwd or ""),
+			actions = {
+				click = "focus-pane=" .. tostring(le.pane),
+				menu = {
+					if le.state == "working" then { id = "interrupt-pane=" .. tostring(le.pane), label = "中断 (Ctrl-C)", icon = "stop" } else nil,
+					{ id = "stop-pane=" .. tostring(le.pane), label = "关闭会话", icon = "x", danger = true },
+				},
+			},
+		}, {
+			ui.el("span", { class = "tb-dot " .. le.state }),
+			ui.el("div", { class = "tb-row-info" }, {
+				ui.el("span", { class = "tb-row-name", text = ttl }),
+				if sub ~= "" then ui.el("span", { class = "tb-row-sub", text = sub }) else nil,
+			}),
+			ui.el("span", { class = "tb-badge " .. st_cls, text = st_lbl }),
+			if le.state == "working" then btn("", "interrupt-pane=" .. tostring(le.pane), { size = "sm", variant = "ghost", icon = "stop", title = "中断 (Ctrl-C)", key = "int" }) else nil,
+			btn("", "stop-pane=" .. tostring(le.pane), { size = "sm", variant = "ghost", icon = "x", title = "关闭会话", key = "stop" }),
+		}))
+	end
+
+	local CAP = 4
+	local show_all = s.show_older[m.name] == true
+	local shown = if show_all or #hist_items <= CAP then hist_items else { table.unpack(hist_items, 1, CAP) }
+	for _, rec in shown do
+		local ttl = if rec.title ~= "" then rec.title else "未命名会话"
+		local when = if rec.ts then os.date("%m-%d %H:%M", rec.ts) else ""
+		local sub = when
+		if rec.cwd and rec.cwd ~= "" then
+			sub = sub .. " · " .. folder_tail(rec.cwd)
+		end
+		table.insert(kids, ui.el("div", {
+			key = "hist:" .. rec.id,
+			class = "tb-tree-row tb-sess tb-hist",
+			title = ttl .. "\n" .. (rec.cwd or "") .. "\n点击恢复此会话（右键可删除）",
+			actions = {
+				click = "resume-session=" .. rec.id,
+				menu = { { id = "del-session=" .. rec.id, label = "删除历史会话", icon = "trash", danger = true } },
+			},
+		}, {
+			ui.el("span", { class = "tb-dot" }),
+			ui.el("div", { class = "tb-row-info" }, {
+				ui.el("span", { class = "tb-row-name", text = ttl }),
+				ui.el("span", { class = "tb-row-sub", text = sub }),
+			}),
+			ui.el("span", { class = "tb-tree-age", text = when }),
+		}))
+	end
+	if #hist_items > CAP then
+		table.insert(kids, ui.el("button", {
+			key = "older:" .. m.name,
+			class = "tb-tree-more",
+			actions = { click = "toggle-older=" .. m.name },
+		}, {
+			ui.el("span", { text = if show_all then "收起历史" else "展开更早 " .. tostring(#hist_items - CAP) .. " 条" }),
+		}))
+	end
+
+	table.insert(kids, ui.el("div", { key = "tree-foot", class = "tb-tree-foot" }, {
+		btn("新会话", (if here then "chat-here=" else "chat=") .. m.name, {
+			size = "sm",
+			variant = "ghost",
+			icon = "plus",
+			title = if here then "在 " .. s.focused_cwd .. " 新建会话" else "在 Bot 目录新建会话",
+		}),
+	}))
+
+	return ui.el("div", { key = "tree:" .. m.name, class = "tb-tree" }, kids)
+end
+
+local function render_nav_pane_row(s: any, p: any, depth: number, is_last: boolean): any
+	local is_active = s.focused_pane ~= nil and s.focused_pane == p.pane
+	local cwd_tail = folder_tail(p.cwd)
+	local name = if type(p.title) == "string" and p.title ~= "" then p.title elseif cwd_tail ~= "" then cwd_tail else ("块 #" .. tostring(p.pane))
+	if type(p.bot) == "string" and p.bot ~= "" and not string.find(name, p.bot, 1, true) then
+		name = p.bot .. " · " .. name
+	end
+	local sub = if type(p.last_message) == "string" and p.last_message ~= "" then p.last_message elseif cwd_tail ~= "" and cwd_tail ~= name then cwd_tail else ""
+	local badge: any? = nil
+	if type(p.state) == "string" and p.state ~= "" then
+		local st_lbl, st_cls = state_badge(p.state)
+		badge = ui.el("span", { class = "tb-badge " .. st_cls, text = st_lbl })
+	end
+	local dot_cls = if type(p.state) == "string" and p.state ~= "" then ("tb-dot " .. p.state) else "tb-dot"
+	local row = ui.el("div", {
+		key = "navp:" .. tostring(p.pane),
+		class = "tb-tree-row tb-sess tb-wnav-pane" .. (if is_active then " sel" else ""),
+		title = name .. (if type(p.cwd) == "string" and p.cwd ~= "" then ("\n" .. p.cwd) else ""),
+		actions = {
+			click = "focus-pane=" .. tostring(p.pane),
+			menu = {
+				{ id = "focus-pane=" .. tostring(p.pane), label = "聚焦到此块", icon = "eye" },
+				{ id = "close-pane=" .. tostring(p.pane), label = "关闭此块", icon = "x", danger = true },
+			},
+		},
+	}, {
+		ui.el("span", { class = dot_cls }),
+		ui.el("div", { class = "tb-row-info" }, {
+			ui.el("span", { class = "tb-row-name", text = name }),
+			if sub ~= "" then ui.el("span", { class = "tb-row-sub", text = sub }) else nil,
+		}),
+		badge,
+		btn("", "close-pane=" .. tostring(p.pane), { size = "sm", variant = "ghost", icon = "x", title = "关闭此块", key = "close" }),
+	})
+	if depth == 0 then
+		return row
+	end
+	local flow_cls = if p.state == "working" then " flow" elseif p.state == "waiting_input" then " warn" else ""
+	local guides: { any } = {}
+	for i = 1, depth - 1 do
+		table.insert(guides, ui.el("span", { key = "g:" .. tostring(i), class = "tb-wnav-guide" }))
+	end
+	table.insert(guides, ui.el("span", {
+		key = "arm",
+		class = "tb-wnav-arm" .. (if is_last then " last" else "") .. flow_cls,
+	}, {
+		ui.el("span", { class = "tb-wnav-pulse" }),
+	}))
+	table.insert(guides, row)
+	return ui.el("div", { key = "navw:" .. tostring(p.pane), class = "tb-wnav-branch" }, guides)
+end
+
+local function render_window_nav(s: any): any?
+	local tabs = s.window_nav
+	if type(tabs) ~= "table" or #tabs == 0 then
+		return nil
+	end
+	local all_panes: { any } = {}
+	local by_id: { [number]: any } = {}
+	local tab_idx_by_tid: { [number]: number } = {}
+	local multi_tab = #tabs > 1
+	for idx, tab in tabs do
+		tab_idx_by_tid[tab.id] = idx
+		for _, p in tab.panes do
+			p._tab_id = tab.id
+			p._tab_title = tab.title
+			p._tab_active = tab.active
+			by_id[p.pane] = p
+			table.insert(all_panes, p)
+		end
+	end
+
+	local children_of: { [number]: { any } } = {}
+	local roots: { any } = {}
+	for _, p in all_panes do
+		local pid = if type(p.parent) == "number" then p.parent else nil
+		if pid and pid ~= p.pane and by_id[pid] then
+			children_of[pid] = children_of[pid] or {}
+			table.insert(children_of[pid], p)
+		else
+			table.insert(roots, p)
+		end
+	end
+
+	local rows: { any } = {}
+	local seen: { [number]: boolean } = {}
+	local function emit_subtree(p: any, depth: number, is_last: boolean)
+		if seen[p.pane] then return end
+		seen[p.pane] = true
+		table.insert(rows, render_nav_pane_row(s, p, depth, is_last))
+		local kids = children_of[p.pane]
+		if kids then
+			for i, k in kids do
+				emit_subtree(k, depth + 1, i == #kids)
+			end
+		end
+	end
+
+	local has_tree = next(children_of) ~= nil
+	if has_tree then
+		for _, r in roots do
+			emit_subtree(r, 0, true)
+		end
+	elseif multi_tab then
+		for idx, tab in tabs do
+			local tid = tab.id
+			local collapsed = s.nav_collapsed[tid] == true
+			local tlabel = "Tab " .. tostring(idx)
+			if type(tab.title) == "string" and tab.title ~= "" then
+				tlabel ..= " · " .. tab.title
+			end
+			table.insert(rows, ui.el("div", {
+				key = "navtab:" .. tostring(tid),
+				class = "tb-wnav-tab" .. (if tab.active then " active" else ""),
+				actions = { click = "toggle-nav-tab=" .. tostring(tid) },
+			}, {
+				ui.el("span", { class = "tb-wnav-chev", text = if collapsed then "▸" else "▾" }),
+				ui.el("span", { class = "tb-wnav-tlabel", text = tlabel }),
+				ui.el("span", { class = "tb-wnav-cnt", text = tostring(#tab.panes) }),
+			}))
+			if not collapsed then
+				for i, p in tab.panes do
+					emit_subtree(p, 0, i == #tab.panes)
+				end
+			end
+		end
+	else
+		for i, p in all_panes do
+			emit_subtree(p, 0, i == #all_panes)
+		end
+	end
+
+	if #rows == 0 then
+		return nil
+	end
+	return ui.el("div", { key = "wnav", class = "tb-wnav" }, {
+		ui.node("scroll", { key = "wnav-scroll", gap = "none" }, rows),
+	})
+end
 local function bot_actions(m: bots.BotMeta, live_entry: any?): { any }
 	local items: { any } = {}
 	if live_entry then
 		table.insert(items, { id = "focus-pane=" .. tostring(live_entry.pane), label = "切到活跃会话", icon = "eye" })
 	end
-	table.insert(items, { id = "chat-here=" .. m.name, label = "在当前目录对话", icon = "folder" })
+	table.insert(items, { id = "chat-here=" .. m.name, label = "新 Tab 对话（当前目录）", icon = "folder" })
+	table.insert(items, { id = "chat-split=" .. m.name, label = "在右侧分屏对话", icon = "layout" })
 	table.insert(items, { id = "chat=" .. m.name, label = "在 Bot 目录对话", icon = "terminal" })
 	table.insert(items, { id = "avatar=" .. m.name, label = "设置头像…", icon = "user" })
 	table.insert(items, { id = "soul=" .. m.name, label = "编辑人设…", icon = "pen" })
@@ -267,6 +556,8 @@ local function reload_bots(s: any)
 	apply_bot_order(s.bots)
 	s.live = read_live_by_bot(s.tern_session_id)
 	s.focused_cwd = read_focused_cwd(s.tern_session_id)
+	s.focused_pane = read_focused_pane(s.tern_session_id)
+	s.window_nav = read_window_nav(s.tern_session_id)
 	s.last_failure = read_last_failure(s.tern_session_id)
 	local blobs: { [string]: string } = {}
 	for _, m in s.bots do
@@ -1269,16 +1560,19 @@ local panel: BlockDef<any> = {
 			cols = cx.cols,
 			bots = {},
 			live = {},
+			window_nav = {},
+			nav_collapsed = {},
 			focused_cwd = nil,
+			focused_pane = nil,
 			last_failure = nil,
 			blobs = {},
 			sel = if type(saved) == "table" and type(saved.sel) == "string" then saved.sel else nil,
+			expanded = if type(saved) == "table" and type(saved.sel) == "string" then saved.sel else nil,
+			show_older = {},
 			multi_mode = false,
 			multi = {},
 			query = tf.new(""),
 			ask = tf.new(""),
-			focus = nil,
-			dialog = nil,
 			launch_seq = 0,
 			alive = true,
 			tick_n = 0,
@@ -1300,8 +1594,18 @@ local panel: BlockDef<any> = {
 					if s.tick_n % 6 == 0 then
 						reload_bots(s)
 					else
-						s.live = read_live_by_bot(s.tern_session_id)
+						local prev_live = s.live
+						local next_live = read_live_by_bot(s.tern_session_id)
+						local prev_n, next_n = 0, 0
+						for _, arr in prev_live do prev_n += #arr end
+						for _, arr in next_live do next_n += #arr end
+						if next_n < prev_n then
+							s.hist = nil
+						end
+						s.live = next_live
+						s.window_nav = read_window_nav(s.tern_session_id)
 						s.focused_cwd = read_focused_cwd(s.tern_session_id)
+						s.focused_pane = read_focused_pane(s.tern_session_id)
 						s.last_failure = read_last_failure(s.tern_session_id)
 					end
 					s.cx:render()
@@ -1341,24 +1645,33 @@ local panel: BlockDef<any> = {
 				ui.el("span", { class = "tb-title", text = "Bots" }),
 				ui.el("span", { class = "tb-count", text = tostring(#s.bots) }),
 			}),
-			btn(if narrow and multi_count == 0 then "" elseif multi_count > 0 then tostring(multi_count) else "群发", "multi-mode", {
+			btn("", "toggle-search", {
+				variant = if s.search_open then "on" else "ghost",
+				size = "sm",
+				icon = "search",
+				title = "搜索 Bot (/)",
+			}),
+			btn(if narrow and multi_count == 0 then "" elseif multi_count > 0 then tostring(multi_count) else "", "multi-mode", {
 				variant = if s.multi_mode then "on" else "ghost",
 				size = "sm",
 				icon = "users",
 				title = "多选群发模式",
 			}),
 			btn("", "refresh", { variant = "ghost", size = "sm", icon = "redo", title = "刷新" }),
-			btn(if narrow then "" else "新建", "new", { size = "sm", icon = "plus", title = "新建 Bot" }),
+			btn("", "new", { variant = "ghost", size = "sm", icon = "plus", title = "新建 Bot" }),
 		})
 
-		local search_box = ui.node("input", {
-			key = "search",
-			icon = "search",
-			text = s.query.text,
-			cursor = tf.utf16(s.query),
-			placeholder = "搜索 Bot…",
-			clearable = true,
-		})
+		local search_box: any? = nil
+		if s.search_open or s.query.text ~= "" then
+			search_box = ui.node("input", {
+				key = "search",
+				icon = "search",
+				text = s.query.text,
+				cursor = tf.utf16(s.query),
+				placeholder = "搜索 Bot…",
+				clearable = true,
+			})
+		end
 
 		local fail_banner: any? = nil
 		local fail = s.last_failure
@@ -1375,6 +1688,12 @@ local panel: BlockDef<any> = {
 			})
 		end
 
+		local titles: { [number]: string } = {}
+		for _, p in tern.pane.list() do
+			titles[p.pane] = p.title
+		end
+		local cur_tail = folder_tail(s.focused_cwd)
+
 		local rows: { any } = {}
 		if #list == 0 then
 			table.insert(rows, ui.el("div", { key = "empty", class = "tb-empty" }, {
@@ -1390,23 +1709,85 @@ local panel: BlockDef<any> = {
 				if #s.bots == 0 then btn("新建 Bot", "new", { variant = "primary", size = "sm", icon = "plus" }) else nil,
 			}))
 		else
+			local nav_by_pane: { [number]: any } = {}
+			local nav_children: { [number]: { any } } = {}
+			if type(s.window_nav) == "table" then
+				for _, tab in s.window_nav do
+					for _, p in tab.panes do
+						nav_by_pane[p.pane] = p
+					end
+				end
+				for _, tab in s.window_nav do
+					for _, p in tab.panes do
+						if type(p.parent) == "number" and nav_by_pane[p.parent] then
+							nav_children[p.parent] = nav_children[p.parent] or {}
+							table.insert(nav_children[p.parent], p)
+						end
+					end
+				end
+			end
+			local bots_by_name: { [string]: bots.BotMeta } = {}
+			for _, bm in s.bots do
+				bots_by_name[bm.name] = bm
+			end
+			local bot_dispatching: { [string]: { string } } = {}
+			local bot_dispatch_seen: { [string]: { [string]: boolean } } = {}
+			local bot_dispatched_by: { [string]: string } = {}
+			local docked_in_stack: { [string]: boolean } = {}
+			for parent_pane, kids in nav_children do
+				local pp = nav_by_pane[parent_pane]
+				local pbot = if pp and type(pp.bot) == "string" then pp.bot else nil
+				for _, k in kids do
+					local active_kid = k.state == "working" or k.state == "waiting_input"
+					if pbot and active_kid then
+						bot_dispatching[pbot] = bot_dispatching[pbot] or {}
+						bot_dispatch_seen[pbot] = bot_dispatch_seen[pbot] or {}
+						local cname = if type(k.bot) == "string" and k.bot ~= "" then k.bot else ("#" .. tostring(k.pane))
+						if not bot_dispatch_seen[pbot][cname] then
+							bot_dispatch_seen[pbot][cname] = true
+							table.insert(bot_dispatching[pbot], cname)
+							if #bot_dispatching[pbot] <= 3 and bots_by_name[cname] then
+								docked_in_stack[cname] = true
+							end
+						end
+						if type(k.bot) == "string" and k.bot ~= "" then
+							bot_dispatched_by[k.bot] = pbot
+						end
+					end
+				end
+			end
 			for _, m in list do
 				local is_sel = m.name == s.sel
+				local is_exp = m.name == s.expanded and not s.multi_mode
 				local is_checked = s.multi[m.name] == true
-				local entries = s.live[m.name]
+				local entries = s.live[m.name] or {}
 				local live_entry = best_live_entry(entries)
-				local sub = if live_entry and live_entry.last_message
-					then live_entry.last_message
+				local targets = bot_dispatching[m.name]
+				local is_dispatching = targets ~= nil and #targets > 0
+				local from_bot = bot_dispatched_by[m.name]
+				local sub = if live_entry and live_entry.last_message then live_entry.last_message
 					elseif m.about ~= "" then m.about
 					else "（未写人设）"
-				local status: any? = nil
-				if live_entry then
+
+				local meta_tag: any? = nil
+				if is_dispatching then
+					meta_tag = render_dispatch_stack(s, bots_by_name, targets)
+				elseif from_bot then
+					meta_tag = ui.el("span", {
+						class = "tb-disp-from",
+						text = "← " .. from_bot,
+						title = "由 " .. from_bot .. " 派单",
+					})
+				elseif live_entry then
 					local st_lbl, st_cls = state_badge(live_entry.state)
 					if #entries > 1 then
 						st_lbl = st_lbl .. "×" .. tostring(#entries)
 					end
-					status = ui.el("span", { class = "tb-badge " .. st_cls, text = st_lbl })
+					meta_tag = ui.el("span", { class = "tb-row-age " .. st_cls, text = st_lbl })
+				elseif m.role then
+					meta_tag = ui.el("span", { class = "tb-row-age", text = m.role })
 				end
+
 				local row_kids: { any } = {}
 				if s.multi_mode then
 					table.insert(row_kids, ui.el("span", {
@@ -1414,20 +1795,43 @@ local panel: BlockDef<any> = {
 						text = if is_checked then "✓" else "",
 					}))
 				end
-				table.insert(row_kids, avatar_node(s, m, "md"))
-				local info = {}
-				if m.role then
-					table.insert(info, ui.el("span", { class = "tb-row-role", text = m.role }))
+				table.insert(row_kids, render_avatar_wrap(s, m, live_entry, docked_in_stack[m.name] == true))
+				table.insert(row_kids, ui.el("div", { class = "tb-row-info" }, {
+					ui.el("div", { class = "tb-row-top" }, {
+						ui.el("span", { class = "tb-row-name", text = m.name }),
+						meta_tag,
+					}),
+					ui.el("span", { class = "tb-row-sub", text = sub }),
+				}))
+				if not s.multi_mode then
+					table.insert(row_kids, ui.el("button", {
+						key = "fold:" .. m.name,
+						class = "tb-fold-btn",
+						title = if is_exp then "收起" else "展开会话",
+						actions = { click = "toggle-bot=" .. m.name },
+					}, {
+						ui.el("span", { text = if is_exp then "▾" else "▸" }),
+					}))
 				end
-				table.insert(info, ui.el("span", { class = "tb-row-name", text = m.name }))
-				table.insert(info, ui.el("span", { class = "tb-row-sub", text = sub }))
-				table.insert(row_kids, ui.el("div", { class = "tb-row-info" }, info))
-				if status then
-					table.insert(row_kids, status)
+				local has_active_sess = false
+				if is_exp and s.focused_pane ~= nil then
+					for _, le in entries do
+						if le.pane == s.focused_pane then
+							has_active_sess = true
+							break
+						end
+					end
 				end
+				local row_sel = is_sel and not has_active_sess
+				local st_now = if live_entry then live_entry.state else nil
+				local row_cls = "tb-row"
+					.. (if row_sel then " sel" else "")
+					.. (if st_now == "working" then " running" elseif st_now == "waiting_input" then " waiting" else "")
+					.. (if is_dispatching then " dispatching" else "")
+					.. (if from_bot then " dispatched" else "")
 				local row_node = ui.el("div", {
 					key = "bot:" .. m.name,
-					class = "tb-row" .. (if is_sel then " sel" else ""),
+					class = row_cls,
 					title = m.about,
 					actions = {
 						click = if s.multi_mode then "multi-tog=" .. m.name else "select=" .. m.name,
@@ -1435,9 +1839,11 @@ local panel: BlockDef<any> = {
 						menu = bot_actions(m, live_entry),
 					},
 				}, row_kids)
+
 				local wrap_kids: { any } = { row_node }
-				if is_sel and not s.multi_mode then
-					table.insert(wrap_kids, bot_tools(s, m))
+				if is_exp then
+					local here = s.focused_cwd ~= nil and s.focused_cwd ~= bots.dir(m.name)
+					table.insert(wrap_kids, render_bot_tree(s, m, entries, titles, cur_tail, here))
 				end
 				table.insert(rows, ui.el("div", {
 					key = "botw:" .. m.name,
@@ -1446,159 +1852,32 @@ local panel: BlockDef<any> = {
 			end
 		end
 
-		local main_kids: { any } = { header, search_box }
+		local main_kids: { any } = { header }
+		if search_box then
+			table.insert(main_kids, search_box)
+		end
 		if fail_banner then
 			table.insert(main_kids, fail_banner)
 		end
 		table.insert(main_kids, ui.node("scroll", {
 			key = "scroll",
 			role = "tern-bots.rows",
+			transition = "layout",
+			transitionMs = 950,
 			drag = if list == s.bots and not s.multi_mode and #list > 1 then "reorder-bot" else nil,
 			gap = "none",
-			grow = 1,
 		}, rows))
+		local wnav = render_window_nav(s)
+		if wnav then
+			table.insert(main_kids, wnav)
+		end
 
 		local dock: any? = nil
 		local cur = selected_bot(s)
-		if cur then
-			local entries = s.live[cur.name] or {}
-			local live_entry = best_live_entry(entries)
-			local cur_tail = folder_tail(s.focused_cwd)
-			local here = s.focused_cwd ~= nil and s.focused_cwd ~= bots.dir(cur.name)
-			local titles: { [number]: string } = {}
-			for _, p in tern.pane.list() do
-				titles[p.pane] = p.title
-			end
-
-			table.insert(main_kids, ui.el("div", { key = "sesshead", class = "tb-nav tb-sess-head" }, {
-				ui.el("div", { class = "tb-heading" }, {
-					ui.node("icon", { name = "terminal" }),
-					ui.el("span", { class = "tb-title", text = cur.name .. " 的会话" }),
-					ui.el("span", { class = "tb-count", text = tostring(#entries) }),
-				}),
-				btn(if (s.cols or 40) < 36 then "" else "新会话", (if here then "chat-here=" else "chat=") .. cur.name, {
-					size = "sm",
-					variant = "primary",
-					icon = "plus",
-					title = if here then "在 " .. s.focused_cwd .. " 新建会话" else "在 Bot 目录新建会话",
-				}),
-			}))
-
-			local srows: { any } = {}
-			local has_hist = false
-			for _, rec in history_for(s, cur.name) do
-				has_hist = true
-				break
-			end
-			if #entries == 0 and not has_hist then
-				table.insert(srows, ui.el("div", { key = "sempty", class = "tb-empty" }, {
-					ui.el("span", { class = "tb-note", text = "还没有会话，点右上角新建。" }),
-				}))
-			end
-			for _, le in entries do
-				local st_lbl, st_cls = state_badge(le.state)
-				local ttl = titles[le.pane]
-				if not ttl or ttl == "" then
-					ttl = folder_tail(le.cwd)
-				end
-				local sub = folder_tail(le.cwd)
-				if le.last_message then
-					sub = sub .. " · " .. le.last_message
-				end
-				table.insert(srows, ui.el("div", {
-					key = "sess:" .. tostring(le.pane),
-					class = "tb-row tb-sess",
-					title = ttl .. "\n" .. (le.cwd or ""),
-					actions = { click = "focus-pane=" .. tostring(le.pane) },
-				}, {
-					ui.el("span", { class = "tb-dot " .. le.state }),
-					ui.el("div", { class = "tb-row-info" }, {
-						ui.el("span", { class = "tb-row-name", text = ttl }),
-						ui.el("span", { class = "tb-row-sub", text = sub }),
-					}),
-					ui.el("span", { class = "tb-badge " .. st_cls, text = st_lbl }),
-					if le.state == "working" then btn("", "interrupt-pane=" .. tostring(le.pane), { size = "sm", variant = "ghost", icon = "stop", title = "中断 (Ctrl-C)", key = "int" }) else nil,
-					btn("", "stop-pane=" .. tostring(le.pane), { size = "sm", variant = "ghost", icon = "x", title = "关闭会话", key = "stop" }),
-				}))
-			end
-
-			local hist, hist_total = history_for(s, cur.name)
-			local open_sids = open_sids_for_live(s.live)
-			local shown = 0
-			for _, rec in hist do
-				if not open_sids[rec.id] then
-					if shown == 0 then
-						table.insert(srows, ui.el("div", { key = "histhead", class = "tb-hist-head" }, {
-							ui.el("span", { class = "tb-note", text = "历史会话 " .. tostring(hist_total) }),
-						}))
-					end
-					shown += 1
-					local ttl = if rec.title ~= "" then rec.title else "未命名会话"
-					local when = if rec.ts then os.date("%m-%d %H:%M", rec.ts) else ""
-					local sub = when
-					if rec.cwd and rec.cwd ~= "" then
-						sub = sub .. " · " .. folder_tail(rec.cwd)
-					end
-					table.insert(srows, ui.el("div", {
-						key = "hist:" .. rec.id,
-						class = "tb-row tb-sess tb-hist",
-						title = ttl .. "\n" .. (rec.cwd or "") .. "\n点击恢复此会话",
-						actions = { click = "resume-session=" .. rec.id },
-					}, {
-						ui.el("span", { class = "tb-dot" }),
-						ui.el("div", { class = "tb-row-info" }, {
-							ui.el("span", { class = "tb-row-name", text = ttl }),
-							ui.el("span", { class = "tb-row-sub", text = sub }),
-						}),
-						ui.el("span", { class = "tb-badge", text = "恢复" }),
-					}))
-				end
-			end
-			local bound = table.find(cur.workspaces, s.focused_cwd or "") ~= nil
-			if #cur.workspaces > 0 or (here and not bound) then
-				local ws_chips: { any } = {}
-				for idx, ws in cur.workspaces do
-					if idx <= 4 then
-						table.insert(ws_chips, ui.el("button", {
-							key = "ws:" .. tostring(idx),
-							class = "tb-ws-chip",
-							title = "在 " .. ws .. " 启动 " .. cur.name,
-							actions = {
-								click = "chat-ws=" .. tostring(idx),
-								menu = { { id = "rm-ws=" .. tostring(idx), label = "移除工作区", icon = "trash" } },
-							},
-						}, {
-							ui.node("icon", { name = "folder" }),
-							ui.el("span", { text = folder_tail(ws) }),
-						}))
-					end
-				end
-				if here and not bound then
-					table.insert(ws_chips, ui.el("button", {
-						key = "ws-bind",
-						class = "tb-ws-chip",
-						title = "将当前目录 " .. s.focused_cwd .. " 绑定为常用工作区",
-						actions = { click = "bind-here=" .. cur.name },
-					}, {
-						ui.node("icon", { name = "plus" }),
-						ui.el("span", { text = "绑定 " .. cur_tail }),
-					}))
-				end
-				table.insert(srows, ui.el("div", { key = "wsrow", class = "tb-ws-row" }, ws_chips))
-			end
-
-			table.insert(main_kids, ui.node("scroll", {
-				key = "sessions",
-				role = "tern-bots.sessions",
-				gap = "none",
-				grow = 1,
-			}, srows))
-
+		if s.multi_mode and cur then
 			local ask_placeholder = if multi_count > 0
 				then "群发给已选的 " .. tostring(multi_count) .. " 个 Bot…"
-				elseif live_entry then "给在线 " .. cur.name .. " 发消息（也可用 @名 群发）…"
-				elseif cur_tail ~= "" then "在 " .. cur_tail .. " 问 " .. cur.name .. "（@名 可群发）…"
-				else "给 " .. cur.name .. " 发一句话…"
+				else "勾选多个 Bot（或用 @名）群发消息…"
 
 			dock = ui.col({
 				ui.el("div", { key = "dock", class = "tb-dock" }, {
@@ -1922,12 +2201,26 @@ local panel: BlockDef<any> = {
 			move_bot(s, ev.item, ev.value)
 		elseif act == "clear" and ev.id == SEARCH_FIELD then
 			tf.set(s.query, "")
+			s.search_open = false
+		elseif act == "toggle-search" then
+			s.search_open = not s.search_open
+			if s.search_open then
+				set_focus(s, SEARCH_FIELD)
+			else
+				tf.set(s.query, "")
+				set_focus(s, nil)
+			end
 		elseif act == "refresh" then
 			reload_bots(s)
 		elseif act == "multi-mode" then
 			s.multi_mode = not s.multi_mode
-			if not s.multi_mode then
+			if s.multi_mode then
+				set_focus(s, ASK_FIELD)
+			else
 				s.multi = {}
+				if s.focus == ASK_FIELD then
+					set_focus(s, nil)
+				end
 			end
 		elseif act == "multi-tog" and val then
 			s.multi[val] = if s.multi[val] then nil else true
@@ -1940,16 +2233,29 @@ local panel: BlockDef<any> = {
 		elseif act == "dismiss-fail" then
 			pcall(tern.kv.set, kv_for_session("last_failure", s.tern_session_id), nil)
 			s.last_failure = nil
-			open_new_dialog(s)
 		elseif act == "select" and val then
-			s.sel = val
+			if s.sel == val then
+				s.expanded = if s.expanded == val then nil else val
+			else
+				s.sel = val
+				s.expanded = val
+			end
 			set_focus(s, nil)
+		elseif act == "toggle-bot" and val then
+			s.sel = val
+			s.expanded = if s.expanded == val then nil else val
+			set_focus(s, nil)
+		elseif act == "toggle-older" and val then
+			s.show_older[val] = not s.show_older[val]
 		elseif act == "chat" and val then
 			s.sel = val
 			dispatch_window(s, { op = "chat", bot = val }, ev.window)
 		elseif act == "chat-here" and val then
 			s.sel = val
 			dispatch_window(s, { op = "chat_here", bot = val }, ev.window)
+		elseif act == "chat-split" and val then
+			s.sel = val
+			dispatch_window(s, { op = "chat_here", bot = val, split = true }, ev.window)
 		elseif act == "chat-ws" and val then
 			local cur = selected_bot(s)
 			local idx = tonumber(val)
@@ -1983,10 +2289,42 @@ local panel: BlockDef<any> = {
 				dispatch_window(s, { op = "resume", bot = s.sel, sid = rec.id, cwd = rec.cwd, agent = rec.agent }, ev.window)
 				s.hist = nil
 			end
+		elseif act == "del-session" and val then
+			local rec: any = nil
+			for _, r in history_for(s, s.sel) do
+				if r.id == val then
+					rec = r
+					break
+				end
+			end
+			if rec and s.sel then
+				local ttl = if rec.title ~= "" then rec.title else rec.id
+				confirm_action(s, "删除历史会话？", "将永久删除「" .. ttl .. "」的会话记录。", "删除", function()
+					bots.delete_session(rec.path)
+					s.hist = nil
+					s.cx:render()
+				end)
+			end
 		elseif act == "focus-pane" and val then
 			local p = tonumber(val)
 			if p then
 				dispatch_window(s, { op = "focus_pane", pane = p }, ev.window)
+			end
+		elseif act == "toggle-nav-tab" and val then
+			local tid = tonumber(val)
+			if tid then
+				s.nav_collapsed[tid] = not s.nav_collapsed[tid]
+			end
+		elseif act == "close-pane" and val then
+			local p = tonumber(val)
+			if p then
+				dispatch_window(s, { op = "close_pane", pane = p }, ev.window)
+				tern.timer(200, function()
+					if s.alive then
+						s.window_nav = read_window_nav(s.tern_session_id)
+						s.cx:render()
+					end
+				end)
 			end
 		elseif act == "interrupt-pane" and val then
 			local p = tonumber(val)
@@ -2001,6 +2339,7 @@ local panel: BlockDef<any> = {
 					tern.timer(250, function()
 						if s.alive then
 							s.live = read_live_by_bot(s.tern_session_id)
+							s.hist = nil
 							s.cx:render()
 						end
 					end)

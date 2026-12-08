@@ -755,6 +755,7 @@ export type SessionRec = {
 	ts: number?, -- unix seconds (UTC instant the session was created)
 	cwd: string?,
 	path: string,
+	has_msg: boolean?,
 }
 
 local function parse_stamp(stamp: string): number?
@@ -856,10 +857,15 @@ function bots.load_session_heads(recs: { SessionRec }, done: () -> ())
 					if cur.agent == "pi" then
 						if t.type == "session" and type(t.cwd) == "string" then
 							cur.cwd = t.cwd
-						elseif cur.title == "" then
-							local pt = extract_pi_title(t)
-							if pt then
-								cur.title = pt
+						else
+							if t.type == "message" or t.type == "session_info" then
+								cur.has_msg = true
+							end
+							if cur.title == "" then
+								local pt = extract_pi_title(t)
+								if pt then
+									cur.title = pt
+								end
 							end
 						end
 					else
@@ -867,13 +873,25 @@ function bots.load_session_heads(recs: { SessionRec }, done: () -> ())
 							cur.title = t.title
 						elseif line_no == 2 and type(t.cwd) == "string" then
 							cur.cwd = t.cwd
+						elseif line_no >= 3 then
+							cur.has_msg = true
 						end
 					end
 				end
 			end
 		end
+		for _, r in recs do
+			if r.has_msg == nil then
+				r.has_msg = r.title ~= ""
+			end
+		end
 		done()
 	end)
+end
+
+function bots.delete_session(path: string): boolean
+	local ok, res = pcall(tern.fs.remove, path)
+	return ok and res ~= false
 end
 
 -- Saved sidebar history supports both OMP and Pi, scoped per Tern session id when supplied.

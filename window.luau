@@ -105,6 +105,7 @@ end
 
 -- Pane -> session id (omp/pi), so the history list can hide sessions that are open.
 local function read_live_sids(): { [string]: string }
+	local ok, raw = pcall(tern.kv.get, LIVE_SIDS_KV)
 	local out: { [string]: string } = {}
 	if ok and type(raw) == "table" then
 		for k, v in raw do
@@ -114,6 +115,28 @@ local function read_live_sids(): { [string]: string }
 		end
 	end
 	return out
+end
+
+local PARENT_PANES_KV = "parent_panes"
+
+local function read_parent_map(): { [string]: number }
+	local ok, raw = pcall(tern.kv.get, PARENT_PANES_KV)
+	local out: { [string]: number } = {}
+	if ok and type(raw) == "table" then
+		for k, v in raw do
+			if type(k) == "string" and type(v) == "number" then
+				out[k] = v
+			end
+		end
+	end
+	return out
+end
+
+local function register_parent_pane(child: number, parent: number)
+	if child == parent then return end
+	local map = read_parent_map()
+	map[tostring(child)] = parent
+	pcall(tern.kv.set, PARENT_PANES_KV, map)
 end
 
 local function register_live_pane(pane: number, bot: string)
@@ -129,8 +152,12 @@ local function unregister_live_pane(pane: number)
 		map[k] = nil
 		write_live_map(map)
 	end
+	local pmap = read_parent_map()
+	if pmap[k] ~= nil then
+		pmap[k] = nil
+		pcall(tern.kv.set, PARENT_PANES_KV, pmap)
+	end
 end
-
 local function find_pane(cx: WindowCx, id: number?): PaneInfo?
 	if id == nil then
 		return nil
@@ -260,12 +287,92 @@ local function collect_live_bots(cx: WindowCx, target_sid: number?): { LiveBotEn
 	return out
 end
 
+local function collect_window_nav(cx: WindowCx, target_sid: number?): { any }
+	local tsid = if target_sid ~= nil then target_sid else current_session_id(cx)
+	local tabs_out: { any } = {}
+	local by_tab: { [number]: { any } } = {}
+	local ok_tabs, tabs = pcall(function() return cx.session:tabs() end)
+	if ok_tabs and type(tabs) == "table" then
+		for _, t in tabs do
+			local tid = t.id
+			local ts = if type(t.session) == "number" then math.floor(t.session) else nil
+			if type(tid) == "number" and (tsid == nil or ts == nil or ts == tsid) then
+				local ttl = if type(t.title) == "string" then t.title else ""
+				local item = { id = tid, title = ttl, active = t.active == true, panes = {} }
+				by_tab[tid] = item.panes
+				table.insert(tabs_out, item)
+			end
+		end
+	end
+
+	local map = read_live_map()
+	local pmap = read_parent_map()
+	local agent_by_pane: { [number]: any } = {}
+	for _, a in cx.agents:list() do
+		agent_by_pane[a.pane] = a
+	end
+
+	local alive_panes: { [string]: boolean } = {}
+	for _, p in cx.session:panes() do
+		alive_panes[tostring(p.pane)] = true
+		local tid = p.tab
+		local bucket = if tid then by_tab[tid] else nil
+		if bucket and p.block ~= KIND then
+			local ag = agent_by_pane[p.pane]
+			local k = tostring(p.pane)
+			local bot_name = map[k]
+			if not bot_name and ag and type(ag.cwd) == "string" then
+				for _, n in bots.list_names() do
+					if ag.cwd == bots.dir(n) then
+						bot_name = n
+						break
+					end
+				end
+			end
+			local preview = if ag and type(ag.last_message) == "string" and ag.last_message ~= ""
+				then string.gsub(string.sub(ag.last_message, 1, 90), "%s+", " ")
+				else nil
+			table.insert(bucket, {
+				pane = p.pane,
+				title = if type(p.title) == "string" then p.title else "",
+				cwd = if type(p.cwd) == "string" then p.cwd else "",
+				block = p.block,
+				bot = bot_name,
+				parent = pmap[k],
+				state = if ag and type(ag.state) == "string" then ag.state else nil,
+				last_message = preview,
+			})
+		end
+	end
+
+	local pmap_pruned = false
+	for k, _ in pmap do
+		if not alive_panes[k] then
+			pmap[k] = nil
+			pmap_pruned = true
+		end
+	end
+	if pmap_pruned then
+		pcall(tern.kv.set, PARENT_PANES_KV, pmap)
+	end
+	local non_empty: { any } = {}
+	for _, item in tabs_out do
+		if #item.panes > 0 then
+			table.insert(non_empty, item)
+		end
+	end
+	return non_empty
+end
+
 local function sync_live_snapshot(cx: WindowCx)
 	local tsid = current_session_id(cx)
 	if tsid ~= nil then pcall(tern.kv.set, "active_session_id", tsid) end
 	sync_panel_session_map(cx)
 	local entries = collect_live_bots(cx)
 	pcall(tern.kv.set, kv_for_session("live_snapshot", tsid), tern.json.array(entries))
+	pcall(tern.kv.set, kv_for_session("window_nav", tsid), tern.json.array(collect_window_nav(cx, tsid)))
+	local fpane = cx.session:focused()
+	pcall(tern.kv.set, kv_for_session("focused_pane", tsid), fpane)
 	local fcwd = focused_cwd(cx)
 	pcall(tern.kv.set, kv_for_session("focused_cwd", tsid), fcwd)
 	tern.chrome.refresh()
@@ -408,9 +515,10 @@ local function bot_split(cx: WindowCx, anchor: number): (number?, ("right" | "do
 	return best, direction
 end
 
--- Opens beside or below an existing block, falling back to a tab if none fits.
+-- Opens in a new tab by default; when `split_anchor` is passed (e.g. collaborative
+-- dispatch or explicit split), splits beside/below that pane, falling back to a tab.
 -- `prompt` is the first message; `session_id` resumes sidebar history.
-local function start_bot(cx: WindowCx, name: string, prompt: string, cwd_override: string?, session_id: string?, anchor_override: number?, reply_file: string?, resume_agent: string?): (number, string)
+local function start_bot(cx: WindowCx, name: string, prompt: string, cwd_override: string?, session_id: string?, split_anchor: number?, reply_file: string?, resume_agent: string?): (number, string)
 	if not bots.is_bot(name) then
 		error("no bot named " .. name)
 	end
@@ -418,8 +526,8 @@ local function start_bot(cx: WindowCx, name: string, prompt: string, cwd_overrid
 	local cmd, sid, agent = bots.build_command(name, session_id, prompt, reply_file, tsid, resume_agent)
 	local target_cwd = if type(cwd_override) == "string" and cwd_override ~= "" then cwd_override else bots.dir(name)
 	local pane: number? = nil
-	if anchor then
-		local target, direction = bot_split(cx, anchor)
+	if split_anchor then
+		local target, direction = bot_split(cx, split_anchor)
 		if target and direction then
 			pane = cx.layout:split(target, direction, { cwd = target_cwd, command = cmd })
 		end
@@ -609,6 +717,7 @@ tern.route.open(function(req, cx)
 		local function launch_all(lcx: WindowCx)
 			local results = {}
 			local remaining = #tasks
+			local origin_anchor = anchor
 			local function finish(index, result)
 				results[index] = result
 				remaining -= 1
@@ -621,6 +730,9 @@ tern.route.open(function(req, cx)
 				local launched, failure = pcall(function()
 					local reply_file = prefix .. token .. "/pi-" .. tostring(index) .. ".json"
 					local pane, agent = start_bot(lcx, task.bot, task.prompt, task.cwd, nil, anchor, reply_file)
+					if origin_anchor ~= nil then
+						register_parent_pane(pane, origin_anchor)
+					end
 					result.pane = pane
 					-- If the old tab was full, grow the new one for the rest of this batch.
 					if anchor == nil or lcx.session:tab_of(anchor) ~= lcx.session:tab_of(pane) then
@@ -1135,15 +1247,20 @@ tern.on("focus", function(_ev: any, cx: WindowCx)
 	local tsid = current_session_id(cx)
 	if tsid ~= nil then pcall(tern.kv.set, "active_session_id", tsid) end
 	sync_panel_session_map(cx)
+	local fpane = cx.session:focused()
+	pcall(tern.kv.set, kv_for_session("focused_pane", tsid), fpane)
 	local fcwd = focused_cwd(cx)
 	pcall(tern.kv.set, kv_for_session("focused_cwd", tsid), fcwd)
 	-- Ensure switching Tern sessions refreshes live_snapshot & chrome immediately.
 	local entries = collect_live_bots(cx)
 	pcall(tern.kv.set, kv_for_session("live_snapshot", tsid), tern.json.array(entries))
+	pcall(tern.kv.set, kv_for_session("window_nav", tsid), tern.json.array(collect_window_nav(cx, tsid)))
 end)
 
 tern.on("pane_created", function(_ev: PaneEvent, cx: WindowCx)
 	sync_panel_session_map(cx)
+	local tsid = current_session_id(cx)
+	pcall(tern.kv.set, kv_for_session("window_nav", tsid), tern.json.array(collect_window_nav(cx, tsid)))
 end)
 
 tern.on("command_finished", function(ev: CommandFinishedEvent, cx: WindowCx)
@@ -1220,6 +1337,8 @@ end)
 tern.on("session_ended", function(ev: SessionEndedEvent, cx: WindowCx)
 	local ended_id = ev.session
 	pcall(tern.kv.set, kv_for_session("live_snapshot", ended_id), nil)
+	pcall(tern.kv.set, kv_for_session("window_nav", ended_id), nil)
+	pcall(tern.kv.set, kv_for_session("focused_pane", ended_id), nil)
 	pcall(tern.kv.set, kv_for_session("focused_cwd", ended_id), nil)
 	pcall(tern.kv.set, kv_for_session(LAST_FAILURE_KV, ended_id), nil)
 	local ok, raw = pcall(tern.kv.get, "panel_sessions")
@@ -1265,7 +1384,8 @@ tern.route.link(function(link: any, cx: WindowCx)
 		local ok3, err3 = pcall(function()
 			local cwd = if type(payload.cwd) == "string" and payload.cwd ~= "" then payload.cwd else nil
 			local prompt = if type(payload.prompt) == "string" and payload.prompt ~= "" then payload.prompt else "你好"
-			start_bot(cx, payload.bot, prompt, cwd)
+			local split_anchor = if payload.split then anchor_pane(cx) else nil
+			start_bot(cx, payload.bot, prompt, cwd, nil, split_anchor)
 		end)
 		if not ok3 then
 			cx:toast("error", "启动失败", tostring(err3))
@@ -1276,7 +1396,8 @@ tern.route.link(function(link: any, cx: WindowCx)
 			if cwd then
 				bots.add_workspace(payload.bot, cwd)
 			end
-			start_bot(cx, payload.bot, "你好", cwd)
+			local split_anchor = if payload.split then anchor_pane(cx) else nil
+			start_bot(cx, payload.bot, "你好", cwd, nil, split_anchor)
 		end)
 		if not ok3 then
 			cx:toast("error", "启动失败", tostring(err3))
@@ -1325,6 +1446,10 @@ tern.route.link(function(link: any, cx: WindowCx)
 			cx:toast("error", "该 Bot 会话已不在窗口内")
 			sync_live_snapshot(cx)
 		end
+	elseif payload.op == "close_pane" and type(payload.pane) == "number" then
+		pcall(function() cx.layout:close(payload.pane) end)
+		unregister_live_pane(payload.pane)
+		sync_live_snapshot(cx)
 	elseif payload.op == "interrupt_pane" and type(payload.pane) == "number" then
 		interrupt_pane(cx, payload.pane)
 	elseif payload.op == "stop_pane" and type(payload.pane) == "number" then
