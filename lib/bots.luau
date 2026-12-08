@@ -10,6 +10,7 @@ bots.ROOT = BOTS
 
 export type BotMeta = {
 	name: string,
+	role: string?,
 	about: string,
 	icon: string?,
 	avatar_file: string?,
@@ -21,6 +22,7 @@ export type BotMeta = {
 	skills: { string },
 	memory_topics: { string },
 	last_tidy: string?,
+	agent: string,
 	model: string?,
 	thinking: string?,
 	add_dirs: { string },
@@ -29,6 +31,95 @@ export type BotMeta = {
 }
 
 bots.THINKING_CHOICES = { "", "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto" }
+
+bots.AGENTS = { "omp", "pi", "claude", "codex" }
+bots.AGENT_LABELS = { omp = "OMP", pi = "PI", claude = "Claude", codex = "Codex" }
+
+local function agent_for(json: { [string]: any }): string
+	return if bots.AGENT_LABELS[json.agent] then json.agent else "omp"
+end
+
+local function load_claude_models(cwd: string, done: ({ string }, { [string]: string }?) -> ())
+	local adapter = tern.plugin.dir .. "/../../agents/claude/node_modules/.bin/claude-agent-acp"
+	local child: Child? = nil
+	local timer: TimerHandle? = nil
+	local finished = false
+	local function send(id: number, method: string, params: any)
+		(child :: Child):write(tern.json.encode({ jsonrpc = "2.0", id = id, method = method, params = params }) .. "\n")
+	end
+	local function finish(models: { string }, labels: { [string]: string }?)
+		if finished then return end
+		finished = true
+		if timer then timer:cancel() end
+		if child then pcall(function() (child :: Child):kill() end) end
+		done(models, labels)
+	end
+	local ok = pcall(function()
+		child = tern.process.spawn({ "/bin/zsh", "-lc", 'exec "$1"', "zsh", adapter }, {
+			cwd = cwd,
+			stdout = function(line)
+				if finished then return end
+				local decoded, msg = pcall(tern.json.decode, line)
+				if not decoded or type(msg) ~= "table" then return end
+				if msg.id == 1 then
+					if msg.result and pcall(send, 2, "session/new", { cwd = cwd, mcpServers = tern.json.array() }) then return end
+					finish({})
+				elseif msg.id == 2 then
+					local models, labels = {}, {}
+					for _, config in (msg.result and msg.result.configOptions) or {} do
+						if config.category == "model" then
+							for _, choice in config.options do
+								if type(choice.value) == "string" and choice.value ~= "default" then
+									table.insert(models, choice.value)
+									labels[choice.value] = choice.name
+								end
+							end
+							break
+						end
+					end
+					finish(models, labels)
+				end
+			end,
+			exit = function() finish({}) end,
+		})
+		send(1, "initialize", { protocolVersion = 1, clientCapabilities = {} })
+	end)
+	if ok then timer = tern.timer(8000, function() finish({}) end) else finish({}) end
+end
+
+function bots.load_models(agent: string, cwd: string, done: ({ string }, { [string]: string }?) -> ())
+	if agent == "claude" then
+		load_claude_models(cwd, done)
+		return
+	end
+	-- Use the login-shell PATH, not the plugin daemon's PATH.
+	local command = if agent == "omp" then "omp models --json"
+		elseif agent == "pi" then "pi --list-models"
+		else "codex debug models"
+	local started = pcall(tern.process.run, { "/bin/zsh", "-lc", "exec " .. command }, { timeout_ms = 8000 }, function(res)
+		local models: { string } = {}
+		if res.status == 0 then
+			if agent == "pi" then
+				for line in string.gmatch(res.stdout, "[^\r\n]+") do
+					local provider, id = string.match(line, "^%s*(%S+)%s+(%S+)")
+					if provider and id and not (provider == "provider" and id == "model") then
+						table.insert(models, provider .. "/" .. id)
+					end
+				end
+			else
+				local ok, catalog = pcall(tern.json.decode, res.stdout)
+				if ok and type(catalog) == "table" and type(catalog.models) == "table" then
+					for _, model in catalog.models do
+						local id = if agent == "omp" then model.selector elseif model.visibility == "list" then model.slug else nil
+						if type(id) == "string" then table.insert(models, id) end
+					end
+				end
+			end
+		end
+		done(models)
+	end)
+	if not started then done({}) end
+end
 
 local RULES = table.concat({
 	"",
@@ -123,10 +214,7 @@ function bots.write_json(name: string, patch: { [string]: any })
 end
 
 function bots.first_line(name: string): string
-	local ok, text = pcall(tern.fs.read, bots.dir(name) .. "/SOUL.md", 4096)
-	if not ok or type(text) ~= "string" then
-		return ""
-	end
+	local text = bots.read_soul(name)
 	for line in string.gmatch(text, "[^\n]+") do
 		if string.sub(line, 1, 1) ~= "#" and string.find(line, "%S") then
 			return (string.gsub(line, "^%s+", ""))
@@ -394,6 +482,7 @@ function bots.get_meta(name: string): BotMeta
 	end
 	return {
 		name = name,
+		role = if type(json.role) == "string" and json.role ~= "" then json.role else nil,
 		about = bots.first_line(name),
 		icon = if type(json.icon) == "string" and json.icon ~= "" then json.icon else nil,
 		avatar_file = av_file,
@@ -405,6 +494,7 @@ function bots.get_meta(name: string): BotMeta
 		skills = bots.list_skills(name),
 		memory_topics = bots.list_memory_topics(name),
 		last_tidy = if type(json.lastTidy) == "string" and json.lastTidy ~= "" then json.lastTidy else nil,
+		agent = agent_for(json),
 		model = if type(json.model) == "string" and json.model ~= "" then json.model else nil,
 		thinking = if type(json.thinking) == "string" and json.thinking ~= "" then json.thinking else nil,
 		add_dirs = add_dirs,
@@ -500,38 +590,164 @@ function bots.set_icon(name: string, icon: string)
 	})
 end
 
-function bots.write_prompt(name: string): string
+local function prompt_text(name: string, skill_dir: string?): string
 	local dir = bots.dir(name)
-	local soul = bots.read_soul(name)
-	local mem = bots.read_memory(name)
-	local rules = string.format(RULES, dir, dir, dir)
-	local path = dir .. "/.prompt.md"
-	tern.fs.write(path, soul .. "\n" .. rules .. "\n" .. mem)
-	return path
+	local prompt = bots.read_soul(name) .. "\n" .. string.format(RULES, dir, dir, dir) .. "\n" .. bots.read_memory(name)
+	if skill_dir then
+		prompt ..= "\n\nBot skills are in `" .. skill_dir .. "`. Read the relevant SKILL.md before using a skill."
+	end
+	return prompt
 end
 
-function bots.build_command(name: string): string
-	local prompt_file = bots.write_prompt(name)
+function bots.sessions_dir(name: string): string
+	return bots.dir(name) .. "/sessions"
+end
+
+-- Lowercase UUID (v7-shaped) for `omp --session-id`.
+function bots.new_session_id(): string
+	local function hex(n: number): string
+		local t = {}
+		for i = 1, n do
+			t[i] = string.format("%x", math.random(0, 15))
+		end
+		return table.concat(t)
+	end
+	return hex(8) .. "-" .. hex(4) .. "-7" .. hex(3) .. "-" .. string.format("%x", math.random(8, 11)) .. hex(3) .. "-" .. hex(12)
+end
+
+export type SessionRec = {
+	id: string,
+	title: string,
+	ts: number?, -- unix seconds (UTC instant the session was created)
+	cwd: string?,
+	path: string,
+}
+
+local function parse_stamp(stamp: string): number?
+	local y, mo, d, h, mi, s = string.match(stamp, "^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d)%-(%d%d)%-(%d%d)")
+	if not y then
+		return nil
+	end
+	-- os.time interprets the table as local time; shift by the local UTC offset.
+	local local_t = os.time({ year = tonumber(y), month = tonumber(mo), day = tonumber(d), hour = tonumber(h), min = tonumber(mi), sec = tonumber(s) })
+	local now = os.time()
+	local offset = os.time(os.date("*t", now)) - os.time(os.date("!*t", now))
+	return local_t + offset
+end
+
+-- Newest-first sessions stored under ~/bots/<name>/sessions (omp --session-dir).
+-- Titles/cwd are filled by bots.load_session_heads (files can be many MB).
+function bots.list_sessions(name: string, limit: number): ({ SessionRec }, number)
+	local dir = bots.sessions_dir(name)
+	local out: { SessionRec } = {}
+	if not tern.fs.exists(dir) then
+		return out, 0
+	end
+	local ok, entries = pcall(tern.fs.list, dir)
+	if not ok or type(entries) ~= "table" then
+		return out, 0
+	end
+	local files: { string } = {}
+	for _, f in entries do
+		if string.match(f, "^%d%d%d%d%-.-_[%w%-]+%.jsonl$") then
+			table.insert(files, f)
+		end
+	end
+	table.sort(files, function(a, b)
+		return a > b
+	end)
+	for i = 1, math.min(limit, #files) do
+		local f = files[i]
+		local stamp, id = string.match(f, "^(.-)_([%w%-]+)%.jsonl$")
+		local rec: SessionRec = { id = id, title = "", ts = parse_stamp(stamp), cwd = nil, path = dir .. "/" .. f }
+		table.insert(out, rec)
+	end
+	return out, #files
+end
+
+-- Fills title/cwd from each file's first two lines via one `head` process, then calls done().
+function bots.load_session_heads(recs: { SessionRec }, done: () -> ())
+	if #recs == 0 then
+		return
+	end
+	local argv = { "sh", "-c", 'for f in "$@"; do printf "@@%s\\n" "$f"; head -n 2 "$f"; done', "sh" }
+	for _, r in recs do
+		table.insert(argv, r.path)
+	end
+	local by_path: { [string]: SessionRec } = {}
+	for _, r in recs do
+		by_path[r.path] = r
+	end
+	tern.process.run(argv, { timeout_ms = 5000 }, function(res)
+		local cur: SessionRec? = nil
+		local line_no = 0
+		for line in string.gmatch(res.stdout, "([^\n]*)\n?") do
+			local path = string.match(line, "^@@(.+)$")
+			if path then
+				cur = by_path[path]
+				line_no = 0
+			elseif cur and line ~= "" then
+				line_no += 1
+				local ok, t = pcall(tern.json.decode, line)
+				if ok and type(t) == "table" then
+					if line_no == 1 and type(t.title) == "string" then
+						cur.title = t.title
+					elseif line_no == 2 and type(t.cwd) == "string" then
+						cur.cwd = t.cwd
+					end
+				end
+			end
+		end
+		done()
+	end)
+end
+
+-- The sidebar's saved history is OMP; other agents retain their native history.
+function bots.build_command(name: string, sid: string?, prompt: string?, reply_file: string?): (string, string?, string)
 	local json = bots.read_json(name)
-	local cmd = "omp --append-system-prompt " .. bots.shq(prompt_file)
-	if type(json.model) == "string" and json.model ~= "" then
+	local agent = if sid then "omp" else agent_for(json)
+	local cmd = if agent == "omp" then "omp" else "tern acp " .. agent
+	local skill_dir = bots.skills_dir(name)
+	local tracked_sid: string? = nil
+	if agent == "omp" then
+		local prompt_file = bots.dir(name) .. "/.prompt.md"
+		tern.fs.write(prompt_file, prompt_text(name, nil))
+		cmd ..= " --append-system-prompt " .. bots.shq(prompt_file)
+		local sessions = bots.sessions_dir(name)
+		tern.fs.mkdir(sessions)
+		tracked_sid = sid or bots.new_session_id()
+		cmd ..= " --session-dir " .. bots.shq(sessions) .. " --session-id " .. bots.shq(tracked_sid :: string)
+		if skill_dir then cmd ..= " --skill " .. bots.shq(skill_dir) end
+	elseif agent == "pi" then
+		-- pi-acp spawns Pi through this wrapper, which installs the Bot's system prompt.
+		local prompt_file = bots.dir(name) .. "/.prompt.md"
+		tern.fs.write(prompt_file, prompt_text(name, skill_dir))
+		cmd = "PI_ACP_PI_COMMAND=" .. bots.shq(tern.plugin.dir .. "/lib/pi-bot.sh")
+			.. " TERN_BOT_PROMPT_FILE=" .. bots.shq(prompt_file) .. " " .. cmd
+		if reply_file then cmd = "TERN_BOT_REPLY_FILE=" .. bots.shq(reply_file) .. " " .. cmd end
+		cmd ..= " --prompt " .. bots.shq(if prompt and prompt ~= "" then prompt else "你好")
+	else
+		local context = prompt_text(name, skill_dir)
+		local request = if prompt and prompt ~= "" then prompt else "你好"
+		cmd ..= " --prompt " .. bots.shq(context .. "\n\n本轮用户消息：\n" .. request)
+	end
+	local settings_match = agent == agent_for(json)
+	if settings_match and type(json.model) == "string" and json.model ~= "" then
 		cmd ..= " --model " .. bots.shq(json.model)
 	end
-	if type(json.thinking) == "string" and json.thinking ~= "" then
-		cmd ..= " --thinking " .. bots.shq(json.thinking)
+	local thinking = json.thinking
+	if agent == "omp" and settings_match and type(thinking) == "string" and thinking ~= "" and table.find(bots.THINKING_CHOICES, thinking) then
+		cmd ..= " --thinking " .. bots.shq(thinking)
 	end
 	if type(json.addDirs) == "table" then
-		for _, d in json.addDirs do
-			if type(d) == "string" and d ~= "" then
-				cmd ..= " --add-dir " .. bots.shq(d)
+		for _, dir in json.addDirs do
+			if type(dir) == "string" and dir ~= "" then
+				cmd ..= " --add-dir " .. bots.shq(dir)
 			end
 		end
 	end
-	local sdir = bots.skills_dir(name)
-	if sdir then
-		cmd ..= " --skill " .. bots.shq(sdir)
-	end
-	return cmd
+	if agent == "omp" and prompt and prompt ~= "" then cmd ..= " -- " .. bots.shq(prompt) end
+	return cmd, tracked_sid, agent
 end
 
 return bots
