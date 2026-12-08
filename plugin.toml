@@ -1,0 +1,14 @@
+schema = 1
+id = "tern-bots"
+name = "Bots"
+version = "0.2.0"
+description = "Left sidebar and manager for persona bots (~/bots/<name>/) with custom avatars, SOUL/MEMORY editing, omp launch, and Carly delegation."
+icon = "sparkle"
+host = "host.luau"
+window = "window.luau"
+styles = ["styles.css"]
+
+[[blocks]]
+id = "panel"
+title = "Bots"
+icon = "sparkle"
