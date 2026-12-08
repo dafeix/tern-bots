@@ -64,16 +64,38 @@ function avatars.import_image_file(name: string, src_path: string): (boolean, st
 	if not ok or type(raw) ~= "string" or #raw == 0 then
 		return false, "Failed to read image (max 2 MB)"
 	end
-	bots.clear_avatar_files(name)
 	local ext = bots.ext_for_mime(mime)
-	local filename = "avatar." .. ext
-	local dest = bots.dir(name) .. "/" .. filename
-	tern.fs.write(dest, raw)
-	bots.write_json(name, {
-		avatarFile = filename,
-		icon = tern.json.null,
-		avatarBlob = tern.json.null,
-	})
+	-- New file under a fresh name, then point bot.json at it, then drop the old ones, so a failed
+	-- image write or metadata write keeps a working avatar (see bots.write_json's journal).
+	local dir = bots.dir(name)
+	local filename, path = "", ""
+	for _ = 1, 20 do
+		filename = "avatar-" .. tostring(os.time()) .. "-" .. tostring(math.random(100000, 999999)) .. "." .. ext
+		path = dir .. "/" .. filename
+		if not tern.fs.exists(path) then break end
+		filename = ""
+	end
+	if filename == "" then
+		return false, "Failed to save image: no free file name"
+	end
+	local wrote, werr = pcall(function() tern.fs.write(path, raw) end)
+	if not wrote then
+		pcall(tern.fs.remove, path)
+		return false, "Failed to save image: " .. tostring(werr)
+	end
+	local switched, serr = pcall(function()
+		return bots.write_json(name, {
+			avatarFile = filename,
+			icon = tern.json.null,
+			avatarBlob = tern.json.null,
+		})
+	end)
+	if not switched or serr ~= true then
+		-- A cut-short bot.json reads back from the journal, which may already name the new file.
+		if bots.read_json(name).avatarFile ~= filename then pcall(tern.fs.remove, path) end
+		return false, "Failed to save avatar settings: " .. tostring(if switched then "metadata not encodable" else serr)
+	end
+	bots.clear_avatar_files(name, filename)
 	return true, nil
 end
 
@@ -84,7 +106,7 @@ function avatars.pick_image_macos(on_done: (path: string?, err: string?) -> ())
 			on_done(nil, tostring(err))
 			return
 		end
-		if not res or res.code ~= 0 then
+		if not res or res.status ~= 0 then
 			local stderr = if res and type(res.stderr) == "string" then res.stderr else ""
 			if string.find(stderr, "%-128") or string.find(string.lower(stderr), "cancel") then
 				on_done(nil, nil)

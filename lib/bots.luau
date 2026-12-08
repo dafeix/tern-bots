@@ -177,27 +177,82 @@ function bots.list_names(): { string }
 	return out
 end
 
-function bots.read_json(name: string): { [string]: any }
-	local path = bots.dir(name) .. "/bot.json"
-	if not tern.fs.exists(path) then
-		return {}
-	end
-	local ok, raw = pcall(tern.fs.read, path, 65536)
-	if not ok or type(raw) ~= "string" then
-		return {}
-	end
-	local ok2, data = pcall(tern.json.decode, raw)
-	if ok2 and type(data) == "table" then
-		local out: { [string]: any } = {}
-		for k, v in data do
-			out[k] = v
+-- The one watcher rule shared by panel and window: first by folder name.
+function bots.watcher_bot(): string?
+	for _, n in bots.list_names() do
+		if bots.read_json(n).watchFailures == true then
+			return n
 		end
-		return out
 	end
-	return {}
+	return nil
 end
 
-function bots.write_json(name: string, patch: { [string]: any })
+local FAILURE_TTL = 24 * 3600
+
+function bots.is_recent_failure(raw: any): boolean
+	if type(raw) ~= "table" or type(raw.line) ~= "string" or type(raw.at) ~= "number" then
+		return false
+	end
+	local age = os.time() - raw.at
+	return age >= 0 and age < FAILURE_TTL
+end
+
+-- `dir` -> "device:inode" for each path (symlinks followed), read-only.
+-- macOS resolves case and NFC/NFD aliases to one folder, so identity is the only reliable compare.
+function bots.dir_identities(paths: { string }, on_done: (ids: { [string]: string }?, err: string?, cx: WindowCx?) -> ())
+	local argv = { "/usr/bin/stat", "-L", "-f", "%d:%i", "--" }
+	for _, p in paths do table.insert(argv, p) end
+	tern.process.run(argv, { timeout_ms = 5000 }):next(function(res, err, cx)
+		if not res or res.status ~= 0 then
+			on_done(nil, err or (if res then res.stderr else "stat failed"), cx)
+			return
+		end
+		local ids: { [string]: string } = {}
+		local i = 0
+		for line in string.gmatch(res.stdout, "[^\n]+") do
+			i += 1
+			if paths[i] then ids[paths[i]] = line end
+		end
+		if i ~= #paths then
+			on_done(nil, "stat 输出行数不符", cx)
+			return
+		end
+		on_done(ids, nil, cx)
+	end)
+end
+
+-- tern.fs.write truncates before writing and has no rename, so bot.json is journaled: the full
+-- new text lands in JOURNAL first, and a bot.json cut short (disk full) reads from the journal.
+local JOURNAL = "/.bot.json.next"
+
+local function decode_file(path: string): { [string]: any }?
+	if not tern.fs.exists(path) then return nil end
+	local ok, raw = pcall(tern.fs.read, path, 65536)
+	if not ok or type(raw) ~= "string" then return nil end
+	local ok2, data = pcall(tern.json.decode, raw)
+	if not ok2 or type(data) ~= "table" then return nil end
+	local out: { [string]: any } = {}
+	for k, v in data do
+		out[k] = v
+	end
+	return out
+end
+
+function bots.read_json(name: string): { [string]: any }
+	local dir = bots.dir(name)
+	return decode_file(dir .. "/bot.json") or decode_file(dir .. JOURNAL) or {}
+end
+
+-- Returns false (nothing written) when the metadata cannot be encoded; raises when a write fails.
+function bots.write_json(name: string, patch: { [string]: any }): boolean
+	local dir = bots.dir(name)
+	local main, journal = dir .. "/bot.json", dir .. JOURNAL
+	-- The journal may be the only readable copy (last bot.json write cut short): put it back as
+	-- bot.json before the journal is reused, so one more failure cannot lose both.
+	if tern.fs.exists(journal) and not decode_file(main) and decode_file(journal) then
+		tern.fs.write(main, tern.fs.read(journal, 65536))
+		if not decode_file(main) then error("bot.json 恢复失败", 0) end
+	end
 	local cur = bots.read_json(name)
 	for k, v in patch do
 		if v == tern.json.null then
@@ -208,9 +263,11 @@ function bots.write_json(name: string, patch: { [string]: any })
 	end
 	cur.name = name
 	local ok, encoded = pcall(tern.json.encode, cur)
-	if ok and type(encoded) == "string" then
-		tern.fs.write(bots.dir(name) .. "/bot.json", encoded .. "\n")
-	end
+	if not ok or type(encoded) ~= "string" then return false end
+	tern.fs.write(journal, encoded .. "\n")
+	tern.fs.write(main, encoded .. "\n")
+	pcall(tern.fs.remove, journal)
+	return true
 end
 
 function bots.first_line(name: string): string
@@ -223,15 +280,33 @@ function bots.first_line(name: string): string
 	return ""
 end
 
+local MAX_DOCUMENT_BYTES = 1024 * 1024
+
+-- Keep the string return for prompt/summary callers. Editors must check the
+-- error and distinguish a missing optional index from an existing empty one.
+local function read_document(path: string, optional_dir: string?): (string, string?, boolean?)
+	local ok, text = pcall(tern.fs.read, path, MAX_DOCUMENT_BYTES)
+	if ok then
+		return text, nil, false
+	end
+	if optional_dir then
+		local listed, entries = pcall(tern.fs.list, optional_dir)
+		if listed then
+			local missing = true
+			for _, entry in entries do
+				if string.lower(entry) == "memory.md" then
+					missing = false
+					break
+				end
+			end
+			if missing then return "", nil, true end
+		end
+	end
+	return "", tostring(text), nil
+end
+
 function bots.count_memories(name: string): number
-	local path = bots.dir(name) .. "/MEMORY.md"
-	if not tern.fs.exists(path) then
-		return 0
-	end
-	local ok, text = pcall(tern.fs.read, path, 65536)
-	if not ok or type(text) ~= "string" then
-		return 0
-	end
+	local text = bots.read_memory(name)
 	local count = 0
 	for line in string.gmatch(text, "[^\n]+") do
 		if string.match(line, "^%s*[-*]") then
@@ -241,22 +316,17 @@ function bots.count_memories(name: string): number
 	return count
 end
 
-function bots.read_soul(name: string): string
-	local ok, text = pcall(tern.fs.read, bots.dir(name) .. "/SOUL.md", 65536)
-	return if ok and type(text) == "string" then text else ""
+function bots.read_soul(name: string): (string, string?, boolean?)
+	return read_document(bots.dir(name) .. "/SOUL.md")
 end
 
 function bots.write_soul(name: string, text: string)
 	tern.fs.write(bots.dir(name) .. "/SOUL.md", text)
 end
 
-function bots.read_memory(name: string): string
-	local path = bots.dir(name) .. "/MEMORY.md"
-	if not tern.fs.exists(path) then
-		return ""
-	end
-	local ok, text = pcall(tern.fs.read, path, 65536)
-	return if ok and type(text) == "string" then text else ""
+function bots.read_memory(name: string): (string, string?, boolean?)
+	local dir = bots.dir(name)
+	return read_document(dir .. "/MEMORY.md", dir)
 end
 
 function bots.write_memory(name: string, text: string)
@@ -282,24 +352,25 @@ function bots.list_memory_topics(name: string): { string }
 	return out
 end
 
-function bots.read_memory_topic(name: string, topic_file: string): string
-	if string.find(topic_file, "[/\\]") or string.sub(topic_file, 1, 1) == "." then
-		return ""
+function bots.read_memory_topic(name: string, topic_file: string): (string, string?, boolean?)
+	if not bots.valid_name(topic_file) or string.sub(topic_file, -3) ~= ".md" then
+		return "", "主题文件名无效"
 	end
-	local p = bots.dir(name) .. "/memory/" .. topic_file
-	if not tern.fs.exists(p) then
-		return ""
-	end
-	local ok, text = pcall(tern.fs.read, p, 65536)
-	return if ok and type(text) == "string" then text else ""
+	return read_document(bots.dir(name) .. "/memory/" .. topic_file)
 end
 
-function bots.write_memory_topic(name: string, topic_file: string, text: string)
+function bots.write_memory_topic(name: string, topic_file: string, text: string, create_only: boolean?): (boolean, string?)
 	if not bots.valid_name(topic_file) or string.sub(topic_file, -3) ~= ".md" then
-		return
+		return false, "主题文件名无效"
 	end
-	tern.fs.mkdir(bots.dir(name) .. "/memory")
-	tern.fs.write(bots.dir(name) .. "/memory/" .. topic_file, text)
+	local dir = bots.dir(name) .. "/memory"
+	local path = dir .. "/" .. topic_file
+	tern.fs.mkdir(dir)
+	if create_only and (tern.fs.exists(path) or table.find(tern.fs.list(dir), topic_file)) then
+		return false, "主题已存在：" .. topic_file
+	end
+	tern.fs.write(path, text)
+	return true
 end
 
 function bots.delete_memory_topic(name: string, topic_file: string): boolean
@@ -346,25 +417,63 @@ function bots.skill_path(name: string, skill: string): string?
 	return dir .. "/" .. skill .. "/SKILL.md"
 end
 
-function bots.read_skill(name: string, skill: string): string
-	local p = bots.skill_path(name, skill)
-	if not p or not tern.fs.exists(p) then
-		return ""
+function bots.read_skill(name: string, skill: string): (string, string?, boolean?)
+	local path = bots.skill_path(name, skill)
+	if not path then
+		return "", "技能名无效"
 	end
-	local ok, text = pcall(tern.fs.read, p, 65536)
-	return if ok and type(text) == "string" then text else ""
+	return read_document(path)
 end
 
-function bots.write_skill(name: string, skill: string, text: string): boolean
-	local clean = string.gsub(skill, "^%s*(.-)%s*$", "%1")
-	clean = string.gsub(clean, "%.md$", "")
-	if not bots.valid_name(clean) then
-		return false
+-- Asks Pi's own frontmatter parser (lib/skill-check.sh) whether Pi will load a skill file with
+-- `text`; `done` gets the reason when Pi would skip it, nil when it loads or Pi is not installed.
+function bots.check_skill(text: string, done: (reason: string?) -> ())
+	local script = tern.plugin.dir .. "/lib/skill-check.sh"
+	-- Login shell for the user's PATH (pi, node), like load_models.
+	local started = pcall(function()
+		tern.process.run({ "/bin/zsh", "-lc", 'exec /bin/bash "$0"', script }, { timeout_ms = 10000, stdin = text }, function(res)
+			done(if res.status == 3 then (string.gsub(res.stdout, "%s+$", "")) else nil)
+		end)
+	end)
+	if not started then done(nil) end
+end
+
+function bots.write_skill(name: string, skill: string, text: string): (boolean, string?)
+	local path = bots.skill_path(name, skill)
+	if not path or not tern.fs.exists(path) then
+		return false, "技能文件不存在：" .. skill
 	end
-	local sdir = bots.dir(name) .. "/skills/" .. clean
-	tern.fs.mkdir(sdir)
-	tern.fs.write(sdir .. "/SKILL.md", text)
+	tern.fs.write(path, text)
 	return true
+end
+
+function bots.create_skill(name: string, skill: string, text: string): (boolean, string)
+	local clean = string.gsub(skill, "^%s*(.-)%s*$", "%1")
+	clean = string.gsub(clean, "%.[mM][dD]$", "")
+	-- A folder skill must not look like a flat .md skill to skill_path.
+	local path = bots.skill_path(name, clean)
+	if not path or string.lower(string.sub(clean, -3)) == ".md" then
+		return false, "技能名无效"
+	end
+	local dir = bots.dir(name) .. "/skills"
+	local sdir = dir .. "/" .. clean
+	tern.fs.mkdir(dir)
+	local entries = tern.fs.list(dir)
+	if tern.fs.exists(sdir) or tern.fs.exists(sdir .. ".md")
+		or table.find(entries, clean) or table.find(entries, clean .. ".md") then
+		return false, "技能已存在：" .. clean
+	end
+	tern.fs.mkdir(sdir)
+	local written, err = pcall(function()
+		tern.fs.write(path, text)
+		return true
+	end)
+	if not written then
+		-- tern.fs.remove is recursive with no empty-only variant; leave the folder rather than risk
+		-- deleting a file another process just created. Report it so the user can clean up.
+		return false, tostring(err) .. "（已创建的目录 skills/" .. clean .. " 未删除）"
+	end
+	return true, clean
 end
 
 function bots.delete_skill(name: string, skill: string): boolean
@@ -556,13 +665,28 @@ function bots.delete(name: string): boolean
 	return ok
 end
 
-function bots.clear_avatar_files(name: string)
+-- Plugin-managed avatar files only: legacy `avatar.<ext>` (any case) and import's
+-- `avatar-<unix time>-<6 digits>.<ext>`.
+function bots.is_avatar_file_name(file: string): boolean
+	local lower = string.lower(file)
+	return bots.mime_for_ext(lower) ~= nil
+		and (string.match(lower, "^avatar%.%a+$") ~= nil or string.match(lower, "^avatar%-%d%d%d%d%d%d%d%d%d%d+%-%d%d%d%d%d%d%.%a+$") ~= nil)
+end
+
+-- Removes through `rm` without -r, which refuses directories: a folder that happens to carry
+-- an avatar name is never deleted with its contents.
+function bots.clear_avatar_files(name: string, keep: string?)
 	local dir = bots.dir(name)
-	for _, cand in { "avatar.png", "avatar.jpg", "avatar.jpeg", "avatar.webp", "avatar.gif", "avatar.svg" } do
-		local p = dir .. "/" .. cand
-		if tern.fs.exists(p) then
-			pcall(tern.fs.remove, p)
+	local ok, entries = pcall(tern.fs.list, dir)
+	if not ok or type(entries) ~= "table" then return end
+	local argv = { "/bin/rm", "-f", "--" }
+	for _, cand in entries do
+		if cand ~= keep and bots.is_avatar_file_name(cand) then
+			table.insert(argv, dir .. "/" .. cand)
 		end
+	end
+	if #argv > 3 then
+		pcall(function() tern.process.run(argv, { timeout_ms = 5000 }):next(function() end) end)
 	end
 end
 
@@ -570,24 +694,29 @@ function bots.clear_avatar(name: string)
 	if not bots.is_bot(name) then
 		return
 	end
-	bots.clear_avatar_files(name)
-	bots.write_json(name, {
+	-- Old files go only once bot.json no longer points at them (a failed write raises first).
+	if not bots.write_json(name, {
 		avatarFile = tern.json.null,
 		avatarBlob = tern.json.null,
 		icon = tern.json.null,
-	})
+	}) then
+		error("保存头像设置失败：bot.json 无法编码", 0)
+	end
+	bots.clear_avatar_files(name)
 end
 
 function bots.set_icon(name: string, icon: string)
 	if not bots.is_bot(name) then
 		return
 	end
-	bots.clear_avatar_files(name)
-	bots.write_json(name, {
+	if not bots.write_json(name, {
 		avatarFile = tern.json.null,
 		avatarBlob = tern.json.null,
 		icon = icon,
-	})
+	}) then
+		error("保存头像设置失败：bot.json 无法编码", 0)
+	end
+	bots.clear_avatar_files(name)
 end
 
 local function prompt_text(name: string, skill_dir: string?): string
@@ -721,9 +850,10 @@ function bots.build_command(name: string, sid: string?, prompt: string?, reply_f
 	elseif agent == "pi" then
 		-- pi-acp spawns Pi through this wrapper, which installs the Bot's system prompt.
 		local prompt_file = bots.dir(name) .. "/.prompt.md"
-		tern.fs.write(prompt_file, prompt_text(name, skill_dir))
+		tern.fs.write(prompt_file, prompt_text(name, nil))
 		cmd = "PI_ACP_PI_COMMAND=" .. bots.shq(tern.plugin.dir .. "/lib/pi-bot.sh")
 			.. " TERN_BOT_PROMPT_FILE=" .. bots.shq(prompt_file) .. " " .. cmd
+		if skill_dir then cmd = "TERN_BOT_SKILL_DIR=" .. bots.shq(skill_dir) .. " " .. cmd end
 		if reply_file then cmd = "TERN_BOT_REPLY_FILE=" .. bots.shq(reply_file) .. " " .. cmd end
 		cmd ..= " --prompt " .. bots.shq(if prompt and prompt ~= "" then prompt else "你好")
 	else

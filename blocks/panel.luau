@@ -19,6 +19,8 @@ local MODEL_PAGE_SIZE = 6
 local ADD_DIR_FIELD = "adddir"
 local SKILL_NAME_FIELD = "skillname"
 local SKILL_BODY_FIELD = "skillbody"
+-- No `name:`: Pi then names the skill after its folder, so two new skills never collide.
+local NEW_SKILL_TEXT = "---\ndescription: \n---\n\n# Steps\n"
 local function is_field(ev_id: string?, suffix: string): boolean
 	if not ev_id then
 		return false
@@ -128,11 +130,9 @@ end
 
 local function read_last_failure(): { [string]: any }?
 	local ok, raw = pcall(tern.kv.get, "last_failure")
-	if ok and type(raw) == "table" and type(raw.line) == "string" then
-		return raw
-	end
-	return nil
+	return if ok and bots.is_recent_failure(raw) then raw else nil
 end
+
 local function folder_tail(path: string?): string
 	if not path or path == "" then
 		return ""
@@ -203,8 +203,8 @@ end
 local BOT_ORDER_KEY = "bot_order"
 
 local function apply_bot_order(items: { bots.BotMeta })
-	local order = tern.kv.get(BOT_ORDER_KEY)
-	if type(order) ~= "table" then return end
+	local ok, order = pcall(tern.kv.get, BOT_ORDER_KEY)
+	if not ok or type(order) ~= "table" then return end
 	local rank: { [string]: number } = {}
 	for i, name in ipairs(order) do
 		if type(name) == "string" then rank[name] = i end
@@ -310,11 +310,100 @@ end
 
 local function set_focus(s: any, field_id: string?)
 	s.focus = field_id
-	if field_id then
-		s.focus_req = field_id
-	else
+	s.focus_req = field_id
+	if not field_id then
 		s.cx:frame({ { "focus", (tern.json :: any).null } })
 	end
+end
+
+local function confirm_action(s: any, title: string, detail: string, label: string, run: () -> ())
+	s.confirm = { title = title, detail = detail, label = label, run = run, focus = s.focus }
+	set_focus(s, nil)
+end
+
+local function finish_confirmation(s: any, accepted: boolean)
+	local c = s.confirm
+	s.confirm = nil
+	set_focus(s, c.focus)
+	if accepted then c.run() end
+end
+
+local function discard_if_dirty(s: any, dirty: boolean, run: () -> ())
+	if dirty then
+		confirm_action(s, "丢弃未保存的修改？", "继续将丢弃当前草稿。", "丢弃并继续", run)
+	else
+		run()
+	end
+end
+
+local function template_icon(tpl: templates.BotTemplate): string?
+	return if tpl.id == "blank" then nil else tpl.icon
+end
+
+local function new_template_changed(d: any): boolean
+	return d.soul.text ~= d.original or d.icon ~= template_icon(templates.find(d.tpl))
+end
+
+local function has_unsaved_changes(d: any): boolean
+	if not d then return false end
+	if d.kind == "new" then
+		return new_template_changed(d) or d.name.text ~= ""
+	elseif d.kind == "soul" then
+		return d.soul.text ~= d.original
+	elseif d.kind == "memory" then
+		return d.mem.text ~= d.original or d.new_topic.text ~= ""
+	elseif d.kind == "skills" then
+		return d.body ~= nil and (d.body.text ~= d.original or (not d.active and d.new_name.text ~= ""))
+	elseif d.kind == "settings" then
+		local original = d.original
+		if d.agent ~= original.agent or d.model.text ~= (original.model or "") or d.thinking ~= (original.thinking or "")
+			or d.watch_failures ~= original.watch_failures or d.auto_tidy ~= original.auto_tidy
+			or d.new_dir.text ~= "" or #d.add_dirs ~= #original.add_dirs then
+			return true
+		end
+		for i, dir in d.add_dirs do
+			if dir ~= original.add_dirs[i] then return true end
+		end
+	end
+	return false
+end
+
+local function load_editor(s: any, d: any, field_key: string, focus: string): boolean
+	local text, err, missing = d.read()
+	if err then
+		s.cx:toast("error", "无法读取文件", err)
+		return false
+	end
+	d[field_key] = tf.new(text)
+	d.original = text
+	d.missing = missing
+	d.conflict = nil
+	s.dialog = d
+	set_focus(s, focus)
+	return true
+end
+
+local function write_document(s: any, write: () -> ...any): (boolean, any)
+	local ok, result, err = pcall(write)
+	if not ok or result == false then
+		s.cx:toast("error", "写入失败", if ok then err else tostring(result))
+		return false, nil
+	end
+	return true, err
+end
+
+local function save_editor(s: any, d: any, write: () -> ...any): boolean
+	local text, err, missing = d.read()
+	if err or text ~= d.original or missing ~= d.missing then
+		d.conflict = true
+		if err then
+			s.cx:toast("error", "无法核对文件，未保存", err)
+		else
+			s.cx:toast("info", "文件已被修改", "未覆盖磁盘内容。可点击「重新载入」。")
+		end
+		return false
+	end
+	return (write_document(s, write))
 end
 
 local function open_new_dialog(s: any)
@@ -324,7 +413,8 @@ local function open_new_dialog(s: any)
 		tpl = tpl.id,
 		name = tf.new(""),
 		soul = tf.new(tpl.soul),
-		icon = nil,
+		original = tpl.soul,
+		icon = template_icon(tpl),
 		err = nil,
 	}
 	set_focus(s, NEW_NAME_FIELD)
@@ -343,47 +433,66 @@ local function open_avatar_dialog(s: any, bot_name: string)
 end
 
 local function open_soul_dialog(s: any, bot_name: string)
-	s.dialog = {
+	load_editor(s, {
 		kind = "soul",
 		bot = bot_name,
-		soul = tf.new(bots.read_soul(bot_name)),
-		err = nil,
-	}
-	set_focus(s, EDIT_SOUL_FIELD)
+		read = function() return bots.read_soul(bot_name) end,
+	}, "soul", EDIT_SOUL_FIELD)
 end
 
 local function open_memory_dialog(s: any, bot_name: string, topic: string?)
-	local topics = bots.list_memory_topics(bot_name)
-	local text = if topic then bots.read_memory_topic(bot_name, topic) else bots.read_memory(bot_name)
-	s.dialog = {
+	load_editor(s, {
 		kind = "memory",
 		bot = bot_name,
 		topic = topic, -- nil = MEMORY.md
-		topics = topics,
-		mem = tf.new(text),
+		topics = bots.list_memory_topics(bot_name),
 		new_topic = tf.new(""),
-		err = nil,
-	}
-	set_focus(s, EDIT_MEM_FIELD)
+		read = function()
+			if topic then return bots.read_memory_topic(bot_name, topic) end
+			return bots.read_memory(bot_name)
+		end,
+	}, "mem", EDIT_MEM_FIELD)
 end
 
+-- nil selects the first existing skill; "" explicitly opens a new draft.
 local function open_skills_dialog(s: any, bot_name: string, skill_name: string?)
 	local skills = bots.list_skills(bot_name)
-	local active = skill_name
-	if not active and #skills > 0 then
-		active = skills[1]
+	local active = skill_name or skills[1]
+	local d: any = { kind = "skills", bot = bot_name, skills = skills }
+	if active and active ~= "" then
+		d.active = active
+		d.path = bots.skill_path(bot_name, active)
+		d.read = function() return bots.read_skill(bot_name, active) end
+		if load_editor(s, d, "body", SKILL_BODY_FIELD) or s.dialog then return end
+		-- On first open, leave just the tabs. A failed read never produces an editor.
+		d.active, d.path, d.read = nil, nil, nil
+		s.dialog = d
+		set_focus(s, nil)
+	else
+		d.original = NEW_SKILL_TEXT
+		d.body = tf.new(d.original)
+		d.new_name = tf.new("")
+		s.dialog = d
+		set_focus(s, SKILL_NAME_FIELD)
 	end
-	local text = if active then bots.read_skill(bot_name, active) else ""
-	s.dialog = {
-		kind = "skills",
-		bot = bot_name,
-		skills = skills,
-		active = active,
-		new_name = tf.new(""),
-		body = tf.new(text),
-		err = nil,
-	}
-	set_focus(s, if active then SKILL_BODY_FIELD else SKILL_NAME_FIELD)
+end
+
+local function create_memory_topic(s: any)
+	local d = s.dialog
+	local topic = string.gsub(d.new_topic.text, "^%s*(.-)%s*$", "%1")
+	if topic == "" then
+		d.err = "请输入主题文件名"
+		return
+	end
+	if string.sub(topic, -3) ~= ".md" then
+		topic ..= ".md"
+	end
+	discard_if_dirty(s, d.mem.text ~= d.original, function()
+		local ok = write_document(s, function()
+			return bots.write_memory_topic(d.bot, topic, "# " .. string.gsub(topic, "%.md$", "") .. "\n\n", true)
+		end)
+		if ok then open_memory_dialog(s, d.bot, topic) end
+	end)
 end
 
 local function load_settings_models(s: any, d: any)
@@ -418,7 +527,8 @@ local function open_settings_dialog(s: any, bot_name: string)
 		model_page = 1,
 		filter_models = false,
 		thinking = meta.thinking or "",
-		add_dirs = meta.add_dirs,
+		original = meta,
+		add_dirs = table.clone(meta.add_dirs),
 		new_dir = tf.new(""),
 		watch_failures = meta.watch_failures,
 		auto_tidy = meta.auto_tidy,
@@ -428,17 +538,26 @@ local function open_settings_dialog(s: any, bot_name: string)
 	load_settings_models(s, s.dialog)
 end
 
-local function open_delete_dialog(s: any, bot_name: string)
-	s.dialog = {
-		kind = "delete",
-		bot = bot_name,
-		err = nil,
-	}
-	set_focus(s, nil)
-end
 local function close_dialog(s: any)
 	s.dialog = nil
 	set_focus(s, nil)
+end
+
+local function request_close_dialog(s: any, after_close: (() -> ())?)
+	discard_if_dirty(s, has_unsaved_changes(s.dialog), function()
+		close_dialog(s)
+		if after_close then after_close() end
+	end)
+end
+
+local function delete_document(s: any, target: string, remove: () -> boolean): boolean
+	local ok, removed = pcall(remove)
+	if not ok or not removed then
+		s.cx:toast("error", "删除失败", if ok then target else tostring(removed))
+		return false
+	end
+	s.cx:toast("info", "已删除 " .. target)
+	return true
 end
 
 local function submit_new_dialog(s: any)
@@ -448,7 +567,11 @@ local function submit_new_dialog(s: any)
 	end
 	local name = string.gsub(d.name.text, "^%s*(.-)%s*$", "%1")
 	local tpl = templates.find(d.tpl)
-	local ok, err = bots.create(name, d.soul.text, d.icon, tpl.skills)
+	local called, ok, err = pcall(bots.create, name, d.soul.text, d.icon, tpl.skills)
+	if not called then
+		s.cx:toast("error", "写入失败", tostring(ok))
+		return
+	end
 	if not ok then
 		d.err = err or "Create failed"
 		return
@@ -464,7 +587,7 @@ local function submit_soul_dialog(s: any)
 	if not d or d.kind ~= "soul" then
 		return
 	end
-	bots.write_soul(d.bot, d.soul.text)
+	if not save_editor(s, d, function() bots.write_soul(d.bot, d.soul.text) end) then return end
 	reload_bots(s)
 	close_dialog(s)
 	s.cx:toast("info", "已保存人设", d.bot .. "/SOUL.md")
@@ -475,11 +598,11 @@ local function submit_memory_dialog(s: any)
 	if not d or d.kind ~= "memory" then
 		return
 	end
-	if d.topic then
-		bots.write_memory_topic(d.bot, d.topic, d.mem.text)
-	else
+	local saved = save_editor(s, d, function()
+		if d.topic then return bots.write_memory_topic(d.bot, d.topic, d.mem.text) end
 		bots.write_memory(d.bot, d.mem.text)
-	end
+	end)
+	if not saved then return end
 	reload_bots(s)
 	close_dialog(s)
 	s.cx:toast("info", "已保存记忆", if d.topic then d.bot .. "/memory/" .. d.topic else d.bot .. "/MEMORY.md")
@@ -487,26 +610,50 @@ end
 
 local function submit_skill_dialog(s: any)
 	local d = s.dialog
-	if not d or d.kind ~= "skills" then
+	if not d or d.kind ~= "skills" or not d.body then
 		return
 	end
-	local target = d.active
-	if not target or target == "" then
-		local raw = string.gsub(d.new_name.text, "^%s*(.-)%s*$", "%1")
-		if raw == "" then
+	if d.active then
+		if not save_editor(s, d, function() return bots.write_skill(d.bot, d.active, d.body.text) end) then return end
+	else
+		if not string.find(d.new_name.text, "%S") then
 			d.err = "请输入技能名（例如：code-audit）"
 			return
 		end
-		target = raw
+		local ok, name = write_document(s, function()
+			return bots.create_skill(d.bot, d.new_name.text, d.body.text)
+		end)
+		if not ok then return end
+		d.active = name
+		d.path = bots.skill_path(d.bot, name)
+		d.read = function() return bots.read_skill(d.bot, name) end
+		d.skills = bots.list_skills(d.bot)
 	end
-	if not bots.write_skill(d.bot, target, d.body.text) then
-		d.err = "技能名无效"
-		return
-	end
-	local saved_name = string.gsub(target, "%.md$", "")
+	d.original, d.missing, d.conflict, d.err = d.body.text, false, nil, nil
+	set_focus(s, SKILL_BODY_FIELD)
 	reload_bots(s)
-	open_skills_dialog(s, d.bot, saved_name)
-	s.cx:toast("info", "已保存技能", d.bot .. "/skills/" .. saved_name .. "/SKILL.md")
+	s.cx:toast("info", "已保存技能", d.path)
+	-- Saved either way; for Pi bots, Pi's own parser then says whether Pi will load it. Only the
+	-- latest save of this file counts, across reopened dialogs.
+	local path, text = d.path, d.body.text
+	s.skill_check_seq = s.skill_check_seq or {}
+	local seq = (s.skill_check_seq[path] or 0) + 1
+	s.skill_check_seq[path] = seq
+	if bots.get_meta(d.bot).agent ~= "pi" then return end
+	bots.check_skill(text, function(reason)
+		if not s.alive or s.skill_check_seq[path] ~= seq then return end
+		-- Another panel may have saved this file since; only report on what is still on disk.
+		local ok, now = pcall(tern.fs.read, path, math.max(1, #text))
+		if not ok or now ~= text then return end
+		if reason then s.cx:toast("error", "Pi 不会加载这个技能", reason) end
+		if s.dialog ~= d or d.path ~= path then return end
+		if reason and d.body.text == text then
+			d.err = "Pi 不会加载这个技能：" .. reason .. "。请在开头 --- 区块里把 description 写成非空文字"
+		elseif not reason and d.err and string.sub(d.err, 1, #"Pi 不会加载") == "Pi 不会加载" then
+			d.err = nil
+		end
+		s.cx:render()
+	end)
 end
 
 local function submit_settings_dialog(s: any)
@@ -515,14 +662,17 @@ local function submit_settings_dialog(s: any)
 		return
 	end
 	local model = string.gsub(d.model.text, "^%s*(.-)%s*$", "%1")
-	bots.write_json(d.bot, {
-		agent = d.agent,
-		model = if model ~= "" then model else tern.json.null,
-		thinking = if d.agent == "omp" and d.thinking and d.thinking ~= "" then d.thinking else tern.json.null,
-		addDirs = tern.json.array(d.add_dirs),
-		watchFailures = d.watch_failures == true,
-		autoTidy = d.auto_tidy == true,
-	})
+	local saved = write_document(s, function()
+		bots.write_json(d.bot, {
+			agent = d.agent,
+			model = if model ~= "" then model else tern.json.null,
+			thinking = if d.agent == "omp" and d.thinking and d.thinking ~= "" then d.thinking else tern.json.null,
+			addDirs = tern.json.array(d.add_dirs),
+			watchFailures = d.watch_failures == true,
+			autoTidy = d.auto_tidy == true,
+		})
+	end)
+	if not saved then return end
 	dispatch_window(s, { op = "sync_schedule" }, nil)
 	reload_bots(s)
 	close_dialog(s)
@@ -596,6 +746,29 @@ local function move_selection(s: any, delta: number)
 end
 
 local function build_layer(s: any): any?
+	local c = s.confirm
+	if c then
+		return ui.col({
+			ui.node("overlay", {
+				key = "confirm",
+				head = c.title,
+				icon = "warn",
+				size = "sm",
+				modal = true,
+				["end"] = "layer.confirm.end",
+				foot = "layer.confirm.foot",
+			}, {
+				ui.el("div", { class = "tb-note", text = c.detail }),
+				ui.el("div", { key = "foot", class = "tb-foot" }, {
+					ui.el("div", { class = "tb-grow" }),
+					btn("取消", "confirm-cancel"),
+					btn(c.label, "confirm-accept", { variant = "danger", icon = "warn" }),
+				}),
+				btn("", "confirm-cancel", { key = "end", variant = "ghost", size = "sm", icon = "x", title = "关闭" }),
+			}),
+		})
+	end
+
 	local d = s.dialog
 	if not d then
 		return nil
@@ -771,6 +944,7 @@ local function build_layer(s: any): any?
 			}),
 			ui.el("div", { key = "foot", class = "tb-foot" }, {
 				btn("在编辑器打开", "open-soul=" .. d.bot, { icon = "open" }),
+				if d.conflict then btn("重新载入", "dlg-reload", { icon = "revert" }) else nil,
 				ui.el("div", { class = "tb-grow" }),
 				btn("取消", "dlg-close"),
 				btn("保存", "dlg-save-soul", { variant = "primary", icon = "check" }),
@@ -836,6 +1010,7 @@ local function build_layer(s: any): any?
 		table.insert(body, ui.el("div", { key = "foot", class = "tb-foot" }, {
 			btn("外部打开", "open-path=" .. active_path, { icon = "open" }),
 			btn("整理记忆", "tidy=" .. d.bot, { icon = "wand" }),
+			if d.conflict then btn("重新载入", "dlg-reload", { icon = "revert" }) else nil,
 			ui.el("div", { class = "tb-grow" }),
 			btn("取消", "dlg-close"),
 			btn("保存", "dlg-save-mem", { variant = "primary", icon = "check" }),
@@ -863,7 +1038,7 @@ local function build_layer(s: any): any?
 		end
 		table.insert(tabs, ui.el("button", {
 			key = "sk-new",
-			class = "tb-tpl-chip" .. (if d.active == nil then " on" else ""),
+			class = "tb-tpl-chip" .. (if d.body and not d.active then " on" else ""),
 			actions = { click = "skill-tab=" },
 		}, {
 			ui.node("icon", { name = "plus" }),
@@ -875,7 +1050,7 @@ local function build_layer(s: any): any?
 			table.insert(body, ui.el("div", { class = "tb-err", text = d.err }))
 		end
 		table.insert(body, ui.el("div", { class = "tb-mem-tabs" }, tabs))
-		if not d.active then
+		if d.body and not d.active then
 			table.insert(body, ui.el("div", { key = "snf", class = "tb-field" }, {
 				ui.el("span", { class = "tb-label", text = "新技能名称（写入 skills/<name>/SKILL.md）" }),
 				ui.node("input", {
@@ -886,24 +1061,27 @@ local function build_layer(s: any): any?
 				}),
 			}))
 		end
-		table.insert(body, ui.el("div", { key = "sbf", class = "tb-field" }, {
-			ui.el("span", {
-				class = "tb-label",
-				text = if d.active then "~/bots/" .. d.bot .. "/skills/" .. d.active .. "/SKILL.md" else "SKILL.md 内容",
-			}),
-			ui.node("editor", {
-				key = "skillbody",
-				text = d.body.text,
-				cursor = tf.utf16(d.body),
-				maxLines = 11,
-				placeholder = "---\nname: my-skill\ndescription: When to use this skill\n---\n\n# Steps\n",
-			}),
-		}))
+		if d.body then
+			table.insert(body, ui.el("div", { key = "sbf", class = "tb-field" }, {
+				ui.el("span", {
+					class = "tb-label",
+					text = if d.path then "~/bots/" .. string.sub(d.path, #bots.ROOT + 2) else "SKILL.md 内容",
+				}),
+				ui.node("editor", {
+					key = "skillbody",
+					text = d.body.text,
+					cursor = tf.utf16(d.body),
+					maxLines = 11,
+					placeholder = "---\nname: my-skill\ndescription: When to use this skill\n---\n\n# Steps\n",
+				}),
+			}))
+		end
 		table.insert(body, ui.el("div", { key = "foot", class = "tb-foot" }, {
 			if d.active then btn("删除技能", "skill-del=" .. d.active, { variant = "danger", icon = "trash" }) else nil,
+			if d.conflict then btn("重新载入", "dlg-reload", { icon = "revert" }) else nil,
 			ui.el("div", { class = "tb-grow" }),
 			btn("取消", "dlg-close"),
-			btn("保存", "dlg-save-skill", { variant = "primary", icon = "check" }),
+			if d.body then btn("保存", "dlg-save-skill", { variant = "primary", icon = "check" }) else nil,
 		}))
 		table.insert(body, btn("", "dlg-close", { key = "end", variant = "ghost", size = "sm", icon = "x", title = "关闭" }))
 		return ui.col({
@@ -1055,30 +1233,6 @@ local function build_layer(s: any): any?
 				btn("", "dlg-close", { key = "end", variant = "ghost", size = "sm", icon = "x", title = "关闭" }),
 			}),
 		})
-	elseif d.kind == "delete" then
-		local body: { any } = {
-			ui.el("div", {
-				class = "tb-note",
-				text = "将删除 ~/bots/" .. d.bot .. "/ 及其 SOUL.md、MEMORY.md 和头像文件，不可恢复。",
-			}),
-			ui.el("div", { key = "foot", class = "tb-foot" }, {
-				ui.el("div", { class = "tb-grow" }),
-				btn("取消", "dlg-close"),
-				btn("删除", "dlg-delete-confirm", { variant = "danger", icon = "trash" }),
-			}),
-			btn("", "dlg-close", { key = "end", variant = "ghost", size = "sm", icon = "x", title = "关闭" }),
-		}
-		return ui.col({
-			ui.node("overlay", {
-				key = "dlg",
-				head = "删除 " .. d.bot .. "？",
-				icon = "warn",
-				size = "sm",
-				modal = true,
-				["end"] = "layer.dlg.end",
-				foot = "layer.dlg.foot",
-			}, body),
-		})
 	end
 	return nil
 end
@@ -1115,7 +1269,7 @@ local panel: BlockDef<any> = {
 					return
 				end
 				s.tick_n += 1
-				if not s.dialog then
+				if not s.dialog and not s.confirm then
 					if s.tick_n % 6 == 0 then
 						reload_bots(s)
 					else
@@ -1180,25 +1334,18 @@ local panel: BlockDef<any> = {
 		})
 
 		local fail_banner: any? = nil
-		if s.last_failure then
-			local target_bot = s.sel
-			for _, m in s.bots do
-				if m.watch_failures then
-					target_bot = m.name
-					break
-				end
-			end
-			if target_bot then
-				fail_banner = ui.el("div", { key = "failbar", class = "tb-fail-bar" }, {
-					ui.node("icon", { name = "warn" }),
-					ui.el("span", {
-						class = "tb-fail-text",
-						text = "exit " .. tostring(s.last_failure.status or 1) .. " · " .. string.sub(s.last_failure.line or "", 1, 24),
-					}),
-					btn("让 " .. target_bot .. " 诊断", "diagnose=" .. target_bot, { size = "sm", variant = "danger" }),
-					btn("", "dismiss-fail", { size = "sm", variant = "ghost", icon = "x", title = "忽略" }),
-				})
-			end
+		local fail = s.last_failure
+		local watcher = if bots.is_recent_failure(fail) then bots.watcher_bot() else nil
+		if watcher then
+			fail_banner = ui.el("div", { key = "failbar", class = "tb-fail-bar" }, {
+				ui.node("icon", { name = "warn" }),
+				ui.el("span", {
+					class = "tb-fail-text",
+					text = "exit " .. tostring(fail.status or 1) .. " · " .. string.sub(fail.line, 1, 24),
+				}),
+				btn("让 " .. watcher .. " 诊断", "diagnose=" .. watcher, { size = "sm", variant = "danger" }),
+				btn("", "dismiss-fail", { size = "sm", variant = "ghost", icon = "x", title = "忽略" }),
+			})
 		end
 
 		local rows: { any } = {}
@@ -1481,10 +1628,14 @@ local panel: BlockDef<any> = {
 	end,
 
 	key = function(s, k, _cx)
+		if s.confirm then
+			if k.name == "escape" then finish_confirmation(s, false) end
+			return true
+		end
 		local d = s.dialog
 		if d then
 			if k.name == "escape" then
-				close_dialog(s)
+				request_close_dialog(s)
 				return true
 			end
 			if d.kind == "new" then
@@ -1524,18 +1675,7 @@ local panel: BlockDef<any> = {
 			elseif d.kind == "memory" then
 				if s.focus == NEW_TOPIC_FIELD then
 					if k.name == "enter" then
-						local topic = string.gsub(d.new_topic.text, "^%s*(.-)%s*$", "%1")
-						if topic ~= "" then
-							if string.sub(topic, -3) ~= ".md" then
-								topic ..= ".md"
-							end
-							if bots.valid_name(topic) then
-								bots.write_memory_topic(d.bot, topic, "# " .. string.gsub(topic, "%.md$", "") .. "\n\n")
-								open_memory_dialog(s, d.bot, topic)
-							else
-								d.err = "主题文件名无效"
-							end
-						end
+						create_memory_topic(s)
 						return true
 					end
 					return tf.key(d.new_topic, k, false)
@@ -1551,13 +1691,13 @@ local panel: BlockDef<any> = {
 				end
 				return true
 			elseif d.kind == "skills" then
-				if s.focus == SKILL_NAME_FIELD then
+				if s.focus == SKILL_NAME_FIELD and not d.active and d.new_name then
 					if k.name == "enter" or k.name == "tab" then
 						set_focus(s, SKILL_BODY_FIELD)
 						return true
 					end
 					return tf.key(d.new_name, k, false)
-				elseif s.focus == SKILL_BODY_FIELD then
+				elseif s.focus == SKILL_BODY_FIELD and d.body then
 					if k.name == "enter" and (k.meta or k.ctrl) then
 						submit_skill_dialog(s)
 						return true
@@ -1591,16 +1731,6 @@ local panel: BlockDef<any> = {
 						return true
 					end
 					return tf.key(d.new_dir, k, false)
-				end
-				return true
-			elseif d.kind == "delete" then
-				if k.name == "enter" then
-					local target = d.bot
-					bots.delete(target)
-					reload_bots(s)
-					close_dialog(s)
-					s.cx:toast("info", "已删除 " .. target)
-					return true
 				end
 				return true
 			end
@@ -1658,6 +1788,13 @@ local panel: BlockDef<any> = {
 	end,
 
 	event = function(s, ev, cx)
+		if s.confirm then
+			if ev.ev == "action" and (ev.act == "confirm-accept" or ev.act == "confirm-cancel") then
+				finish_confirmation(s, ev.act == "confirm-accept")
+				cx:render()
+			end
+			return
+		end
 		if ev.ev == "focus" and ev.id then
 			if is_field(ev.id, "search") then
 				s.focus = SEARCH_FIELD
@@ -1745,7 +1882,16 @@ local panel: BlockDef<any> = {
 			end
 		end
 
-		if act == "reorder-bot" then
+		if act == "request-close-sidebar" then
+			-- The window owns pane removal and focus restoration, not the block.
+			local window_key = val or ev.window
+			-- The quick-ask box holds a draft too; closing the pane would drop it.
+			local ask_dirty = string.find(s.ask.text, "%S") ~= nil
+			discard_if_dirty(s, ask_dirty or has_unsaved_changes(s.dialog), function()
+				if s.dialog then close_dialog(s) end
+				dispatch_window(s, { op = "close_sidebar", pane = s.cx.pane }, window_key)
+			end)
+		elseif act == "reorder-bot" then
 			move_bot(s, ev.item, ev.value)
 		elseif act == "clear" and ev.id == SEARCH_FIELD then
 			tf.set(s.query, "")
@@ -1760,12 +1906,14 @@ local panel: BlockDef<any> = {
 			s.multi[val] = if s.multi[val] then nil else true
 			s.sel = val
 		elseif act == "diagnose" and val then
-			dispatch_window(s, { op = "diagnose", bot = val }, ev.window)
-			s.last_failure = nil
+			if val == bots.watcher_bot() and read_last_failure() then
+				dispatch_window(s, { op = "diagnose", bot = val }, ev.window)
+				s.last_failure = nil
+			end
 		elseif act == "dismiss-fail" then
 			pcall(tern.kv.set, "last_failure", nil)
 			s.last_failure = nil
-		elseif act == "new" then
+		elseif act == "new" and not s.dialog then
 			open_new_dialog(s)
 		elseif act == "select" and val then
 			s.sel = val
@@ -1822,67 +1970,69 @@ local panel: BlockDef<any> = {
 		elseif act == "stop-pane" and val then
 			local p = tonumber(val)
 			if p then
-				dispatch_window(s, { op = "stop_pane", pane = p }, ev.window)
-				tern.timer(250, function()
-					if s.alive then
-						s.live = read_live_by_bot()
-						s.cx:render()
-					end
+				confirm_action(s, "关闭会话？", "将关闭会话 #" .. tostring(p) .. " 并停止其中正在执行的工作。", "关闭会话", function()
+					dispatch_window(s, { op = "stop_pane", pane = p }, ev.window)
+					tern.timer(250, function()
+						if s.alive then
+							s.live = read_live_by_bot()
+							s.cx:render()
+						end
+					end)
 				end)
 			end
 		elseif act == "ask-send" and val then
 			send_quick_ask(s, val, ev.window)
-		elseif act == "avatar" and val then
+		elseif act == "avatar" and val and not s.dialog then
 			s.sel = val
 			open_avatar_dialog(s, val)
-		elseif act == "soul" and val then
+		elseif act == "soul" and val and not s.dialog then
 			s.sel = val
 			open_soul_dialog(s, val)
-		elseif act == "mem" and val then
+		elseif act == "mem" and val and not s.dialog then
 			s.sel = val
 			open_memory_dialog(s, val, nil)
 		elseif act == "mem-tab" and s.dialog and s.dialog.kind == "memory" then
+			local d = s.dialog
 			local topic = if val and val ~= "" then val else nil
-			open_memory_dialog(s, s.dialog.bot, topic)
-		elseif act == "mem-new-topic" and s.dialog and s.dialog.kind == "memory" then
-			local topic = string.gsub(s.dialog.new_topic.text, "^%s*(.-)%s*$", "%1")
-			if topic == "" then
-				s.dialog.err = "请输入主题文件名"
-			else
-				if string.sub(topic, -3) ~= ".md" then
-					topic ..= ".md"
-				end
-				if bots.valid_name(topic) then
-					bots.write_memory_topic(s.dialog.bot, topic, "# " .. string.gsub(topic, "%.md$", "") .. "\n\n")
-					open_memory_dialog(s, s.dialog.bot, topic)
-				else
-					s.dialog.err = "主题文件名无效"
-				end
+			if topic ~= d.topic then
+				discard_if_dirty(s, has_unsaved_changes(d), function() open_memory_dialog(s, d.bot, topic) end)
 			end
-		elseif act == "mem-del-topic" and s.dialog and s.dialog.kind == "memory" and val and val ~= "" then
-			bots.delete_memory_topic(s.dialog.bot, val)
-			reload_bots(s)
-			open_memory_dialog(s, s.dialog.bot, nil)
-		elseif act == "skills" and val then
+		elseif act == "mem-new-topic" and s.dialog and s.dialog.kind == "memory" then
+			create_memory_topic(s)
+		elseif act == "mem-del-topic" and s.dialog and s.dialog.kind == "memory" and val and val == s.dialog.topic then
+			local d = s.dialog
+			local detail = "将永久删除 memory/" .. val .. "。"
+			if has_unsaved_changes(d) then detail ..= " 当前草稿也会丢弃。" end
+			confirm_action(s, "删除记忆主题？", detail, "删除主题", function()
+				if delete_document(s, "memory/" .. val, function() return bots.delete_memory_topic(d.bot, val) end) then
+					close_dialog(s)
+					reload_bots(s)
+					open_memory_dialog(s, d.bot, nil)
+				end
+			end)
+		elseif act == "skills" and val and not s.dialog then
 			s.sel = val
 			open_skills_dialog(s, val, nil)
 		elseif act == "skill-tab" and s.dialog and s.dialog.kind == "skills" then
-			local sk = if val and val ~= "" then val else nil
-			if sk then
-				open_skills_dialog(s, s.dialog.bot, sk)
-			else
-				s.dialog.active = nil
-				s.dialog.new_name = tf.new("")
-				s.dialog.body = tf.new("---\nname: new-skill\ndescription: \n---\n\n# Steps\n")
-				set_focus(s, SKILL_NAME_FIELD)
+			local d = s.dialog
+			local sk = val or ""
+			if sk ~= (d.active or "") or not d.body then
+				discard_if_dirty(s, has_unsaved_changes(d), function() open_skills_dialog(s, d.bot, sk) end)
 			end
-		elseif act == "skill-del" and s.dialog and s.dialog.kind == "skills" and val and val ~= "" then
-			bots.delete_skill(s.dialog.bot, val)
-			reload_bots(s)
-			open_skills_dialog(s, s.dialog.bot, nil)
+		elseif act == "skill-del" and s.dialog and s.dialog.kind == "skills" and val and val == s.dialog.active then
+			local d = s.dialog
+			local detail = "将永久删除 skills/" .. val .. "。"
+			if has_unsaved_changes(d) then detail ..= " 当前草稿也会丢弃。" end
+			confirm_action(s, "删除技能？", detail, "删除技能", function()
+				if delete_document(s, "skills/" .. val, function() return bots.delete_skill(d.bot, val) end) then
+					close_dialog(s)
+					reload_bots(s)
+					open_skills_dialog(s, d.bot, nil)
+				end
+			end)
 		elseif act == "dlg-save-skill" then
 			submit_skill_dialog(s)
-		elseif act == "settings" and val then
+		elseif act == "settings" and val and not s.dialog then
 			s.sel = val
 			open_settings_dialog(s, val)
 		elseif act == "set-agent" and val and bots.AGENT_LABELS[val] and s.dialog and s.dialog.kind == "settings" then
@@ -1934,44 +2084,59 @@ local panel: BlockDef<any> = {
 		elseif act == "dlg-save-settings" then
 			submit_settings_dialog(s)
 		elseif act == "tidy" and val then
-			close_dialog(s)
-			dispatch_window(s, { op = "tidy", bot = val }, ev.window)
+			discard_if_dirty(s, has_unsaved_changes(s.dialog), function()
+				close_dialog(s)
+				dispatch_window(s, { op = "tidy", bot = val }, ev.window)
+			end)
 		elseif act == "open-soul" and val then
 			dispatch_window(s, { op = "open", path = bots.dir(val) .. "/SOUL.md" }, ev.window)
 		elseif act == "open-mem" and val then
 			dispatch_window(s, { op = "open", path = bots.dir(val) .. "/MEMORY.md" }, ev.window)
 		elseif act == "open-path" and val then
 			dispatch_window(s, { op = "open", path = val }, ev.window)
-		elseif act == "delete" and val then
+		elseif act == "delete" and val and not s.dialog then
 			s.sel = val
-			open_delete_dialog(s, val)
+			confirm_action(s, "删除 " .. val .. "？",
+				"将删除整个 ~/bots/" .. val .. "/，包括 memory、skills、sessions、bot.json 及其他文件，不可恢复。",
+				"删除", function()
+					if delete_document(s, val, function() return bots.delete(val) end) then reload_bots(s) end
+				end)
 		elseif act == "dlg-close" then
-			close_dialog(s)
+			request_close_dialog(s)
+		elseif act == "dlg-reload" and s.dialog and s.dialog.conflict then
+			local d = s.dialog
+			discard_if_dirty(s, has_unsaved_changes(d), function()
+				if d.kind == "soul" then
+					open_soul_dialog(s, d.bot)
+				elseif d.kind == "memory" then
+					open_memory_dialog(s, d.bot, d.topic)
+				elseif d.kind == "skills" then
+					open_skills_dialog(s, d.bot, d.active)
+				end
+			end)
 		elseif act == "dlg-create" then
 			submit_new_dialog(s)
 		elseif act == "dlg-save-soul" then
 			submit_soul_dialog(s)
 		elseif act == "dlg-save-mem" then
 			submit_memory_dialog(s)
-		elseif act == "dlg-delete-confirm" and s.dialog and s.dialog.kind == "delete" then
-			local target = s.dialog.bot
-			bots.delete(target)
-			reload_bots(s)
-			close_dialog(s)
-			cx:toast("info", "已删除 " .. target)
 		elseif act == "new-tpl" and s.dialog and s.dialog.kind == "new" and val then
+			local d = s.dialog
 			local tpl = templates.find(val)
-			s.dialog.tpl = tpl.id
-			s.dialog.soul = tf.new(tpl.soul)
-			s.dialog.icon = if tpl.id == "blank" then nil else tpl.icon
+			if tpl.id ~= d.tpl then
+				discard_if_dirty(s, new_template_changed(d), function()
+					d.tpl = tpl.id
+					d.soul = tf.new(tpl.soul)
+					d.original = tpl.soul
+					d.icon = template_icon(tpl)
+				end)
+			end
 		elseif act == "new-icon" and s.dialog and s.dialog.kind == "new" then
 			s.dialog.icon = if val and val ~= "" then val else nil
 		elseif act == "av-icon" and s.dialog and s.dialog.kind == "avatar" and val and val ~= "" then
-			bots.set_icon(s.dialog.bot, val)
-			reload_bots(s)
+			if write_document(s, function() bots.set_icon(s.dialog.bot, val) end) then reload_bots(s) end
 		elseif act == "av-reset" and s.dialog and s.dialog.kind == "avatar" then
-			bots.clear_avatar(s.dialog.bot)
-			reload_bots(s)
+			if write_document(s, function() bots.clear_avatar(s.dialog.bot) end) then reload_bots(s) end
 		elseif act == "av-pick" and s.dialog and s.dialog.kind == "avatar" then
 			local bot_name = s.dialog.bot
 			s.dialog.picking = true
@@ -1989,12 +2154,9 @@ local panel: BlockDef<any> = {
 						s.cx:toast("error", "设置头像失败", err)
 					end
 				elseif path then
-					local ok, ierr = avatars.import_image_file(bot_name, path)
-					if ok then
+					if write_document(s, function() return avatars.import_image_file(bot_name, path) end) then
 						reload_bots(s)
 						s.cx:toast("info", "已更新头像", bot_name)
-					elseif s.dialog and s.dialog.kind == "avatar" then
-						s.dialog.err = ierr
 					end
 				end
 				s.cx:render()
