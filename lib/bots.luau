@@ -834,7 +834,7 @@ function bots.load_session_heads(recs: { SessionRec }, done: () -> ())
 	if #recs == 0 then
 		return
 	end
-	local argv = { "sh", "-c", 'for f in "$@"; do printf "@@%s\\n" "$f"; head -n 8 "$f"; done', "sh" }
+	local argv = { "sh", "-c", 'for f in "$@"; do printf "@@%s\\n" "$f"; head -n 25 "$f"; done', "sh" }
 	for _, r in recs do
 		table.insert(argv, r.path)
 	end
@@ -933,9 +933,10 @@ function bots.build_command(name: string, sid: string?, prompt: string?, reply_f
 			cmd ..= " --prompt " .. bots.shq(prompt)
 		end
 	else
-		local context = prompt_text(name, skill_dir)
-		local msg = if prompt and prompt ~= "" then context .. "\n\n本轮用户消息：\n" .. prompt else context
-		cmd ..= " --prompt " .. bots.shq(msg)
+		if prompt and prompt ~= "" then
+			local context = prompt_text(name, skill_dir)
+			cmd ..= " --prompt " .. bots.shq(context .. "\n\n本轮用户消息：\n" .. prompt)
+		end
 	end
 	local settings_match = agent == agent_for(json)
 	if settings_match and type(json.model) == "string" and json.model ~= "" then
@@ -945,7 +946,7 @@ function bots.build_command(name: string, sid: string?, prompt: string?, reply_f
 	if agent == "omp" and settings_match and type(thinking) == "string" and thinking ~= "" and table.find(bots.THINKING_CHOICES, thinking) then
 		cmd ..= " --thinking " .. bots.shq(thinking)
 	end
-	if type(json.addDirs) == "table" then
+	if (agent == "omp" or agent == "claude" or agent == "codex") and type(json.addDirs) == "table" then
 		for _, dir in json.addDirs do
 			if type(dir) == "string" and dir ~= "" then
 				cmd ..= " --add-dir " .. bots.shq(dir)

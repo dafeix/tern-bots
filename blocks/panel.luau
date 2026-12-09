@@ -320,8 +320,8 @@ local function render_bot_tree(s: any, m: bots.BotMeta, entries: { any }, titles
 			class = "tb-tree-row tb-sess tb-hist",
 			title = ttl .. "\n" .. (rec.cwd or "") .. "\n点击恢复此会话（右键可删除）",
 			actions = {
-				click = "resume-session=" .. rec.id,
-				menu = { { id = "del-session=" .. rec.id, label = "删除历史会话", icon = "trash", danger = true } },
+				click = "resume-session=" .. m.name .. "\t" .. rec.id,
+				menu = { { id = "del-session=" .. m.name .. "\t" .. rec.id, label = "删除历史会话", icon = "trash", danger = true } },
 			},
 		}, {
 			ui.el("span", { class = "tb-dot" }),
@@ -2328,26 +2328,36 @@ local panel: BlockDef<any> = {
 				end
 			end)
 		elseif act == "resume-session" and val then
+			local bot_name, sid = string.match(val, "^([^\t]+)\t(.+)$")
+			bot_name = bot_name or s.sel
+			sid = sid or val
 			local rec: any = nil
-			for _, r in history_for(s, s.sel) do
-				if r.id == val then
-					rec = r
-					break
+			if bot_name then
+				for _, r in history_for(s, bot_name) do
+					if r.id == sid then
+						rec = r
+						break
+					end
 				end
 			end
-			if rec and s.sel then
-				dispatch_window(s, { op = "resume", bot = s.sel, sid = rec.id, cwd = rec.cwd, agent = rec.agent }, ev.window)
+			if rec and bot_name then
+				dispatch_window(s, { op = "resume", bot = bot_name, sid = rec.id, cwd = rec.cwd, agent = rec.agent }, ev.window)
 				s.hist = nil
 			end
 		elseif act == "del-session" and val then
+			local bot_name, sid = string.match(val, "^([^\t]+)\t(.+)$")
+			bot_name = bot_name or s.sel
+			sid = sid or val
 			local rec: any = nil
-			for _, r in history_for(s, s.sel) do
-				if r.id == val then
-					rec = r
-					break
+			if bot_name then
+				for _, r in history_for(s, bot_name) do
+					if r.id == sid then
+						rec = r
+						break
+					end
 				end
 			end
-			if rec and s.sel then
+			if rec and bot_name then
 				local ttl = if rec.title ~= "" then rec.title else rec.id
 				confirm_action(s, "删除历史会话？", "将永久删除「" .. ttl .. "」的会话记录。", "删除", function()
 					bots.delete_session(rec.path)

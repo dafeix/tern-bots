@@ -484,7 +484,7 @@ local function anchor_pane(cx: WindowCx): number?
 			end
 		end
 	end
-	return f
+	return nil
 end
 
 -- Keep the sidebar and existing layout intact. Prefer growing the Bot area
@@ -503,7 +503,7 @@ local function bot_split(cx: WindowCx, anchor: number): (number?, ("right" | "do
 	local best_rank, best_area = 0, 0
 	local function visit(node: any, width: number, height: number)
 		if node.pane then
-			if sidebar[node.pane] and node.pane ~= anchor then return end
+			if sidebar[node.pane] then return end
 			local right = width >= 0.44 and height >= 0.24
 			local down = width >= 0.22 and height >= 0.48
 			if not right and not down then return end
@@ -686,8 +686,9 @@ tern.route.open(function(req, cx)
 	-- The claim file lives in the request dir, so every window VM and a reloaded plugin see it,
 	-- and botctl's cleanup removes it with the request. A reopen never starts the batch twice,
 	-- even when writing the result failed.
-	if tern.fs.exists(claim_path) or tern.fs.exists(result_path) or not tern.fs.exists(path) then return { handled = true } end
-	if not pcall(tern.fs.write, claim_path, "") then return { handled = true } end
+	if tern.fs.exists(result_path) or not tern.fs.exists(path) then return { handled = true } end
+	-- Atomic claim across window VMs via mkdir (fail if already claimed).
+	if not pcall(tern.fs.mkdir, claim_path) then return { handled = true } end
 	local function respond(value)
 		-- The CLI may have given up and removed its directory meanwhile.
 		if tern.fs.exists(path) then pcall(tern.fs.write, result_path, tern.json.encode(value)) end
@@ -830,11 +831,35 @@ local function close_sidebar(cx: WindowCx, pane: number)
 	end
 end
 
+local function open_sidebar(cx: WindowCx, tab: number, anchor: number, automatic: boolean): number?
+	pcall(tern.fs.remove, tern.plugin.data .. "/panel-cols")
+	local focused = cx.session:focused()
+	local pane = cx.layout:split(anchor, "left", { block = KIND })
+	if pane == nil and not automatic then
+		pane = cx:new_block(KIND, {}, "split")
+	end
+	if pane == nil then return nil end
+	prev_focus[pane] = anchor
+	if automatic then cx.layout:focus(focused or anchor) end
+	sync_panel_session_map(cx)
+
+	tern.timer(400, function(cx2: WindowCx)
+		local ok, data = pcall(tern.fs.read, tern.plugin.data .. "/panel-cols")
+		if not ok or type(data) ~= "string" then return end
+		local c = tonumber(data)
+		local placed = panel_side(cx2, tab, pane :: number)
+		if c ~= nil and c > WIDTH + 2 and (placed == "left" or placed == "right") then
+			cx2.layout:resize(pane :: number, if placed == "left" then "right" else "left", -(c - WIDTH))
+		end
+	end)
+	return pane
+end
+
 local function toggle_sidebar(cx: WindowCx)
 	local f = cx.session:focused()
 	local fi = find_pane(cx, f)
 	local tab = if fi then fi.tab else nil
-	if tab == nil then
+	if tab == nil or f == nil then
 		return
 	end
 
@@ -859,31 +884,9 @@ local function toggle_sidebar(cx: WindowCx)
 		return
 	end
 
-	pcall(tern.fs.remove, tern.plugin.data .. "/panel-cols")
-	local new_pane = if f ~= nil then cx.layout:split(f, "left", { block = KIND }) else nil
-	if new_pane == nil then
-		new_pane = cx:new_block(KIND, {}, "split")
-	end
-	if new_pane == nil then
+	if open_sidebar(cx, tab, f, false) == nil then
 		cx:toast("error", "Bots sidebar unavailable", "Run tern plugin reload tern-bots")
-		return
 	end
-	if f ~= nil then
-		prev_focus[new_pane] = f
-	end
-	sync_panel_session_map(cx)
-
-	tern.timer(400, function(cx2: WindowCx)
-		local ok, data = pcall(tern.fs.read, tern.plugin.data .. "/panel-cols")
-		if not ok or type(data) ~= "string" then
-			return
-		end
-		local c = tonumber(data)
-		local placed = panel_side(cx2, tab :: number, new_pane :: number)
-		if c ~= nil and c > WIDTH + 2 and (placed == "left" or placed == "right") then
-			cx2.layout:resize(new_pane :: number, if placed == "left" then "right" else "left", -(c - WIDTH))
-		end
-	end)
 end
 
 local function pick_bot(cx: WindowCx, placeholder: string, cb: (name: string, cx: WindowCx) -> ())
@@ -1248,6 +1251,32 @@ tern.command({
 	end,
 })
 
+-- Remember existing tabs so revisiting one does not undo a manual sidebar close.
+local known_tabs: { [number]: boolean } = {}
+local tabs_seeded = false
+tern.timer(0, function(cx)
+	if not cx then return end
+	for _, tab in cx.session:tabs() do known_tabs[tab.id] = true end
+	tabs_seeded = true
+end)
+
+local function init_tab_sidebar(cx: WindowCx, tab: number, preferred: number?)
+	local anchor: number? = nil
+	for _, pane in cx.session:panes() do
+		if pane.tab == tab then
+			if pane.block == KIND then
+				known_tabs[tab] = true
+				return
+			end
+			if anchor == nil or pane.pane == preferred then anchor = pane.pane end
+		end
+	end
+	if anchor then
+		known_tabs[tab] = true
+		open_sidebar(cx, tab, anchor, true)
+	end
+end
+
 -- Live tracking events
 tern.on("window_start", function(cx: WindowCx)
 	local tsid = current_session_id(cx)
@@ -1256,7 +1285,9 @@ tern.on("window_start", function(cx: WindowCx)
 	ensure_auto_tidy_schedule()
 end)
 
-tern.on("focus", function(_ev: any, cx: WindowCx)
+tern.on("focus", function(ev: { pane: number, tab: number }, cx: WindowCx)
+	-- Daemon-created tabs, including a new session's first tab, may not emit tab_created.
+	if tabs_seeded and not known_tabs[ev.tab] then init_tab_sidebar(cx, ev.tab, ev.pane) end
 	local tsid = current_session_id(cx)
 	if tsid ~= nil then pcall(tern.kv.set, "active_session_id", tsid) end
 	sync_panel_session_map(cx)
@@ -1268,6 +1299,14 @@ tern.on("focus", function(_ev: any, cx: WindowCx)
 	local entries = collect_live_bots(cx)
 	pcall(tern.kv.set, kv_for_session("live_snapshot", tsid), tern.json.array(entries))
 	pcall(tern.kv.set, kv_for_session("window_nav", tsid), tern.json.array(collect_window_nav(cx, tsid)))
+end)
+
+tern.on("tab_created", function(ev: { tab: number }, cx: WindowCx)
+	if not known_tabs[ev.tab] then init_tab_sidebar(cx, ev.tab, cx.session:focused()) end
+end)
+
+tern.on("tab_closed", function(ev: { tab: number }, _cx: WindowCx)
+	known_tabs[ev.tab] = nil
 end)
 
 tern.on("pane_created", function(_ev: PaneEvent, cx: WindowCx)
@@ -1502,6 +1541,7 @@ tern.carly.export("list_bots", {
 	sig = "() -> {{name: string, about: string, live: {{pane: number, cwd: string, state: string}}}}",
 	doc = "The persona bots under ~/bots with their SOUL.md first line and any currently running panes.",
 }, function(cx: any)
+	local out: { any } = {}
 	local tsid = if cx then current_session_id(cx) else nil
 	local ok, snap = pcall(tern.kv.get, kv_for_session("live_snapshot", tsid))
 	local live_by_bot: { [string]: { any } } = {}
@@ -1544,10 +1584,15 @@ tern.carly.export("ask_bot", {
 		end
 	end
 	if target_pane then
-		cx.agents:ask(target_pane, prompt)
-		await_reply(cx, target_pane, nil, 115000, nil, function(text, err)
-			reply(target_pane :: number, text, err)
+		local ok, err = pcall(function()
+			cx.agents:ask(target_pane, prompt)
+			await_reply(cx, target_pane, nil, 115000, nil, function(text, err2)
+				reply(target_pane :: number, text, err2)
+			end)
 		end)
+		if not ok then
+			reply(target_pane, nil, tostring(err))
+		end
 	else
 		start_and_await(cx, bot, prompt, cwd, 115000, reply)
 	end
