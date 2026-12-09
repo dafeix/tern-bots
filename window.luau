@@ -529,8 +529,8 @@ local function bot_split(cx: WindowCx, anchor: number): (number?, ("right" | "do
 	return best, direction
 end
 
--- Opens in a new tab by default; when `split_anchor` is passed (e.g. collaborative
--- dispatch or explicit split), splits beside/below that pane, falling back to a tab.
+-- Splits a suitable pane in the current tab by default (via `split_anchor` or `anchor_pane(cx)`),
+-- falling back to a new tab only when no pane in the tab can accommodate a split.
 -- `prompt` is the first message; `session_id` resumes sidebar history.
 local function start_bot(cx: WindowCx, name: string, prompt: string, cwd_override: string?, session_id: string?, split_anchor: number?, reply_file: string?, resume_agent: string?): (number, string)
 	if not bots.is_bot(name) then
@@ -540,8 +540,9 @@ local function start_bot(cx: WindowCx, name: string, prompt: string, cwd_overrid
 	local cmd, sid, agent = bots.build_command(name, session_id, prompt, reply_file, tsid, resume_agent)
 	local target_cwd = if type(cwd_override) == "string" and cwd_override ~= "" then cwd_override else bots.dir(name)
 	local pane: number? = nil
-	if split_anchor then
-		local target, direction = bot_split(cx, split_anchor)
+	local anchor = split_anchor or anchor_pane(cx)
+	if anchor then
+		local target, direction = bot_split(cx, anchor)
 		if target and direction then
 			pane = cx.layout:split(target, direction, { cwd = target_cwd, command = cmd })
 		end
@@ -1396,8 +1397,7 @@ tern.route.link(function(link: any, cx: WindowCx)
 		local ok3, err3 = pcall(function()
 			local cwd = if type(payload.cwd) == "string" and payload.cwd ~= "" then payload.cwd else nil
 			local prompt = if type(payload.prompt) == "string" then payload.prompt else ""
-			local split_anchor = if payload.split then anchor_pane(cx) else nil
-			start_bot(cx, payload.bot, prompt, cwd, nil, split_anchor)
+			start_bot(cx, payload.bot, prompt, cwd)
 		end)
 		if not ok3 then
 			cx:toast("error", "启动失败", tostring(err3))
@@ -1408,8 +1408,7 @@ tern.route.link(function(link: any, cx: WindowCx)
 			if cwd then
 				bots.add_workspace(payload.bot, cwd)
 			end
-			local split_anchor = if payload.split then anchor_pane(cx) else nil
-			start_bot(cx, payload.bot, "", cwd, nil, split_anchor)
+			start_bot(cx, payload.bot, "", cwd)
 		end)
 		if not ok3 then
 			cx:toast("error", "启动失败", tostring(err3))

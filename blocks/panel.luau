@@ -498,8 +498,7 @@ local function bot_actions(m: bots.BotMeta, live_entry: any?): { any }
 	if live_entry then
 		table.insert(items, { id = "focus-pane=" .. tostring(live_entry.pane), label = "切到活跃会话", icon = "eye" })
 	end
-	table.insert(items, { id = "chat-here=" .. m.name, label = "新 Tab 对话（当前目录）", icon = "folder" })
-	table.insert(items, { id = "chat-split=" .. m.name, label = "在右侧分屏对话", icon = "layout" })
+	table.insert(items, { id = "chat-here=" .. m.name, label = "分屏对话（当前目录）", icon = "folder" })
 	table.insert(items, { id = "chat=" .. m.name, label = "在 Bot 目录对话", icon = "terminal" })
 	table.insert(items, { id = "avatar=" .. m.name, label = "设置头像…", icon = "user" })
 	table.insert(items, { id = "soul=" .. m.name, label = "编辑人设…", icon = "pen" })
