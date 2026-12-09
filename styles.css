@@ -222,7 +222,12 @@
 		font-size: 11px;
 		line-height: 1;
 		cursor: pointer;
+		opacity: 0;
+		transition: opacity 120ms var(--ease), background 120ms var(--ease);
 	}
+	.tb-row:hover .tb-fold-btn,
+	.tb-row.sel .tb-fold-btn,
+	.tb-fold-btn:focus-visible { opacity: 1; }
 	.tb-fold-btn:hover { background: var(--l1); color: var(--t1); }
 	.tb-tree {
 		display: flex;
@@ -379,8 +384,8 @@
 		display: flex;
 		align-items: center;
 		gap: 8px;
-		min-height: 44px;
-		padding: 5px 8px;
+		min-height: 42px;
+		padding: 4px 8px;
 		border-radius: 6px;
 		cursor: pointer;
 		transition: background 120ms var(--ease);
@@ -445,8 +450,9 @@
 	}
 	.tb-row-sub,
 	.tb-dock-meta {
-		font-size: 12px;
+		font-size: 11px;
 		color: var(--t3);
+		opacity: 0.72;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;

@@ -1792,8 +1792,25 @@ local panel: BlockDef<any> = {
 				local targets = bot_dispatching[m.name]
 				local is_dispatching = targets ~= nil and #targets > 0
 				local from_bot = bot_dispatched_by[m.name]
+				local clean_about = m.about
+				if clean_about ~= "" then
+					local p1 = "你是" .. m.name
+					local p2 = "你叫" .. m.name
+					if string.sub(clean_about, 1, #p1) == p1 then
+						clean_about = string.sub(clean_about, #p1 + 1)
+					elseif string.sub(clean_about, 1, #p2) == p2 then
+						clean_about = string.sub(clean_about, #p2 + 1)
+					end
+					clean_about = string.gsub(clean_about, "^[，,。、%s]+", "")
+					clean_about = string.gsub(clean_about, "^专门负责", "")
+					clean_about = string.gsub(clean_about, "^主要负责", "")
+					clean_about = string.gsub(clean_about, "^负责", "")
+					clean_about = string.gsub(clean_about, "^是", "")
+					clean_about = string.gsub(clean_about, "^[，,。、%s]+", "")
+					if clean_about == "" then clean_about = m.about end
+				end
 				local sub = if live_entry and live_entry.last_message then live_entry.last_message
-					elseif m.about ~= "" then m.about
+					elseif clean_about ~= "" then clean_about
 					else "（未写人设）"
 
 				local meta_tag: any? = nil
