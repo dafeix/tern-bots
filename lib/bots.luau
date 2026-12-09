@@ -959,7 +959,11 @@ function bots.build_command(
 	end
 	local settings_match = agent == agent_for(json)
 	if settings_match and type(json.model) == "string" and json.model ~= "" then
-		cmd ..= " --model " .. bots.shq(json.model)
+		if agent == "pi" then
+			cmd = "PI_ACP_MODEL=" .. bots.shq(json.model) .. " " .. cmd
+		else
+			cmd ..= " --model " .. bots.shq(json.model)
+		end
 	end
 	local thinking = json.thinking
 	if

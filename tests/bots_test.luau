@@ -60,7 +60,12 @@ for _, agent in { "omp", "pi", "claude", "codex" } do
 		settings(agent, "test/model", "high")
 		local command, id, actual_agent = bots.build_command("test", nil, PROMPT, "/mock reply", 42)
 		assert(actual_agent == agent)
-		contains(command, " --model 'test/model'")
+		if agent == "pi" then
+			contains(command, "PI_ACP_MODEL='test/model'")
+			excludes(command, " --model ")
+		else
+			contains(command, " --model 'test/model'")
+		end
 		contains(command, QUOTED_PROMPT:sub(2))
 		if agent == "omp" then
 			assert(command:sub(1, 4) == "omp ")
