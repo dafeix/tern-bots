@@ -222,9 +222,11 @@ local function collect_live_bots(cx: WindowCx, target_sid: number?): { LiveBotEn
 	local session_panes: { [number]: boolean } = {}
 	for _, p in cx.session:panes() do
 		local psid = if p.tab then tab_session[p.tab] else nil
-		if p.tab and (tsid == nil or psid == tsid) then
+		if (p.tab and (tsid == nil or psid == tsid)) or p.parked then
 			session_panes[p.pane] = true
-			pane_tab[p.pane] = p.tab
+			if p.tab then
+				pane_tab[p.pane] = p.tab
+			end
 		end
 	end
 
@@ -313,10 +315,11 @@ local function collect_window_nav(cx: WindowCx, target_sid: number?): { any }
 	end
 
 	local alive_panes: { [string]: boolean } = {}
+	local parked_panes: { any } = {}
 	for _, p in cx.session:panes() do
 		alive_panes[tostring(p.pane)] = true
 		local tid = p.tab
-		local bucket = if tid then by_tab[tid] else nil
+		local bucket = if tid then by_tab[tid] elseif p.parked then parked_panes else nil
 		if bucket and p.block ~= KIND then
 			local ag = agent_by_pane[p.pane]
 			local k = tostring(p.pane)
@@ -325,6 +328,7 @@ local function collect_window_nav(cx: WindowCx, target_sid: number?): { any }
 				for _, n in bots.list_names() do
 					if ag.cwd == bots.dir(n) then
 						bot_name = n
+						map[k] = n
 						break
 					end
 				end
@@ -339,6 +343,7 @@ local function collect_window_nav(cx: WindowCx, target_sid: number?): { any }
 				block = p.block,
 				bot = bot_name,
 				parent = pmap[k],
+				parked = p.parked == true,
 				state = if ag and type(ag.state) == "string" then ag.state else nil,
 				last_message = preview,
 			})
@@ -360,6 +365,15 @@ local function collect_window_nav(cx: WindowCx, target_sid: number?): { any }
 		if #item.panes > 0 then
 			table.insert(non_empty, item)
 		end
+	end
+	if #parked_panes > 0 then
+		table.insert(non_empty, {
+			id = -1,
+			title = "后台停靠",
+			active = false,
+			parked = true,
+			panes = parked_panes,
+		})
 	end
 	return non_empty
 end
@@ -733,11 +747,9 @@ tern.route.open(function(req, cx)
 					if origin_anchor ~= nil then
 						register_parent_pane(pane, origin_anchor)
 					end
+					pcall(function() lcx.layout:park(pane) end)
+					sync_live_snapshot(lcx)
 					result.pane = pane
-					-- If the old tab was full, grow the new one for the rest of this batch.
-					if anchor == nil or lcx.session:tab_of(anchor) ~= lcx.session:tab_of(pane) then
-						anchor = pane
-					end
 					await_reply(lcx, pane, if agent == "pi" then reply_file else nil, timeout_ms, function()
 						return tern.fs.exists(path)
 					end, function(reply, err)
