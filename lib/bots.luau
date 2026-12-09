@@ -834,7 +834,7 @@ function bots.load_session_heads(recs: { SessionRec }, done: () -> ())
 	if #recs == 0 then
 		return
 	end
-	local argv = { "sh", "-c", 'for f in "$@"; do printf "@@%s\\n" "$f"; head -n 8 "$f"; done', "sh" }
+	local argv = { "sh", "-c", 'for f in "$@"; do printf "@@%s\\n" "$f"; head -n 25 "$f"; done', "sh" }
 	for _, r in recs do
 		table.insert(argv, r.path)
 	end
@@ -894,6 +894,31 @@ function bots.delete_session(path: string): boolean
 	return ok and res ~= false
 end
 
+local function launch_file(dir: string, suffix: string): string
+	local path = tern.plugin.data .. "/" .. dir
+	tern.fs.mkdir(path)
+	return path .. "/" .. tostring(os.time()) .. "-" .. bots.new_session_id() .. suffix
+end
+
+function bots.new_reply_file(): string
+	return launch_file("replies", ".json")
+end
+
+function bots.cleanup_launch_files()
+	-- Allow suspended starts and outstanding replies ample time to finish.
+	local cutoff = os.time() - 24 * 60 * 60
+	for _, dir in { "launch-prompts", "replies" } do
+		local path = tern.plugin.data .. "/" .. dir
+		local ok, files = pcall(tern.fs.list, path)
+		if ok then
+			for _, file in files do
+				local at = tonumber(string.match(file, "^(%d+)%-[0-9a-f%-]+%."))
+				if at and at < cutoff then pcall(tern.fs.remove, path .. "/" .. file) end
+			end
+		end
+	end
+end
+
 -- Saved sidebar history supports both OMP and Pi, scoped per Tern session id when supplied.
 function bots.build_command(name: string, sid: string?, prompt: string?, reply_file: string?, tern_session_id: number?, resume_agent: string?): (string, string?, string)
 	local json = bots.read_json(name)
@@ -901,10 +926,10 @@ function bots.build_command(name: string, sid: string?, prompt: string?, reply_f
 	local cmd = if agent == "omp" then "omp" else "tern acp " .. agent
 	local skill_dir = bots.skills_dir(name)
 	local tracked_sid: string? = nil
+	local prompt_file = if agent == "omp" or agent == "pi" then launch_file("launch-prompts", ".md") else nil
+	if prompt_file then tern.fs.write(prompt_file, prompt_text(name, nil)) end
 	if agent == "omp" then
-		local prompt_file = bots.dir(name) .. "/.prompt.md"
-		tern.fs.write(prompt_file, prompt_text(name, nil))
-		cmd ..= " --append-system-prompt " .. bots.shq(prompt_file)
+		cmd ..= " --append-system-prompt " .. bots.shq(prompt_file :: string)
 		local sessions = bots.sessions_dir(name, tern_session_id)
 		tern.fs.mkdir(sessions)
 		tracked_sid = sid or bots.new_session_id()
@@ -912,13 +937,11 @@ function bots.build_command(name: string, sid: string?, prompt: string?, reply_f
 		if skill_dir then cmd ..= " --skill " .. bots.shq(skill_dir) end
 	elseif agent == "pi" then
 		-- pi-acp spawns Pi through this wrapper, which installs the Bot's system prompt and session dir.
-		local prompt_file = bots.dir(name) .. "/.prompt.md"
-		tern.fs.write(prompt_file, prompt_text(name, nil))
 		local pi_sessions = bots.sessions_dir(name, tern_session_id) .. "/pi"
 		tern.fs.mkdir(pi_sessions)
 		tracked_sid = sid or bots.new_session_id()
 		cmd = "PI_ACP_PI_COMMAND=" .. bots.shq(tern.plugin.dir .. "/lib/pi-bot.sh")
-			.. " TERN_BOT_PROMPT_FILE=" .. bots.shq(prompt_file)
+			.. " TERN_BOT_PROMPT_FILE=" .. bots.shq(prompt_file :: string)
 			.. " TERN_BOT_SESSION_DIR=" .. bots.shq(pi_sessions)
 			.. " PI_ACP_SESSION_DIR=" .. bots.shq(pi_sessions)
 			.. " " .. cmd
@@ -933,9 +956,10 @@ function bots.build_command(name: string, sid: string?, prompt: string?, reply_f
 			cmd ..= " --prompt " .. bots.shq(prompt)
 		end
 	else
-		local context = prompt_text(name, skill_dir)
-		local msg = if prompt and prompt ~= "" then context .. "\n\n本轮用户消息：\n" .. prompt else context
-		cmd ..= " --prompt " .. bots.shq(msg)
+		if prompt and prompt ~= "" then
+			local context = prompt_text(name, skill_dir)
+			cmd ..= " --prompt " .. bots.shq(context .. "\n\n本轮用户消息：\n" .. prompt)
+		end
 	end
 	local settings_match = agent == agent_for(json)
 	if settings_match and type(json.model) == "string" and json.model ~= "" then
@@ -945,7 +969,7 @@ function bots.build_command(name: string, sid: string?, prompt: string?, reply_f
 	if agent == "omp" and settings_match and type(thinking) == "string" and thinking ~= "" and table.find(bots.THINKING_CHOICES, thinking) then
 		cmd ..= " --thinking " .. bots.shq(thinking)
 	end
-	if type(json.addDirs) == "table" then
+	if (agent == "omp" or agent == "claude" or agent == "codex") and type(json.addDirs) == "table" then
 		for _, dir in json.addDirs do
 			if type(dir) == "string" and dir ~= "" then
 				cmd ..= " --add-dir " .. bots.shq(dir)
