@@ -12,7 +12,76 @@ local KIND = "tern-bots.panel"
 local SIDEBAR_RATIO = 0.24
 local prev_focus: { [number]: number } = {}
 local last_written: { [string]: any } = {}
+local pane_state_cache: { [number]: { state: string, ts: number } } = {}
+local git_cache: { [string]: { at: number, pending: boolean?, data: { branch: string, files: number, adds: number, dels: number }? } } =
+	{}
+local GIT_CACHE_TTL = 8
+local pending_git_sync: ((WindowCx) -> ())? = nil
 
+local function sum_git_stat(stat: { number }?): (number, number)
+	if type(stat) ~= "table" then return 0, 0 end
+	return tonumber(stat[1]) or 0, tonumber(stat[2]) or 0
+end
+
+local function summarize_git_status(
+	branch: string?,
+	st: any
+): { branch: string, files: number, adds: number, dels: number }
+	local seen: { [string]: boolean } = {}
+	local adds, dels = 0, 0
+	local function scan(list: { any }?)
+		if type(list) ~= "table" then return end
+		for _, f in list do
+			if type(f) == "table" and type(f.path) == "string" then
+				seen[f.path] = true
+				local a1, d1 = sum_git_stat(f.staged_stat)
+				local a2, d2 = sum_git_stat(f.unstaged_stat)
+				adds += a1 + a2
+				dels += d1 + d2
+			end
+		end
+	end
+	scan(st and st.staged)
+	scan(st and st.unstaged)
+	scan(st and st.conflicts)
+	local files = 0
+	for _ in seen do
+		files += 1
+	end
+	return { branch = branch or "HEAD", files = files, adds = adds, dels = dels }
+end
+
+local function read_git_info(cx: WindowCx, cwd: string): { branch: string, files: number, adds: number, dels: number }?
+	if cwd == "" then return nil end
+	local now = os.time()
+	local cached = git_cache[cwd]
+	if cached and (cached.pending or (now - cached.at) < GIT_CACHE_TTL) then return cached.data end
+	git_cache[cwd] = { at = now, pending = true, data = if cached then cached.data else nil }
+	pcall(function()
+		cx.git:repo(cwd):next(function(repo, err, active_cx)
+			local cur_cx = active_cx or cx
+			if err or not repo or type(repo.root) ~= "string" then
+				git_cache[cwd] = { at = os.time(), pending = false, data = nil }
+				return
+			end
+			local branch = repo.branch or "HEAD"
+			cur_cx.git:status(repo):next(function(st, err2, st_cx)
+				if err2 or not st then
+					git_cache[cwd] = {
+						at = os.time(),
+						pending = false,
+						data = { branch = branch, files = 0, adds = 0, dels = 0 },
+					}
+				else
+					git_cache[cwd] = { at = os.time(), pending = false, data = summarize_git_status(branch, st) }
+				end
+				local qcx = st_cx or cur_cx
+				if qcx and pending_git_sync then pending_git_sync(qcx) end
+			end)
+		end)
+	end)
+	return if cached then cached.data else nil
+end
 -- Shared mutable keys can have another writer (including the host panel).
 -- Only the window-owned snapshot may use the last successful write as a cache.
 local function kv_set(key: string, value: any, owned: boolean?, verify: boolean?): boolean
@@ -35,6 +104,8 @@ export type LiveBotEntry = {
 	bot: string,
 	cwd: string,
 	state: string,
+	state_ts: number?,
+	git: { branch: string, files: number, adds: number, dels: number }?,
 	last_message: string?,
 	sid: string?,
 }
@@ -135,6 +206,7 @@ local function unregister_live_pane(pane: number)
 end
 
 local function forget_pane(pane: number)
+	pane_state_cache[pane] = nil
 	unregister_live_pane(pane)
 	local k = tostring(pane)
 	local pmap = read_parent_map()
@@ -218,6 +290,12 @@ local function collect_live_bots(
 				bot_name = string.match(a.cwd, "^(.+)/[^/]+$") == bots.ROOT and folder_tail(a.cwd) or nil
 			end
 			if bot_name and bots.is_bot(bot_name) then
+				local st_rec = pane_state_cache[a.pane]
+				local now_ts = os.time()
+				if not st_rec or st_rec.state ~= a.state then
+					st_rec = { state = a.state, ts = now_ts }
+					pane_state_cache[a.pane] = st_rec
+				end
 				local preview = if type(a.last_message) == "string" and a.last_message ~= ""
 					then string.gsub(string.sub(a.last_message, 1, 140), "%s+", " ")
 					else nil
@@ -227,6 +305,8 @@ local function collect_live_bots(
 					bot = bot_name,
 					cwd = a.cwd,
 					state = a.state,
+					state_ts = st_rec.ts,
+					git = read_git_info(cx, a.cwd),
 					last_message = preview,
 					sid = sids[k],
 				})
@@ -343,7 +423,6 @@ local function sync_live_snapshot(cx: WindowCx, verify: boolean?)
 	}
 	if kv_set(state.key(window), snapshot, true, verify) then tern.chrome.refresh() end
 end
-
 local function queue_snapshot(cx: WindowCx)
 	local snapshot = last_written[state.key(cx:window_key())]
 	if not snapshot or snapshot.session ~= current_session_id(cx) then
@@ -356,6 +435,7 @@ local function queue_snapshot(cx: WindowCx)
 	end
 end
 
+pending_git_sync = function(cx: WindowCx) queue_snapshot(cx) end
 local function read_last_failure(cx: WindowCx): { [string]: any }?
 	local ok, raw = pcall(tern.kv.get, state.failure_key(cx:window_key(), current_session_id(cx)))
 	return if ok and bots.is_recent_failure(raw) then raw else nil
@@ -1514,6 +1594,34 @@ tern.route.link(function(link: any, cx: WindowCx)
 		pcall(function() cx.agents:stop(payload.pane) end)
 		unregister_live_pane(payload.pane)
 		sync_live_snapshot(cx)
+	elseif payload.op == "stop_all" then
+		local stopped = 0
+		for _, e in collect_live_bots(cx) do
+			if e.state == "working" or e.state == "waiting_input" then
+				pcall(function() cx.agents:interrupt(e.pane) end)
+				stopped += 1
+			end
+		end
+		if stopped > 0 then cx:toast("info", "已向 " .. tostring(stopped) .. " 个运行中 Bot 发送中断") end
+		sync_live_snapshot(cx)
+	elseif payload.op == "clear_exited" then
+		local closed = 0
+		for _, e in collect_live_bots(cx) do
+			if e.state == "exited" then
+				if find_pane(cx, e.pane) then pcall(function() cx.layout:close(e.pane) end) end
+				unregister_live_pane(e.pane)
+				closed += 1
+			end
+		end
+		if closed > 0 then cx:toast("info", "已清理 " .. tostring(closed) .. " 个已退出会话") end
+		sync_live_snapshot(cx)
+	elseif payload.op == "open_diff" and type(payload.cwd) == "string" and payload.cwd ~= "" then
+		local ok3, err3 = pcall(function()
+			cx.git:open(payload.cwd, { how = "beside" }):next(function(_, err, _ncx)
+				if err then cx:toast("error", "打开 Git Diff 失败", tostring(err)) end
+			end)
+		end)
+		if not ok3 then cx:toast("error", "打开 Git Diff 失败", tostring(err3)) end
 	elseif payload.op == "ask_live" and type(payload.pane) == "number" and type(payload.text) == "string" then
 		local ok3, err3 = pcall(function()
 			cx.agents:ask(payload.pane, payload.text)

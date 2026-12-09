@@ -184,17 +184,29 @@ local function best_live_entry(entries: { any }?): any?
 	return entries[1]
 end
 
-local function state_badge(state: string): (string, string)
+local function format_duration(sec: number): string
+	local s = math.max(0, math.floor(sec))
+	if s < 60 then return tostring(s) .. "s" end
+	local m = math.floor(s / 60)
+	if m < 60 then return tostring(m) .. "m" .. tostring(s % 60) .. "s" end
+	local h = math.floor(m / 60)
+	return tostring(h) .. "h" .. tostring(m % 60) .. "m"
+end
+
+local function state_badge(state: string, state_ts: number?): (string, string)
+	local elapsed = if type(state_ts) == "number" and state_ts > 0 then math.max(0, os.time() - state_ts) else nil
 	if state == "working" then
-		return "运行中", "live"
+		local lbl = if elapsed then ("运行中 " .. format_duration(elapsed)) else "运行中"
+		local cls = if elapsed and elapsed >= 300 then "warn" else "live"
+		return lbl, cls
 	elseif state == "waiting_input" then
-		return "等你确认", "warn"
+		local lbl = if elapsed then ("等你确认 " .. format_duration(elapsed)) else "等你确认"
+		return lbl, "warn"
 	elseif state == "idle" then
 		return "在线", "ok"
 	end
 	return "已退出", ""
 end
-
 local function render_avatar_wrap(s: any, m: bots.BotMeta, live_entry: any?, docked: boolean?): any
 	local st = if live_entry then live_entry.state else nil
 	local active_cls = if st == "working" then " working" elseif st == "waiting_input" then " waiting_input" else ""
@@ -213,25 +225,36 @@ local function render_avatar_wrap(s: any, m: bots.BotMeta, live_entry: any?, doc
 	return ui.el("div", { class = "tb-av-wrap" .. active_cls }, kids)
 end
 
-local function render_dispatch_stack(s: any, bots_by_name: { [string]: bots.BotMeta }, targets: { string }): any
+local function render_dispatch_stack(
+	s: any,
+	bots_by_name: { [string]: bots.BotMeta },
+	targets: { string },
+	counts: { [string]: number }?
+): any
 	local kids: { any } = {}
 	local shown = 0
+	local total = 0
+	local labels: { string } = {}
 	for _, name in targets do
-		if shown >= 3 then break end
-		local tm = bots_by_name[name]
-		if tm then
-			shown += 1
-			local tle = best_live_entry(s.live[name] or {})
-			local tcls = if tle and tle.state == "waiting_input" then " waiting_input" else " working"
-			table.insert(
-				kids,
-				ui.el("span", {
-					key = "da:" .. name,
-					motionKey = "disp-token:" .. name,
-					class = "tb-disp-mini" .. tcls,
-					title = name,
-				}, { avatar_node(s, tm, "xs") })
-			)
+		local n = if counts and counts[name] then counts[name] else 1
+		total += n
+		table.insert(labels, if n > 1 then (name .. "×" .. tostring(n)) else name)
+		if shown < 3 then
+			local tm = bots_by_name[name]
+			if tm then
+				shown += 1
+				local tle = best_live_entry(s.live[name] or {})
+				local tcls = if tle and tle.state == "waiting_input" then " waiting_input" else " working"
+				table.insert(
+					kids,
+					ui.el("span", {
+						key = "da:" .. name,
+						motionKey = "disp-token:" .. name,
+						class = "tb-disp-mini" .. tcls,
+						title = if n > 1 then (name .. " ×" .. tostring(n)) else name,
+					}, { avatar_node(s, tm, "xs") })
+				)
+			end
 		end
 	end
 	if #targets > shown then
@@ -243,11 +266,20 @@ local function render_dispatch_stack(s: any, bots_by_name: { [string]: bots.BotM
 				text = "+" .. tostring(#targets - shown),
 			})
 		)
+	elseif total > #targets then
+		table.insert(
+			kids,
+			ui.el("span", {
+				key = "da:total",
+				class = "tb-disp-more",
+				text = "×" .. tostring(total),
+			})
+		)
 	end
 	return ui.el("span", {
 		key = "disp-stack",
 		class = "tb-disp-stack",
-		title = "正在调度：" .. table.concat(targets, "、"),
+		title = "正在调度：" .. table.concat(labels, "、"),
 	}, kids)
 end
 
@@ -267,11 +299,19 @@ local function render_bot_tree(
 	end
 
 	for _, le in entries do
-		local st_lbl, st_cls = state_badge(le.state)
+		local st_lbl, st_cls = state_badge(le.state, le.state_ts)
 		local cwd_tail = folder_tail(le.cwd)
 		local ttl = titles[le.pane]
 		if not ttl or ttl == "" then ttl = cwd_tail end
 		local sub = if ttl == cwd_tail then "" else cwd_tail
+		if type(le.git) == "table" and type(le.git.branch) == "string" then
+			local g = le.git
+			local gtext = "⎇ " .. g.branch
+			if (g.files or 0) > 0 then
+				gtext = gtext .. " +" .. tostring(g.adds or 0) .. " -" .. tostring(g.dels or 0)
+			end
+			sub = if sub ~= "" then (gtext .. " · " .. sub) else gtext
+		end
 		if le.last_message then sub = if sub ~= "" then (sub .. " · " .. le.last_message) else le.last_message end
 		local is_active = s.focused_pane ~= nil and s.focused_pane == le.pane
 		table.insert(
@@ -1757,7 +1797,17 @@ local panel: BlockDef<any> = {
 				if not s.dialog and not s.confirm then
 					local changed = refresh_window(s, nil)
 					if tern.now() >= s.bots_due then changed = reload_bots(s, true) or changed end
-					if changed then s.cx:render() end
+					local has_timed = false
+					for _, entries in s.live do
+						for _, le in entries do
+							if le.state == "working" or le.state == "waiting_input" then
+								has_timed = true
+								break
+							end
+						end
+						if has_timed then break end
+					end
+					if changed or has_timed then s.cx:render() end
 				end
 				tick()
 			end)
@@ -1835,7 +1885,81 @@ local panel: BlockDef<any> = {
 				btn("", "dismiss-fail", { size = "sm", variant = "ghost", icon = "x", title = "忽略" }),
 			})
 		end
-
+		local attention_bar: any? = nil
+		local wait_panes: { number } = {}
+		local wait_bots: { string } = {}
+		local active_cnt, exited_cnt = 0, 0
+		for _, entries in s.live do
+			for _, le in entries do
+				if le.state == "waiting_input" then
+					table.insert(wait_panes, le.pane)
+					if #wait_bots < 2 then table.insert(wait_bots, le.bot) end
+					active_cnt += 1
+				elseif le.state == "working" then
+					active_cnt += 1
+				elseif le.state == "exited" then
+					exited_cnt += 1
+				end
+			end
+		end
+		table.sort(wait_panes)
+		if #wait_panes > 0 or active_cnt > 0 or exited_cnt > 0 then
+			local bar_kids: { any } = {}
+			if #wait_panes > 0 then
+				local idx = (s.wait_idx or 0) % #wait_panes + 1
+				local target_pane = wait_panes[idx]
+				table.insert(
+					bar_kids,
+					ui.el("button", {
+						key = "wait-jump",
+						class = "tb-attn-jump",
+						title = "点击跳转到待确认会话 (" .. table.concat(wait_bots, "、") .. ")",
+						actions = { click = "jump-waiting=" .. tostring(target_pane) },
+					}, {
+						ui.el("span", { class = "tb-attn-dot" }),
+						ui.el("span", {
+							class = "tb-attn-txt",
+							text = tostring(#wait_panes) .. " 待确认 · 点跳转",
+						}),
+					})
+				)
+			else
+				table.insert(
+					bar_kids,
+					ui.el("span", {
+						class = "tb-attn-summary",
+						text = if active_cnt > 0
+							then ("运行 " .. tostring(active_cnt))
+							else ("已退出 " .. tostring(exited_cnt)),
+					})
+				)
+			end
+			table.insert(bar_kids, ui.el("div", { class = "tb-grow" }))
+			if active_cnt > 0 then
+				table.insert(
+					bar_kids,
+					btn(
+						"全停",
+						"stop-all",
+						{ size = "sm", variant = "danger", title = "向所有运行中 Bot 发送中断 (Ctrl-C)" }
+					)
+				)
+			end
+			if exited_cnt > 0 then
+				table.insert(
+					bar_kids,
+					btn(
+						"清已停",
+						"clear-exited",
+						{ size = "sm", variant = "ghost", title = "关闭所有已退出会话" }
+					)
+				)
+			end
+			attention_bar = ui.el("div", {
+				key = "attnbar",
+				class = "tb-attn-bar" .. (if #wait_panes > 0 then " warn" else ""),
+			}, bar_kids)
+		end
 		local titles: { [number]: string } = {}
 		for _, p in tern.pane.list() do
 			titles[p.pane] = p.title
@@ -1885,7 +2009,7 @@ local panel: BlockDef<any> = {
 				bots_by_name[bm.name] = bm
 			end
 			local bot_dispatching: { [string]: { string } } = {}
-			local bot_dispatch_seen: { [string]: { [string]: boolean } } = {}
+			local bot_dispatch_counts: { [string]: { [string]: number } } = {}
 			local bot_dispatched_by: { [string]: string } = {}
 			local docked_in_stack: { [string]: boolean } = {}
 			for parent_pane, kids in nav_children do
@@ -1895,12 +2019,13 @@ local panel: BlockDef<any> = {
 					local active_kid = k.state == "working" or k.state == "waiting_input"
 					if pbot and active_kid then
 						bot_dispatching[pbot] = bot_dispatching[pbot] or {}
-						bot_dispatch_seen[pbot] = bot_dispatch_seen[pbot] or {}
+						bot_dispatch_counts[pbot] = bot_dispatch_counts[pbot] or {}
 						local cname = if type(k.bot) == "string" and k.bot ~= ""
 							then k.bot
 							else ("#" .. tostring(k.pane))
-						if not bot_dispatch_seen[pbot][cname] then
-							bot_dispatch_seen[pbot][cname] = true
+						local prev_count = bot_dispatch_counts[pbot][cname] or 0
+						bot_dispatch_counts[pbot][cname] = prev_count + 1
+						if prev_count == 0 then
 							table.insert(bot_dispatching[pbot], cname)
 							if #bot_dispatching[pbot] <= 3 and bots_by_name[cname] then
 								docked_in_stack[cname] = true
@@ -1964,28 +2089,41 @@ local panel: BlockDef<any> = {
 					clean_about = string.gsub(clean_about, "^[，,。、%s]+", "")
 					if clean_about == "" then clean_about = m.about end
 				end
+				local git_info = if live_entry and type(live_entry.git) == "table" then live_entry.git else nil
 				local sub = if live_entry and live_entry.last_message
 					then live_entry.last_message
+					elseif git_info and (git_info.files or 0) > 0 then (
+						"+"
+						.. tostring(git_info.adds or 0)
+						.. " -"
+						.. tostring(git_info.dels or 0)
+						.. " · "
+						.. tostring(git_info.files)
+						.. " 个文件已改"
+					)
 					elseif clean_about ~= "" then clean_about
 					else "（未写人设）"
 
 				local meta_tag: any? = nil
 				if is_dispatching then
-					meta_tag = render_dispatch_stack(s, bots_by_name, targets)
+					meta_tag = render_dispatch_stack(s, bots_by_name, targets, bot_dispatch_counts[m.name])
 				elseif from_bot then
+					local from_lbl = "← " .. from_bot
+					if #entries > 1 then from_lbl = from_lbl .. " ×" .. tostring(#entries) end
 					meta_tag = ui.el("span", {
 						class = "tb-disp-from",
-						text = "← " .. from_bot,
-						title = "由 " .. from_bot .. " 派单",
+						text = from_lbl,
+						title = "由 " .. from_bot .. " 派单" .. (if #entries > 1
+							then ("（" .. tostring(#entries) .. " 个实例）")
+							else ""),
 					})
 				elseif live_entry then
-					local st_lbl, st_cls = state_badge(live_entry.state)
+					local st_lbl, st_cls = state_badge(live_entry.state, live_entry.state_ts)
 					if #entries > 1 then st_lbl = st_lbl .. "×" .. tostring(#entries) end
 					meta_tag = ui.el("span", { class = "tb-row-age " .. st_cls, text = st_lbl })
 				elseif not is_lead and m.role then
 					meta_tag = ui.el("span", { class = "tb-row-age", text = m.role })
 				end
-
 				local row_kids: { any } = {}
 				if s.multi_mode then
 					table.insert(
@@ -2001,6 +2139,34 @@ local panel: BlockDef<any> = {
 					ui.el("span", { class = "tb-row-name", text = m.name }),
 				}
 				if is_lead then table.insert(top_kids, ui.el("span", { class = "tb-lead-badge", text = "统筹" })) end
+				if git_info and type(git_info.branch) == "string" and git_info.branch ~= "" then
+					table.insert(
+						top_kids,
+						ui.el("span", {
+							class = "tb-git-pill",
+							text = "⎇ " .. git_info.branch,
+							title = (live_entry.cwd or "") .. (if (git_info.files or 0) > 0
+								then (" · " .. tostring(git_info.files) .. " 个文件已改")
+								else " · 工作区干净"),
+						})
+					)
+					if
+						(git_info.files or 0) > 0
+						and live_entry
+						and type(live_entry.cwd) == "string"
+						and live_entry.cwd ~= ""
+					then
+						table.insert(
+							top_kids,
+							btn("Diff", "open-diff=" .. live_entry.cwd, {
+								size = "sm",
+								variant = "ghost",
+								key = "diff:" .. m.name,
+								title = "在旁侧打开 Git Diff (" .. tostring(git_info.files) .. " 个文件)",
+							})
+						)
+					end
+				end
 				if meta_tag then table.insert(top_kids, meta_tag) end
 				table.insert(
 					row_kids,
@@ -2068,6 +2234,7 @@ local panel: BlockDef<any> = {
 		local main_kids: { any } = { header }
 		if search_box then table.insert(main_kids, search_box) end
 		if fail_banner then table.insert(main_kids, fail_banner) end
+		if attention_bar then table.insert(main_kids, attention_bar) end
 		table.insert(
 			main_kids,
 			ui.node("scroll", {
@@ -2537,6 +2704,24 @@ local panel: BlockDef<any> = {
 					end
 				)
 			end
+		elseif act == "jump-waiting" and val then
+			local p = tonumber(val)
+			if p then
+				s.wait_idx = (s.wait_idx or 0) + 1
+				dispatch_window(s, { op = "focus_pane", pane = p }, ev.window)
+			end
+		elseif act == "stop-all" then
+			confirm_action(
+				s,
+				"中断全部运行中 Bot？",
+				"将向所有运行中/待确认 Bot 发送中断 (Ctrl-C)。",
+				"全停",
+				function() dispatch_window(s, { op = "stop_all" }, ev.window) end
+			)
+		elseif act == "clear-exited" then
+			dispatch_window(s, { op = "clear_exited" }, ev.window)
+		elseif act == "open-diff" and val then
+			dispatch_window(s, { op = "open_diff", cwd = val }, ev.window)
 		elseif act == "ask-send" and val then
 			send_quick_ask(s, val, ev.window)
 		elseif act == "avatar" and val and not s.dialog then
