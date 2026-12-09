@@ -1,0 +1,163 @@
+--!strict
+local mock = require("./mock_tern")
+-- Lune's module loader shares injected globals with required modules.
+-- selene: allow(incorrect_standard_library_use)
+tern = mock.api
+local bots = require("../lib/bots")
+
+local HOME = "/mock home/bots/test"
+local SID = "persisted-id"
+local PROMPT = "It's a test"
+local QUOTED_PROMPT = [=['It'\''s a test']=]
+local passed = 0
+
+local function test(name: string, run: () -> ())
+	mock.reset()
+	mock.files[HOME .. "/SOUL.md"] = "test persona"
+	mock.files[HOME .. "/MEMORY.md"] = "test memory"
+	mock.directories[HOME .. "/skills"] = { "demo.md" }
+	local ok, why = pcall(run)
+	assert(ok, name .. ": " .. tostring(why))
+	passed += 1
+	print("ok - " .. name)
+end
+
+local function settings(agent: string, model: string?, thinking: string?)
+	mock.files[HOME .. "/bot.json"] = mock.encode({
+		agent = agent,
+		model = model,
+		thinking = thinking,
+		addDirs = { "/keep space", "", 5, "/second" },
+	})
+end
+
+local function contains(value: string, part: string)
+	assert(string.find(value, part, 1, true), "missing " .. part .. " in " .. value)
+end
+
+local function excludes(value: string, part: string)
+	assert(not string.find(value, part, 1, true), "unexpected " .. part .. " in " .. value)
+end
+
+local function check_prompt_file()
+	local text = assert(mock.files[HOME .. "/.prompt.md"])
+	contains(text, "test persona")
+	contains(text, "test memory")
+	contains(text, HOME)
+	excludes(text, PROMPT)
+end
+
+local function check_add_dirs(command: string)
+	contains(command, " --add-dir '/keep space' --add-dir '/second'")
+	local _, count = string.gsub(command, " --add%-dir ", "")
+	assert(count == 2)
+end
+
+for _, agent in { "omp", "pi", "claude", "codex" } do
+	test(agent .. " launches with matching settings and a non-empty prompt", function()
+		settings(agent, "test/model", "high")
+		local command, id, actual_agent = bots.build_command("test", nil, PROMPT, "/mock reply", 42)
+		assert(actual_agent == agent)
+		contains(command, " --model 'test/model'")
+		contains(command, QUOTED_PROMPT:sub(2))
+		if agent == "omp" then
+			assert(command:sub(1, 4) == "omp ")
+			local tracked = assert(id)
+			assert(tracked:match("^%x+%-%x+%-7%x+%-[89ab]%x+%-%x+$") and #tracked == 36)
+			contains(command, " --append-system-prompt '" .. HOME .. "/.prompt.md'")
+			contains(command, " --session-dir '" .. HOME .. "/sessions/s-42' --session-id '" .. tracked .. "'")
+			contains(command, " --skill '" .. HOME .. "/skills'")
+			contains(command, " --thinking 'high'")
+			contains(command, " -- " .. QUOTED_PROMPT)
+			assert(mock.directories[HOME .. "/sessions/s-42"])
+			check_prompt_file()
+			check_add_dirs(command)
+		elseif agent == "pi" then
+			local tracked = assert(id)
+			contains(command, "tern acp pi --prompt " .. QUOTED_PROMPT)
+			contains(command, "PI_ACP_PI_COMMAND='/mock plugin/lib/pi-bot.sh'")
+			contains(command, "TERN_BOT_SESSION_ID='" .. tracked .. "'")
+			contains(command, "TERN_BOT_PROMPT_FILE='" .. HOME .. "/.prompt.md'")
+			contains(command, "TERN_BOT_SESSION_DIR='" .. HOME .. "/sessions/s-42/pi'")
+			contains(command, "PI_ACP_SESSION_DIR='" .. HOME .. "/sessions/s-42/pi'")
+			contains(command, "TERN_BOT_SKILL_DIR='" .. HOME .. "/skills'")
+			contains(command, "TERN_BOT_REPLY_FILE='/mock reply'")
+			assert(mock.directories[HOME .. "/sessions/s-42/pi"])
+			check_prompt_file()
+			excludes(command, " --add-dir ")
+			excludes(command, " --thinking ")
+		else
+			assert(id == nil)
+			assert(command:sub(1, #("tern acp " .. agent)) == "tern acp " .. agent)
+			contains(command, " --prompt 'test persona")
+			contains(command, "test memory")
+			contains(command, HOME .. "/skills")
+			contains(command, "本轮用户消息")
+			assert(not mock.files[HOME .. "/.prompt.md"])
+			check_add_dirs(command)
+			excludes(command, " --thinking ")
+		end
+	end)
+
+	test(agent .. " omits prompt and unset model/thinking", function()
+		settings(agent, "", "")
+		local function check_omitted(prompt: string?)
+			local command = bots.build_command("test", nil, prompt, nil, 42)
+			excludes(command, " --prompt ")
+			excludes(command, " -- ")
+			excludes(command, " --model ")
+			excludes(command, " --thinking ")
+		end
+		check_omitted("")
+		check_omitted(nil)
+	end)
+end
+
+test("resume preserves id and agent without leaking settings from another agent", function()
+	settings("claude", "claude-model", "high")
+	local omp, omp_id, omp_agent = bots.build_command("test", SID, nil, nil, 42)
+	assert(omp_id == SID and omp_agent == "omp")
+	contains(omp, " --session-id '" .. SID .. "'")
+	excludes(omp, " --model ")
+	excludes(omp, " --thinking ")
+	local pi, pi_id, pi_agent = bots.build_command("test", SID, nil, nil, 42, "pi")
+	assert(pi_id == SID and pi_agent == "pi")
+	contains(pi, "tern acp pi --resume '" .. SID .. "'")
+	excludes(pi, "TERN_BOT_SESSION_ID=")
+	excludes(pi, " --model ")
+end)
+
+test("OMP ignores unrecognized thinking", function()
+	settings("omp", nil, "unsupported")
+	local command = bots.build_command("test", SID, nil, nil, 42)
+	excludes(command, " --thinking ")
+end)
+
+test("list_sessions isolates Tern ids, merges OMP/Pi newest-first and reports total before limit", function()
+	local base = HOME .. "/sessions"
+	local old_omp = "2025-01-01T09-00-00_omp-old.jsonl"
+	local new_omp = "2025-01-03T09-00-00_omp-new.jsonl"
+	local pi_mid = "2025-01-02T09-00-00_pi-mid.jsonl"
+	mock.directories[base] = { "s-42", "s-43", "2025-01-06T09-00-00_legacy.jsonl" }
+	mock.directories[base .. "/s-42"] = { old_omp, "pi", new_omp, "invalid.jsonl" }
+	mock.directories[base .. "/s-42/pi"] = { pi_mid }
+	mock.directories[base .. "/s-43"] = { "2025-01-05T09-00-00_other-omp.jsonl" }
+	mock.directories[base .. "/s-43/pi"] = { "2025-01-04T09-00-00_other-pi.jsonl" }
+
+	local all, total = bots.list_sessions("test", 10, 42)
+	assert(#all == 3 and total == 3)
+	assert(all[1].id == "omp-new" and all[1].agent == "omp" and all[1].path == base .. "/s-42/" .. new_omp)
+	assert(all[2].id == "pi-mid" and all[2].agent == "pi" and all[2].path == base .. "/s-42/pi/" .. pi_mid)
+	assert(all[3].id == "omp-old" and all[3].agent == "omp")
+	assert(assert(all[1].ts) > assert(all[2].ts) and assert(all[2].ts) > assert(all[3].ts))
+	local limited, limited_total = bots.list_sessions("test", 2, 42)
+	assert(#limited == 2 and limited_total == 3 and limited[2].id == "pi-mid")
+	local other, other_total = bots.list_sessions("test", 10, 43)
+	assert(#other == 2 and other_total == 2 and other[1].id == "other-omp" and other[2].id == "other-pi")
+	local legacy, legacy_total = bots.list_sessions("test", 10, nil)
+	assert(#legacy == 1 and legacy_total == 1 and legacy[1].id == "legacy")
+	local missing, missing_total = bots.list_sessions("test", 10, 44)
+	assert(#missing == 0 and missing_total == 0)
+end)
+
+print(string.format("%d tests passed", passed))

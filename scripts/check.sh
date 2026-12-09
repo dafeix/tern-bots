@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+for tool in luau-analyze luau-compile selene stylua shellcheck lune; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        printf 'Missing tool: %s\nInstall with: brew install luau lune stylua selene shellcheck\n' "$tool" >&2
+        exit 1
+    fi
+done
+
+luau_files=(./*.luau blocks/*.luau lib/*.luau tests/*.luau)
+
+printf '\n==> Luau syntax (plugin and tests)\n'
+luau-compile --null --only-parse "${luau_files[@]}"
+
+printf '\n==> Luau types (shared library)\n'
+# The standalone CLI cannot load Tern's host declarations for window/block entrypoints.
+luau-analyze lib/*.luau
+
+printf '\n==> Selene\n'
+selene "${luau_files[@]}"
+
+printf '\n==> StyLua\n'
+stylua --check "${luau_files[@]}"
+
+printf '\n==> ShellCheck\n'
+shellcheck ./*.sh lib/*.sh scripts/*.sh
+
+printf '\n==> Lune tests\n'
+for test_file in tests/*_test.luau; do
+    lune run "$test_file"
+done
+
+printf '\nAll checks passed.\n'

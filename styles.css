@@ -440,16 +440,7 @@
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
-	.tb-row-role {
-		font-size: 11px;
-		font-weight: 500;
-		color: var(--t2);
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-	.tb-row-sub,
-	.tb-dock-meta {
+	.tb-row-sub {
 		font-size: 11px;
 		color: var(--t3);
 		opacity: 0.72;
@@ -457,7 +448,6 @@
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
-	.tb-dock-meta { font-size: 11px; }
 	.tb-badge {
 		flex: none;
 		padding: 1px 6px;
@@ -478,14 +468,6 @@
 		background: var(--card);
 		box-shadow: 0 0 0 1px var(--l2), 0 4px 14px -6px rgb(0 0 0 / 14%);
 	}
-	.tb-dock-head {
-		display: flex;
-		align-items: center;
-		gap: 10px;
-		min-width: 0;
-	}
-	.tb-dock-head .sf-avatar { flex: none; }
-	.tb-dock-head .tb-row-name { font-weight: 600; }
 	.tb-dock .tb-dock-actions { align-items: center; }
 	.tb-dock .tb-dock-actions > .sf-menu { margin-left: auto; }
 	.tb-dock-actions {
@@ -506,11 +488,6 @@
 		background: rgb(from var(--error) r g b / 12%);
 	}
 
-	.tb-form {
-		display: flex;
-		flex-direction: column;
-		gap: 12px;
-	}
 	[data-role="tern-bots.settings-form"] { max-height: 50vh; }
 	.tb-field {
 		display: flex;
@@ -662,28 +639,6 @@
 	.tb-check.on {
 		background: var(--accent);
 		border-color: var(--accent);
-	}
-	.tb-live-list {
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-	}
-	.tb-live-row {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-		padding: 2px 4px;
-		border-radius: 6px;
-		background: var(--raise);
-	}
-	.tb-live-label {
-		flex: 1 1 auto;
-		min-width: 0;
-		font-size: 11.5px;
-		color: var(--t2);
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
 	}
 	.tb-fail-bar {
 		display: flex;

@@ -159,9 +159,7 @@ templates.LIST = {
 function templates.find(id: string?): BotTemplate
 	if id then
 		for _, t in templates.LIST do
-			if t.id == id then
-				return t
-			end
+			if t.id == id then return t end
 		end
 	end
 	return templates.LIST[1]

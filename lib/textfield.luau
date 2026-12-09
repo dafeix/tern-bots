@@ -3,6 +3,7 @@
 -- Movement is by codepoint; `utf16` converts the cursor for the `cursor` prop of `input`/`editor`.
 -- Every mutator returns true when the text or the cursor changed.
 
+local tern_types = require("./tern_types")
 local textfield = {}
 
 export type Field = { text: string, cur: number }
@@ -17,9 +18,7 @@ end
 
 -- Cursor (byte offset) of the codepoint boundary before `cur`.
 local function prev_boundary(s: string, cur: number): number
-	if cur <= 0 then
-		return 0
-	end
+	if cur <= 0 then return 0 end
 	local i = cur -- 1-based index of the byte just before the cursor
 	while i > 1 and is_cont(s, i) do
 		i -= 1
@@ -30,9 +29,7 @@ end
 -- Cursor (byte offset) of the codepoint boundary after `cur`.
 local function next_boundary(s: string, cur: number): number
 	local n = #s
-	if cur >= n then
-		return n
-	end
+	if cur >= n then return n end
 	local i = cur + 2 -- 1-based index of the byte after the one at the cursor
 	while i <= n and is_cont(s, i) do
 		i += 1
@@ -74,18 +71,14 @@ end
 local function advance(s: string, from: number, cols: number, limit: number): number
 	local cur = from
 	for _ = 1, cols do
-		if cur >= limit then
-			break
-		end
+		if cur >= limit then break end
 		cur = next_boundary(s, cur)
 	end
 	return math.min(cur, limit)
 end
 
 local function set(f: Field, text: string, cur: number): boolean
-	if f.text == text and f.cur == cur then
-		return false
-	end
+	if f.text == text and f.cur == cur then return false end
 	f.text = text
 	f.cur = cur
 	return true
@@ -97,40 +90,28 @@ function textfield.new(text: string?): Field
 end
 
 function textfield.insert(f: Field, s: string): boolean
-	if s == "" then
-		return false
-	end
+	if s == "" then return false end
 	local t = f.text
 	return set(f, string.sub(t, 1, f.cur) .. s .. string.sub(t, f.cur + 1), f.cur + #s)
 end
 
 function textfield.backspace(f: Field): boolean
-	if f.cur <= 0 then
-		return false
-	end
+	if f.cur <= 0 then return false end
 	local p = prev_boundary(f.text, f.cur)
 	return set(f, string.sub(f.text, 1, p) .. string.sub(f.text, f.cur + 1), p)
 end
 
 function textfield.delete(f: Field): boolean
-	if f.cur >= #f.text then
-		return false
-	end
+	if f.cur >= #f.text then return false end
 	local n = next_boundary(f.text, f.cur)
 	return set(f, string.sub(f.text, 1, f.cur) .. string.sub(f.text, n + 1), f.cur)
 end
 
-function textfield.left(f: Field): boolean
-	return set(f, f.text, prev_boundary(f.text, f.cur))
-end
+function textfield.left(f: Field): boolean return set(f, f.text, prev_boundary(f.text, f.cur)) end
 
-function textfield.right(f: Field): boolean
-	return set(f, f.text, next_boundary(f.text, f.cur))
-end
+function textfield.right(f: Field): boolean return set(f, f.text, next_boundary(f.text, f.cur)) end
 
-local function is_space(b: number?): boolean
-	return b == 32 or b == 9 or b == 10 or b == 13
-end
+local function is_space(b: number?): boolean return b == 32 or b == 9 or b == 10 or b == 13 end
 
 -- Deletes the word before the cursor and the whitespace after it (alt+backspace).
 function textfield.word_back(f: Field): boolean
@@ -158,9 +139,7 @@ end
 function textfield.up(f: Field): boolean
 	local s = f.text
 	local ls = line_start_of(s, f.cur)
-	if ls == 0 then
-		return false
-	end
+	if ls == 0 then return false end
 	local col = count_cps(s, ls, f.cur)
 	local prev_end = ls - 1 -- before the newline at byte `ls`
 	local prev_start = line_start_of(s, prev_end)
@@ -171,9 +150,7 @@ end
 function textfield.down(f: Field): boolean
 	local s = f.text
 	local le = line_end_of(s, f.cur)
-	if le >= #s then
-		return false
-	end
+	if le >= #s then return false end
 	local col = count_cps(s, line_start_of(s, f.cur), f.cur)
 	local next_start = le + 1 -- after the newline at byte `le + 1`
 	return set(f, s, advance(s, next_start, col, line_end_of(s, next_start)))
@@ -187,7 +164,7 @@ end
 
 -- Editing keys for a field (backspace, delete, movement, typed and pasted text). Single-line
 -- fields fold newlines into spaces. Returns whether anything changed.
-function textfield.key(f: Field, k: Key, multiline: boolean): boolean
+function textfield.key(f: Field, k: tern_types.EditorKey, multiline: boolean): boolean
 	local name = k.name
 	if name == "backspace" then
 		return if k.alt then textfield.word_back(f) else textfield.backspace(f)
@@ -234,9 +211,7 @@ end
 
 -- Convert a 0-based UTF-16 code-unit offset to a 0-based UTF-8 byte offset.
 function textfield.u16_to_byte(s: string, u16: number): number
-	if u16 <= 0 then
-		return 0
-	end
+	if u16 <= 0 then return 0 end
 	local len = #s
 	local i = 1
 	local units = 0
@@ -258,7 +233,14 @@ function textfield.u16_to_byte(s: string, u16: number): number
 	return math.min(len, i - 1)
 end
 
-function textfield.apply_edit(f: Field, from_u16: number, to_u16: number, text: string, cursor_u16: number?, multiline: boolean)
+function textfield.apply_edit(
+	f: Field,
+	from_u16: number,
+	to_u16: number,
+	text: string,
+	cursor_u16: number?,
+	multiline: boolean
+)
 	local clean = if multiline then string.gsub(text, "\r\n?", "\n") else string.gsub(text, "[\r\n]+", " ")
 	local s = f.text
 	local b_from = textfield.u16_to_byte(s, from_u16)

@@ -1,0 +1,5 @@
+std = "tern"
+
+[lints]
+# Match StyLua's intentionally compact single-statement branches.
+multiple_statements = "allow"
