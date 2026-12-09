@@ -3,9 +3,7 @@
 -- Its snapshot source can change on a window-tagged UI event; the data never does.
 local state = {}
 
-function state.key(window: string): string
-	return "window_state:" .. window
-end
+function state.key(window: string): string return "window_state:" .. window end
 
 function state.failure_key(window: string, sid: number?): string
 	return "last_failure:" .. window .. ":" .. (if sid then tostring(sid) else "default")
@@ -32,9 +30,9 @@ end
 -- Tern has no KV enumeration API. Use the persisted snapshot only to discover
 -- candidate keys; check the current value through tern.kv before deleting one.
 function state.stored_keys(): { string }
-	local ok, value = pcall(function()
-		return tern.json.decode(tern.fs.read(tern.plugin.data .. "/kv.json", 4 * 1024 * 1024))
-	end)
+	local ok, value = pcall(
+		function() return tern.json.decode(tern.fs.read(tern.plugin.data .. "/kv.json", 4 * 1024 * 1024)) end
+	)
 	local keys: { string } = {}
 	if ok and type(value) == "table" then
 		for k in value do

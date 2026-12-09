@@ -4,12 +4,13 @@
 
 local bots = require("./lib/bots")
 local state = require("./lib/window-state")
+local session_state = require("./lib/session_state")
+local keys = session_state.keys
+local folder_tail = session_state.folder_tail
 
 local KIND = "tern-bots.panel"
 local SIDEBAR_RATIO = 0.24
-local LIVE_KV_KEY = "live_panes"
 local prev_focus: { [number]: number } = {}
-local AUTO_TIDY_TASK_KV = "auto_tidy_task_id"
 local last_written: { [string]: any } = {}
 
 -- Shared mutable keys can have another writer (including the host panel).
@@ -39,36 +40,26 @@ export type LiveBotEntry = {
 }
 -- Pane -> bot name (persisted in kv so reloads keep tracking active tabs/panes)
 local function read_live_map(): { [string]: string }
-	local ok, raw = pcall(tern.kv.get, LIVE_KV_KEY)
+	local ok, raw = pcall(tern.kv.get, keys.LIVE_PANES)
 	if ok and type(raw) == "table" then
 		local out: { [string]: string } = {}
 		for k, v in raw do
-			if type(k) == "string" and type(v) == "string" then
-				out[k] = v
-			end
+			if type(k) == "string" and type(v) == "string" then out[k] = v end
 		end
 		return out
 	end
 	return {}
 end
 
-local function write_live_map(map: { [string]: string })
-	kv_set(LIVE_KV_KEY, map)
-end
-
-local LIVE_SIDS_KV = "live_sids"
+local function write_live_map(map: { [string]: string }) kv_set(keys.LIVE_PANES, map) end
 
 local function current_session_id(cx: WindowCx): number?
 	local ok, cur = pcall(function() return cx.sessions:current() end)
-	if ok and type(cur) == "table" and type(cur.id) == "number" then
-		return math.floor(cur.id)
-	end
+	if ok and type(cur) == "table" and type(cur.id) == "number" then return math.floor(cur.id) end
 	local ok2, sess = pcall(function() return cx.session:sessions() end)
 	if ok2 and type(sess) == "table" then
 		for _, s in sess do
-			if s.current and type(s.id) == "number" then
-				return math.floor(s.id)
-			end
+			if s.current and type(s.id) == "number" then return math.floor(s.id) end
 		end
 	end
 	return nil
@@ -76,7 +67,9 @@ end
 
 local function panel_sessions(panes: { PaneInfo }, tabs: { TabInfo }): { [string]: number }
 	local tab_session: { [number]: number } = {}
-	for _, t in tabs do tab_session[t.id] = t.session end
+	for _, t in tabs do
+		tab_session[t.id] = t.session
+	end
 	local map: { [string]: number } = {}
 	for _, p in panes do
 		if p.block == KIND and p.tab then map[tostring(p.pane)] = tab_session[p.tab] end
@@ -93,28 +86,22 @@ end
 
 -- Pane -> session id (omp/pi), so the history list can hide sessions that are open.
 local function read_live_sids(): { [string]: string }
-	local ok, raw = pcall(tern.kv.get, LIVE_SIDS_KV)
+	local ok, raw = pcall(tern.kv.get, keys.LIVE_SIDS)
 	local out: { [string]: string } = {}
 	if ok and type(raw) == "table" then
 		for k, v in raw do
-			if type(k) == "string" and type(v) == "string" then
-				out[k] = v
-			end
+			if type(k) == "string" and type(v) == "string" then out[k] = v end
 		end
 	end
 	return out
 end
 
-local PARENT_PANES_KV = "parent_panes"
-
 local function read_parent_map(): { [string]: number }
-	local ok, raw = pcall(tern.kv.get, PARENT_PANES_KV)
+	local ok, raw = pcall(tern.kv.get, keys.PARENT_PANES)
 	local out: { [string]: number } = {}
 	if ok and type(raw) == "table" then
 		for k, v in raw do
-			if type(k) == "string" and type(v) == "number" then
-				out[k] = v
-			end
+			if type(k) == "string" and type(v) == "number" then out[k] = v end
 		end
 	end
 	return out
@@ -124,7 +111,7 @@ local function register_parent_pane(child: number, parent: number)
 	if child == parent then return end
 	local map = read_parent_map()
 	map[tostring(child)] = parent
-	kv_set(PARENT_PANES_KV, map)
+	kv_set(keys.PARENT_PANES, map)
 end
 
 local function register_live_pane(pane: number, bot: string)
@@ -143,7 +130,7 @@ local function unregister_live_pane(pane: number)
 	local sids = read_live_sids()
 	if sids[k] then
 		sids[k] = nil
-		kv_set(LIVE_SIDS_KV, sids)
+		kv_set(keys.LIVE_SIDS, sids)
 	end
 end
 
@@ -158,7 +145,7 @@ local function forget_pane(pane: number)
 			changed = true
 		end
 	end
-	if changed then kv_set(PARENT_PANES_KV, pmap) end
+	if changed then kv_set(keys.PARENT_PANES, pmap) end
 	local parked = parked_sessions()
 	if parked[k] then
 		parked[k] = nil
@@ -166,33 +153,23 @@ local function forget_pane(pane: number)
 	end
 end
 local function find_pane(cx: WindowCx, id: number?): PaneInfo?
-	if id == nil then
-		return nil
-	end
+	if id == nil then return nil end
 	for _, p in cx.session:panes() do
-		if p.pane == id then
-			return p
-		end
+		if p.pane == id then return p end
 	end
 	return nil
 end
 
 local function focused_cwd(cx: WindowCx): string?
 	local f = cx.session:focused()
-	if not f then
-		return nil
-	end
+	if not f then return nil end
 	local p = find_pane(cx, f)
-	if p and type(p.cwd) == "string" and p.cwd ~= "" and p.block ~= KIND then
-		return p.cwd
-	end
+	if p and type(p.cwd) == "string" and p.cwd ~= "" and p.block ~= KIND then return p.cwd end
 	-- If sidebar is currently focused, check the previous focused pane or active tab's other panes
 	local pf = prev_focus[f]
 	if pf then
 		local pp = find_pane(cx, pf)
-		if pp and type(pp.cwd) == "string" and pp.cwd ~= "" then
-			return pp.cwd
-		end
+		if pp and type(pp.cwd) == "string" and pp.cwd ~= "" then return pp.cwd end
 	end
 	local tab = if p then p.tab else nil
 	if tab then
@@ -205,17 +182,18 @@ local function focused_cwd(cx: WindowCx): string?
 	return nil
 end
 
-local function folder_tail(path: string?): string
-	if not path or path == "" then
-		return ""
-	end
-	return string.match(path, "([^/]+)/*$") or path
-end
-
-local function collect_live_bots(cx: WindowCx, target_sid: number?, panes: { PaneInfo }?, all_tabs: { TabInfo }?, all_agents: { AgentBlock }?): { LiveBotEntry }
+local function collect_live_bots(
+	cx: WindowCx,
+	target_sid: number?,
+	panes: { PaneInfo }?,
+	all_tabs: { TabInfo }?,
+	all_agents: { AgentBlock }?
+): { LiveBotEntry }
 	local tsid = if target_sid ~= nil then target_sid else current_session_id(cx)
 	local tab_session: { [number]: number } = {}
-	for _, t in (all_tabs or cx.session:tabs()) do tab_session[t.id] = t.session end
+	for _, t in (all_tabs or cx.session:tabs()) do
+		tab_session[t.id] = t.session
+	end
 	local map = read_live_map()
 	local agents = all_agents or cx.agents:list()
 	local parked = parked_sessions()
@@ -225,9 +203,7 @@ local function collect_live_bots(cx: WindowCx, target_sid: number?, panes: { Pan
 		local psid = if p.tab then tab_session[p.tab] else parked[tostring(p.pane)]
 		if (p.tab or p.parked) and (tsid == nil or psid == nil or psid == tsid) then
 			session_panes[p.pane] = true
-			if p.tab then
-				pane_tab[p.pane] = p.tab
-			end
+			if p.tab then pane_tab[p.pane] = p.tab end
 		end
 	end
 
@@ -262,12 +238,21 @@ local function collect_live_bots(cx: WindowCx, target_sid: number?, panes: { Pan
 	return out
 end
 
-local function collect_window_nav(tsid: number?, panes: { PaneInfo }, tabs: { TabInfo }, agents: { AgentBlock }, focused: number?): { any }
+local function collect_window_nav(
+	tsid: number?,
+	panes: { PaneInfo },
+	tabs: { TabInfo },
+	agents: { AgentBlock },
+	focused: number?
+): { any }
 	local tabs_out: { any } = {}
 	local by_tab: { [number]: { any } } = {}
 	local active_tab: number? = nil
 	for _, p in panes do
-		if p.pane == focused then active_tab = p.tab; break end
+		if p.pane == focused then
+			active_tab = p.tab
+			break
+		end
 	end
 	for _, t in tabs do
 		if tsid == nil or t.session == tsid then
@@ -281,13 +266,18 @@ local function collect_window_nav(tsid: number?, panes: { PaneInfo }, tabs: { Ta
 	local pmap = read_parent_map()
 	local parked = parked_sessions()
 	local agent_by_pane: { [number]: AgentBlock } = {}
-	for _, a in agents do agent_by_pane[a.pane] = a end
+	for _, a in agents do
+		agent_by_pane[a.pane] = a
+	end
 
 	local parked_panes: { any } = {}
 	for _, p in panes do
 		local tid = p.tab
 		local owner = parked[tostring(p.pane)]
-		local bucket = if tid then by_tab[tid] elseif p.parked and (not owner or not tsid or owner == tsid) then parked_panes else nil
+		local bucket = if tid
+			then by_tab[tid]
+			elseif p.parked and (not owner or not tsid or owner == tsid) then parked_panes
+			else nil
 		if bucket and p.block ~= KIND then
 			local ag = agent_by_pane[p.pane]
 			local k = tostring(p.pane)
@@ -296,7 +286,9 @@ local function collect_window_nav(tsid: number?, panes: { PaneInfo }, tabs: { Ta
 				local name = folder_tail(ag.cwd)
 				if bots.is_bot(name) then bot_name = name end
 			end
-			local preview = if ag and type(ag.last_message) == "string" and ag.last_message ~= ""
+			local preview = if ag
+					and type(ag.last_message) == "string"
+					and ag.last_message ~= ""
 				then string.gsub(string.sub(ag.last_message, 1, 90), "%s+", " ")
 				else nil
 			table.insert(bucket, {
@@ -315,9 +307,7 @@ local function collect_window_nav(tsid: number?, panes: { PaneInfo }, tabs: { Ta
 
 	local non_empty: { any } = {}
 	for _, item in tabs_out do
-		if #item.panes > 0 then
-			table.insert(non_empty, item)
-		end
+		if #item.panes > 0 then table.insert(non_empty, item) end
 	end
 	if #parked_panes > 0 then
 		table.insert(non_empty, {
@@ -380,22 +370,20 @@ local function ensure_auto_tidy_schedule()
 			break
 		end
 	end
-	local ok_id, saved_id = pcall(tern.kv.get, AUTO_TIDY_TASK_KV)
+	local ok_id, saved_id = pcall(tern.kv.get, keys.AUTO_TIDY_TASK_ID)
 	local existing_id = if ok_id and type(saved_id) == "number" then saved_id else nil
 
 	if not any_auto then
 		if existing_id then
 			pcall(tern.carly.cancel, existing_id)
-			kv_set(AUTO_TIDY_TASK_KV, nil)
+			kv_set(keys.AUTO_TIDY_TASK_ID, nil)
 		end
 		return
 	end
 
 	if existing_id then
 		for _, t in tern.carly.tasks() do
-			if t.id == existing_id then
-				return
-			end
+			if t.id == existing_id then return end
 		end
 	end
 
@@ -403,34 +391,24 @@ local function ensure_auto_tidy_schedule()
 		title = "Bots daily memory tidy-up",
 		when = "daily 23:30",
 		once = false,
-		prompt = "Check plugins[\"tern-bots\"].list_bots() and run plugins[\"tern-bots\"].tidy_auto_bots() to summarize recent memories for bots that opted into auto-tidy.",
+		prompt = 'Check plugins["tern-bots"].list_bots() and run plugins["tern-bots"].tidy_auto_bots() to summarize recent memories for bots that opted into auto-tidy.',
 	})
-	if ok_sched and type(new_id) == "number" then
-		kv_set(AUTO_TIDY_TASK_KV, new_id)
-	end
+	if ok_sched and type(new_id) == "number" then kv_set(keys.AUTO_TIDY_TASK_ID, new_id) end
 end
 
 -- The pane new bot sessions split off: the focused pane, or when the Bots panel
 -- itself has focus, the pane that had focus before it (else any other pane in its tab).
 local function anchor_pane(cx: WindowCx): number?
 	local f = cx.session:focused()
-	if not f then
-		return nil
-	end
+	if not f then return nil end
 	local p = find_pane(cx, f)
-	if p and p.block ~= KIND then
-		return f
-	end
+	if p and p.block ~= KIND then return f end
 	local pf = prev_focus[f]
 	local pp = find_pane(cx, pf)
-	if p and pp and pp.tab == p.tab and pp.block ~= KIND then
-		return pf
-	end
+	if p and pp and pp.tab == p.tab and pp.block ~= KIND then return pf end
 	if p and p.tab then
 		for _, op in cx.session:panes() do
-			if op.tab == p.tab and op.pane ~= f and op.block ~= KIND then
-				return op.pane
-			end
+			if op.tab == p.tab and op.pane ~= f and op.block ~= KIND then return op.pane end
 		end
 	end
 	return nil
@@ -484,10 +462,18 @@ end
 local background_tabs: { [number]: boolean } = {}
 local spawning_background_tab = false
 
-local function start_bot(cx: WindowCx, name: string, prompt: string, cwd_override: string?, session_id: string?, split_anchor: number?, reply_file: string?, resume_agent: string?, background: boolean?): (number, string)
-	if not bots.is_bot(name) then
-		error("no bot named " .. name)
-	end
+local function start_bot(
+	cx: WindowCx,
+	name: string,
+	prompt: string,
+	cwd_override: string?,
+	session_id: string?,
+	split_anchor: number?,
+	reply_file: string?,
+	resume_agent: string?,
+	background: boolean?
+): (number, string)
+	if not bots.is_bot(name) then error("no bot named " .. name) end
 	local tsid = current_session_id(cx)
 	local cmd, sid, agent = bots.build_command(name, session_id, prompt, reply_file, tsid, resume_agent)
 	local target_cwd = if type(cwd_override) == "string" and cwd_override ~= "" then cwd_override else bots.dir(name)
@@ -502,23 +488,20 @@ local function start_bot(cx: WindowCx, name: string, prompt: string, cwd_overrid
 	end
 	if pane == nil then
 		spawning_background_tab = background == true
-		local ok, result = pcall(function()
-			return cx.layout:new_tab({ cwd = target_cwd, command = cmd }, reveal)
-		end)
+		local ok, result = pcall(function() return cx.layout:new_tab({ cwd = target_cwd, command = cmd }, reveal) end)
 		spawning_background_tab = false
 		if not ok then error(result) end
 		pane = result
 		local tab = if background and pane then cx.session:tab_of(pane) else nil
 		if tab then background_tabs[tab] = true end
 	end
-	if pane == nil then
-		error("无法打开新会话")
-	end
+	if pane == nil then pane = cx.layout:new_tab({ cwd = target_cwd, command = cmd }) end
+	if pane == nil then error("无法打开新会话") end
 	register_live_pane(pane, name)
 	if sid then
 		local sids = read_live_sids()
 		sids[tostring(pane)] = sid
-		kv_set(LIVE_SIDS_KV, sids)
+		kv_set(keys.LIVE_SIDS, sids)
 	end
 	if background then
 		if tsid then
@@ -535,7 +518,14 @@ end
 -- Calls done(reply, err) once with the bot's reply. Launch-time prompts can arrive after the
 -- pane first reports idle, so an empty reply keeps waiting until the deadline. Pi launches
 -- publish through reply_file instead. `alive` returning false abandons the wait silently.
-local function await_reply(cx: WindowCx, pane: number, reply_file: string?, timeout_ms: number, alive: (() -> boolean)?, on_done: (reply: string?, err: string?) -> ())
+local function await_reply(
+	cx: WindowCx,
+	pane: number,
+	reply_file: string?,
+	timeout_ms: number,
+	alive: (() -> boolean)?,
+	on_done: (reply: string?, err: string?) -> ()
+)
 	local deadline = tern.now() + timeout_ms
 	local finished = false
 	local function done(reply: string?, err: string?)
@@ -557,12 +547,20 @@ local function await_reply(cx: WindowCx, pane: number, reply_file: string?, time
 			-- entire directory; the Pi writer will not recreate it.
 			if alive and not alive() then return end
 			if tern.fs.exists(reply_file) then
-				local ok, reply = pcall(function()
-					return tern.json.decode(tern.fs.read(reply_file, 1048576))
-				end)
+				local ok, reply = pcall(function() return tern.json.decode(tern.fs.read(reply_file, 1048576)) end)
 				pcall(tern.fs.remove, reply_file)
-				local text = if ok and type(reply) == "table" and type(reply.reply) == "string" and reply.reply ~= "" then reply.reply else nil
-				local err = if ok and type(reply) == "table" and type(reply.error) == "string" and reply.error ~= "" then reply.error else nil
+				local text = if ok
+						and type(reply) == "table"
+						and type(reply.reply) == "string"
+						and reply.reply ~= ""
+					then reply.reply
+					else nil
+				local err = if ok
+						and type(reply) == "table"
+						and type(reply.error) == "string"
+						and reply.error ~= ""
+					then reply.error
+					else nil
 				if text or err then
 					done(text, err)
 				else
@@ -601,12 +599,24 @@ local function await_reply(cx: WindowCx, pane: number, reply_file: string?, time
 end
 
 -- Starts a bot on `prompt` and reports its first reply.
-local function start_and_await(cx: WindowCx, name: string, prompt: string, cwd: string?, timeout_ms: number, done: (pane: number, reply: string?, err: string?) -> ())
+local function start_and_await(
+	cx: WindowCx,
+	name: string,
+	prompt: string,
+	cwd: string?,
+	timeout_ms: number,
+	done: (pane: number, reply: string?, err: string?) -> ()
+)
 	local reply_file = bots.new_reply_file()
 	local pane, agent = start_bot(cx, name, prompt, cwd, nil, nil, reply_file)
-	await_reply(cx, pane, if agent == "pi" then reply_file else nil, timeout_ms, nil, function(reply, err)
-		done(pane, reply, err)
-	end)
+	await_reply(
+		cx,
+		pane,
+		if agent == "pi" then reply_file else nil,
+		timeout_ms,
+		nil,
+		function(reply, err) done(pane, reply, err) end
+	)
 end
 
 -- The bot running in `pane`, tracked or inferred from its ~/bots/<name> folder.
@@ -618,9 +628,7 @@ local function bot_of_pane(cx: WindowCx, pane: number): string?
 		-- May be an alias spelling (case, NFC/NFD) of the folder; dispatch compares identities.
 		local prefix = bots.ROOT .. "/"
 		local tail = if string.sub(info.cwd, 1, #prefix) == prefix then string.sub(info.cwd, #prefix + 1) else nil
-		if tail and bots.is_bot(tail) then
-			return tail
-		end
+		if tail and bots.is_bot(tail) then return tail end
 	end
 	return nil
 end
@@ -647,7 +655,9 @@ tern.route.open(function(req, cx)
 	-- The claim file lives in the request dir, so every window VM and a reloaded plugin see it,
 	-- and botctl's cleanup removes it with the request. A reopen never starts the batch twice,
 	-- even when writing the result failed.
-	if tern.fs.exists(claim_path) or tern.fs.exists(result_path) or not tern.fs.exists(path) then return { handled = true } end
+	if tern.fs.exists(claim_path) or tern.fs.exists(result_path) or not tern.fs.exists(path) then
+		return { handled = true }
+	end
 	if not pcall(tern.fs.write, claim_path, cx:window_key()) then return { handled = true } end
 	local function respond(value)
 		-- The CLI may have given up and removed its directory meanwhile.
@@ -686,7 +696,14 @@ tern.route.open(function(req, cx)
 			if type(task.prompt) ~= "string" or not string.find(task.prompt, "%S") then
 				error("任务 prompt 不能为空：" .. task.bot, 0)
 			end
-			if task.cwd ~= nil and (type(task.cwd) ~= "string" or string.sub(task.cwd, 1, 1) ~= "/" or not pcall(tern.fs.list, task.cwd)) then
+			if
+				task.cwd ~= nil
+				and (
+					type(task.cwd) ~= "string"
+					or string.sub(task.cwd, 1, 1) ~= "/"
+					or not pcall(tern.fs.list, task.cwd)
+				)
+			then
 				error("cwd 须为存在的绝对目录：" .. tostring(task.cwd), 0)
 			end
 		end
@@ -705,20 +722,24 @@ tern.route.open(function(req, cx)
 				local result: { [string]: any } = { bot = task.bot }
 				local launched, failure = pcall(function()
 					local reply_file = prefix .. token .. "/pi-" .. tostring(index) .. ".json"
-					local pane, agent = start_bot(lcx, task.bot, task.prompt, task.cwd, nil, anchor, reply_file, nil, true)
-					if origin_anchor ~= nil then
-						register_parent_pane(pane, origin_anchor)
-					end
+					local pane, agent =
+						start_bot(lcx, task.bot, task.prompt, task.cwd, nil, anchor, reply_file, nil, true)
+					if origin_anchor ~= nil then register_parent_pane(pane, origin_anchor) end
 					pcall(function() lcx.layout:park(pane) end)
 					sync_live_snapshot(lcx)
 					result.pane = pane
-					await_reply(lcx, pane, if agent == "pi" then reply_file else nil, timeout_ms, function()
-						return tern.fs.exists(path)
-					end, function(reply, err)
-						result.reply = reply
-						result.error = err
-						finish(index, result)
-					end)
+					await_reply(
+						lcx,
+						pane,
+						if agent == "pi" then reply_file else nil,
+						timeout_ms,
+						function() return tern.fs.exists(path) end,
+						function(reply, err)
+							result.reply = reply
+							result.error = err
+							finish(index, result)
+						end
+					)
 				end)
 				if not launched then
 					result.error = tostring(failure)
@@ -730,9 +751,13 @@ tern.route.open(function(req, cx)
 		-- so a bot cannot dispatch to itself (endless recursion) under an alias spelling.
 		local names = bots.list_names()
 		local paths: { string } = {}
-		for _, n in names do table.insert(paths, bots.dir(n)) end
+		for _, n in names do
+			table.insert(paths, bots.dir(n))
+		end
 		if dispatcher then table.insert(paths, bots.dir(dispatcher)) end
-		for _, task in tasks do table.insert(paths, bots.dir(task.bot)) end
+		for _, task in tasks do
+			table.insert(paths, bots.dir(task.bot))
+		end
 		bots.dir_identities(paths, function(ids, id_err, now_cx)
 			-- The CLI gave up while identities were resolved: start nothing.
 			if not tern.fs.exists(path) then return end
@@ -786,14 +811,15 @@ local function close_sidebar(cx: WindowCx, pane: number)
 	if not info or info.block ~= KIND then return end
 	cx.layout:close(pane)
 	local pf = prev_focus[pane]
-	if pf ~= nil and find_pane(cx, pf) then
-		cx.layout:focus(pf)
-	end
+	if pf ~= nil and find_pane(cx, pf) then cx.layout:focus(pf) end
 end
 
 local function open_sidebar(cx: WindowCx, anchor: number, automatic: boolean): number?
 	local pane = cx:new_block(KIND, { cx:window_key() }, "split", {
-		target = anchor, dir = "left", ratio = SIDEBAR_RATIO, focus = not automatic,
+		target = anchor,
+		dir = "left",
+		ratio = SIDEBAR_RATIO,
+		focus = not automatic,
 	})
 	if pane == nil then return nil end
 	prev_focus[pane] = anchor
@@ -805,9 +831,7 @@ local function toggle_sidebar(cx: WindowCx)
 	local f = cx.session:focused()
 	local fi = find_pane(cx, f)
 	local tab = if fi then fi.tab else nil
-	if tab == nil or f == nil then
-		return
-	end
+	if tab == nil or f == nil then return end
 
 	local existing: number? = nil
 	for _, p in cx.session:panes() do
@@ -820,13 +844,14 @@ local function toggle_sidebar(cx: WindowCx)
 	if existing ~= nil then
 		if f == existing then
 			-- The panel confirms unsaved drafts, then posts op "close_sidebar" back to close_sidebar().
-			cx.session:event(existing, { ev = "action", id = "main", act = "request-close-sidebar", value = cx:window_key() })
+			cx.session:event(
+				existing,
+				{ ev = "action", id = "main", act = "request-close-sidebar", value = cx:window_key() }
+			)
 			return
 		end
 		cx.layout:focus(existing)
-		if f ~= nil then
-			prev_focus[existing] = f
-		end
+		if f ~= nil then prev_focus[existing] = f end
 		return
 	end
 
@@ -846,9 +871,7 @@ local function pick_bot(cx: WindowCx, placeholder: string, cb: (name: string, cx
 		table.insert(items, { label = n, detail = bots.first_line(n), icon = "sparkle" })
 	end
 	cx:pick({ items = items, placeholder = placeholder, icon = "sparkle" }):next(function(item, _, picked_cx)
-		if item and picked_cx then
-			cb(item.label, picked_cx)
-		end
+		if item and picked_cx then cb(item.label, picked_cx) end
 	end)
 end
 
@@ -862,9 +885,7 @@ local function run_tidy_up(cx: WindowCx, bot_name: string)
 	local excerpts: { string } = {}
 	for _, entry in collect_live_bots(cx) do
 		if entry.bot == bot_name then
-			local ok, msgs = pcall(function()
-				return cx.agents:transcript(entry.pane, { last = 20 })
-			end)
+			local ok, msgs = pcall(function() return cx.agents:transcript(entry.pane, { last = 20 }) end)
 			if ok and type(msgs) == "table" and #msgs > 0 then
 				table.insert(excerpts, "### 活跃会话 (" .. folder_tail(entry.cwd) .. ")")
 				for _, m in msgs do
@@ -880,13 +901,19 @@ local function run_tidy_up(cx: WindowCx, bot_name: string)
 	local mem = bots.read_memory(bot_name)
 	local topics = bots.list_memory_topics(bot_name)
 	local topics_str = if #topics > 0 then table.concat(topics, ", ") else "(无)"
-	local chat_dump = if #excerpts > 0 then table.concat(excerpts, "\n") else "(当前无活跃会话记录；请梳理并精简现有 MEMORY.md，去重合并并归档过长细节到 memory/<topic>.md)"
+	local chat_dump = if #excerpts > 0
+		then table.concat(excerpts, "\n")
+		else "(当前无活跃会话记录；请梳理并精简现有 MEMORY.md，去重合并并归档过长细节到 memory/<topic>.md)"
 
 	local prompt = table.concat({
 		"整理记忆任务：请维护你作为「" .. bot_name .. "」的长期记忆。",
 		"要求：",
-		"1. 保持 " .. bots.dir(bot_name) .. "/MEMORY.md 精炼（建议不超过 60 行）：每条事实一行、以 `- ` 开头、最新在前、带日期 YYYY-MM-DD、绝不记录密钥/Token。",
-		"2. 把长篇技术细节、项目上下文或过时流水归档到 `" .. bots.dir(bot_name) .. "/memory/<topic>.md`，并在 MEMORY.md 中保留简短索引。",
+		"1. 保持 "
+			.. bots.dir(bot_name)
+			.. "/MEMORY.md 精炼（建议不超过 60 行）：每条事实一行、以 `- ` 开头、最新在前、带日期 YYYY-MM-DD、绝不记录密钥/Token。",
+		"2. 把长篇技术细节、项目上下文或过时流水归档到 `"
+			.. bots.dir(bot_name)
+			.. "/memory/<topic>.md`，并在 MEMORY.md 中保留简短索引。",
 		"3. 从下面近期活跃对话中提取值得长期记住的事实（主人偏好、项目约定、关键结论）写入 MEMORY.md。",
 		"4. 完成后只回复一句简短整理摘要。",
 		"",
@@ -904,7 +931,9 @@ local function run_tidy_up(cx: WindowCx, bot_name: string)
 	start_and_await(cx, bot_name, prompt, bots.dir(bot_name), 600000, function(_pane, text, err)
 		local ok_reply = not err and text and text ~= ""
 		local saved, save_err = true, nil
-		if ok_reply then saved, save_err = pcall(bots.write_json, bot_name, { lastTidy = today }) end
+		if ok_reply then
+			saved, save_err = pcall(bots.write_json, bot_name, { lastTidy = today })
+		end
 		-- The launching cx is dead by now; toast through a fresh one.
 		tern.timer(0, function(now_cx)
 			if not now_cx then return end
@@ -921,18 +950,12 @@ end
 
 -- Chrome: tab titles show "🤖 <bot> · <folder>" for bot tabs
 tern.chrome.tab_title(function(tab: TabInfo): string?
-	if tab.name then
-		return nil
-	end
+	if tab.name then return nil end
 	local map = read_live_map()
 	local bot = map[tostring(tab.pane)]
-	if not bot then
-		return nil
-	end
+	if not bot then return nil end
 	local tail = folder_tail(tab.cwd)
-	if tail == "" or tail == bot then
-		return bot
-	end
+	if tail == "" or tail == bot then return bot end
 	return bot .. " · " .. tail
 end)
 
@@ -944,7 +967,9 @@ tern.chrome.widget("bots", {
 	styles = { "text" },
 	render = function(pane)
 		local snapshot = if window_key then state.read(window_key) else nil
-		local tsid = if type(pane) == "table" and type(pane.session) == "number" then pane.session else snapshot and snapshot.session
+		local tsid = if type(pane) == "table" and type(pane.session) == "number"
+			then pane.session
+			else snapshot and snapshot.session
 		local list: { LiveBotEntry } = if snapshot and snapshot.session == tsid then snapshot.live else {}
 		local ok_f, raw_f = pcall(tern.kv.get, state.failure_key(window_key or "", tsid))
 		local fail: { [string]: any }? = if ok_f and bots.is_recent_failure(raw_f) then raw_f else nil
@@ -1031,16 +1056,12 @@ tern.chrome.widget("bots", {
 local function build_failure_prompt(cx: WindowCx, fail: { [string]: any }): string
 	local excerpt = ""
 	if type(fail.pane) == "number" then
-		local ok, read_res = pcall(function()
-			return cx.session:read(fail.pane, { as = "text", lines = 50, scrollback = true })
-		end)
-		if ok and type(read_res) == "string" then
-			excerpt = read_res
-		end
+		local ok, read_res = pcall(
+			function() return cx.session:read(fail.pane, { as = "text", lines = 50, scrollback = true }) end
+		)
+		if ok and type(read_res) == "string" then excerpt = read_res end
 	end
-	if excerpt == "" and type(fail.excerpt) == "string" then
-		excerpt = fail.excerpt
-	end
+	if excerpt == "" and type(fail.excerpt) == "string" then excerpt = fail.excerpt end
 	return table.concat({
 		"终端命令失败，请直接分析根因并给出最小修复建议：",
 		"- 目录：" .. tostring(fail.cwd or ""),
@@ -1058,16 +1079,12 @@ local function diagnose_failure(cx: WindowCx, bot_name: string, fail: { [string]
 	local prompt = build_failure_prompt(cx, fail)
 	local cwd = if type(fail.cwd) == "string" and fail.cwd ~= "" then fail.cwd else focused_cwd(cx)
 	local ok, err = pcall(function() start_bot(cx, bot_name, prompt, cwd) end)
-	if not ok then
-		cx:toast("error", "启动诊断失败", tostring(err))
-	end
+	if not ok then cx:toast("error", "启动诊断失败", tostring(err)) end
 	return ok
 end
 
 local function interrupt_pane(cx: WindowCx, pane: number)
-	local ok, err = pcall(function()
-		cx.agents:interrupt(pane)
-	end)
+	local ok, err = pcall(function() cx.agents:interrupt(pane) end)
 	if ok then
 		cx:toast("info", "已发送中断 (Ctrl-C)")
 	else
@@ -1078,19 +1095,15 @@ end
 
 local function try_start(cx: WindowCx, name: string, prompt: string, cwd: string?)
 	local ok, err = pcall(function() start_bot(cx, name, prompt, cwd) end)
-	if not ok then
-		cx:toast("error", "启动失败", tostring(err))
-	end
+	if not ok then cx:toast("error", "启动失败", tostring(err)) end
 end
 
 tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
-	if ev.widget ~= "bots" then
-		return nil
-	end
+	if ev.widget ~= "bots" then return nil end
 	local shown = string.match(ev.act, "^diagnose=(%x+)$")
 	if ev.row == "diagnose-last" and shown then
 		local tsid = current_session_id(cx)
-		local fail = read_last_failure(cx)
+		local fail = read_last_failure(current_session_id(cx))
 		local target = find_watcher_bot()
 		if fail and (target == nil or name_tag(target) ~= shown) then
 			cx:toast("info", "诊断 Bot 已变更，请重新点击")
@@ -1107,14 +1120,10 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
 		return false
 	end
 	local pane_str = string.match(ev.row, "^pane:(%d+)$")
-	if not pane_str then
-		return nil
-	end
+	if not pane_str then return nil end
 	local pane = tonumber(pane_str)
 	if ev.act == "jump" then
-		if pane and focus_bot_pane(cx, pane) then
-			return true
-		end
+		if pane and focus_bot_pane(cx, pane) then return true end
 		cx:toast("error", "Bot 会话已关闭")
 		sync_live_snapshot(cx)
 		return true
@@ -1129,9 +1138,7 @@ tern.command({
 	title = "Bots: Toggle Sidebar",
 	icon = "sparkle",
 	keys = { if tern.runtime.os == "macos" then "ctrl+alt+cmd+b" else "ctrl+alt+shift+b" },
-	run = function(cx)
-		toggle_sidebar(cx)
-	end,
+	run = function(cx) toggle_sidebar(cx) end,
 })
 
 tern.command({
@@ -1139,9 +1146,7 @@ tern.command({
 	title = "Talk to a bot…",
 	icon = "sparkle",
 	run = function(cx)
-		pick_bot(cx, "Which bot?", function(name, picked_cx)
-			try_start(picked_cx, name, "")
-		end)
+		pick_bot(cx, "Which bot?", function(name, picked_cx) try_start(picked_cx, name, "") end)
 	end,
 })
 
@@ -1151,9 +1156,11 @@ tern.command({
 	icon = "folder",
 	run = function(cx)
 		local cwd = focused_cwd(cx)
-		pick_bot(cx, "Which bot in " .. (folder_tail(cwd) ~= "" and folder_tail(cwd) or "current dir") .. "?", function(name, picked_cx)
-			try_start(picked_cx, name, "", cwd)
-		end)
+		pick_bot(
+			cx,
+			"Which bot in " .. (folder_tail(cwd) ~= "" and folder_tail(cwd) or "current dir") .. "?",
+			function(name, picked_cx) try_start(picked_cx, name, "", cwd) end
+		)
 	end,
 })
 
@@ -1162,21 +1169,20 @@ tern.command({
 	title = "New bot…",
 	icon = "plus",
 	run = function(cx)
-		cx:prompt({ placeholder = "Bot name (becomes the folder name)", action = "create" }):next(function(name, _err, now_cx)
-			if not name or not now_cx then
-				return
-			end
-			if not bots.valid_name(name) then
-				now_cx:toast("error", "Bot 名称无效", "不能为空、以 . 开头，或包含 / \\ : 换行")
-				return
-			end
-			local ok, err = bots.create(name)
-			if not ok then
-				now_cx:toast("error", "Bot not created", err or "")
-				return
-			end
-			now_cx:open(bots.dir(name) .. "/SOUL.md", "beside")
-		end)
+		cx:prompt({ placeholder = "Bot name (becomes the folder name)", action = "create" })
+			:next(function(name, _err, now_cx)
+				if not name or not now_cx then return end
+				if not bots.valid_name(name) then
+					now_cx:toast("error", "Bot 名称无效", "不能为空、以 . 开头，或包含 / \\ : 换行")
+					return
+				end
+				local ok, err = bots.create(name)
+				if not ok then
+					now_cx:toast("error", "Bot not created", err or "")
+					return
+				end
+				now_cx:open(bots.dir(name) .. "/SOUL.md", "beside")
+			end)
 	end,
 })
 
@@ -1185,9 +1191,11 @@ tern.command({
 	title = "Edit a bot's SOUL.md…",
 	icon = "file",
 	run = function(cx)
-		pick_bot(cx, "Edit which bot?", function(name, picked_cx)
-			picked_cx:open(bots.dir(name) .. "/SOUL.md", "beside")
-		end)
+		pick_bot(
+			cx,
+			"Edit which bot?",
+			function(name, picked_cx) picked_cx:open(bots.dir(name) .. "/SOUL.md", "beside") end
+		)
 	end,
 })
 
@@ -1196,7 +1204,9 @@ local known_tabs: { [number]: boolean } = {}
 local tabs_seeded = false
 tern.timer(0, function(cx)
 	if not cx then return end
-	for _, tab in cx.session:tabs() do known_tabs[tab.id] = true end
+	for _, tab in cx.session:tabs() do
+		known_tabs[tab.id] = true
+	end
 	tabs_seeded = true
 	-- window_start is not sent again on a plugin reload.
 	if not window_key then sync_live_snapshot(cx, true) end
@@ -1239,15 +1249,19 @@ local function cleanup_dead_panes(cx: WindowCx)
 	local live: { [string]: boolean } = {}
 	for _, host in hosts do
 		if host.state ~= "connected" then return end
-		for _, id in host.panes do live[tostring(id)] = true end
+		for _, id in host.panes do
+			live[tostring(id)] = true
+		end
 	end
-	for _, info in cx.session:panes() do live[tostring(info.pane)] = true end
-	for _, key in { LIVE_KV_KEY, LIVE_SIDS_KV, PARENT_PANES_KV, PARKED_SESSIONS_KV } do
+	for _, info in cx.session:panes() do
+		live[tostring(info.pane)] = true
+	end
+	for _, key in { keys.LIVE_PANES, keys.LIVE_SIDS, keys.PARENT_PANES, PARKED_SESSIONS_KV } do
 		local read_ok, map = pcall(tern.kv.get, key)
 		if read_ok and type(map) == "table" then
 			local changed = false
 			for pane, parent in map do
-				if not live[pane] or (key == PARENT_PANES_KV and not live[tostring(parent)]) then
+				if not live[pane] or (key == keys.PARENT_PANES and not live[tostring(parent)]) then
 					map[pane] = nil
 					changed = true
 				end
@@ -1309,31 +1323,21 @@ tern.on("tab_closed", function(ev: { tab: number }, _cx: WindowCx)
 	background_tabs[ev.tab] = nil
 end)
 
-tern.on("pane_created", function(_ev: PaneEvent, cx: WindowCx)
-	queue_snapshot(cx)
-end)
+tern.on("pane_created", function(_ev: PaneEvent, cx: WindowCx) queue_snapshot(cx) end)
 
 tern.on("command_finished", function(ev: CommandFinishedEvent, cx: WindowCx)
-	if ev.status == 0 or not ev.line or ev.line == "" then
-		return
-	end
+	if ev.status == 0 or not ev.line or ev.line == "" then return end
 	-- Ignore interactive TUIs/editors exiting or user Ctrl-C (130)
-	if ev.status == 130 or ev.status == 143 then
-		return
-	end
+	if ev.status == 130 or ev.status == 143 then return end
 	local map = read_live_map()
-	if map[tostring(ev.pane)] then
-		return
-	end
+	if map[tostring(ev.pane)] then return end
 	local pinfo = find_pane(cx, ev.pane)
 	local cwd = if pinfo and type(pinfo.cwd) == "string" then pinfo.cwd else focused_cwd(cx)
 	local excerpt = ""
-	local ok, read_res = pcall(function()
-		return cx.session:read(ev.pane, { as = "text", lines = 45, scrollback = true })
-	end)
-	if ok and type(read_res) == "string" then
-		excerpt = string.sub(read_res, -4000)
-	end
+	local ok, read_res = pcall(
+		function() return cx.session:read(ev.pane, { as = "text", lines = 45, scrollback = true }) end
+	)
+	if ok and type(read_res) == "string" then excerpt = string.sub(read_res, -4000) end
 	local fail = {
 		pane = ev.pane,
 		line = ev.line,
@@ -1345,20 +1349,25 @@ tern.on("command_finished", function(ev: CommandFinishedEvent, cx: WindowCx)
 	if not pinfo then return end
 	local tsid: number? = nil
 	for _, tab in cx.session:tabs() do
-		if tab.id == pinfo.tab then tsid = tab.session; break end
+		if tab.id == pinfo.tab then
+			tsid = tab.session
+			break
+		end
 	end
 	tsid = tsid or parked_sessions()[tostring(ev.pane)]
 	kv_set(state.failure_key(cx:window_key(), tsid or current_session_id(cx)), fail)
 	tern.chrome.refresh()
 	local watcher = find_watcher_bot()
 	if watcher then
-		cx:toast("warn", "命令失败 (exit " .. tostring(ev.status) .. ")", string.sub(ev.line, 1, 50) .. " · 可点底部 Bots 让 " .. watcher .. " 诊断")
+		cx:toast(
+			"warn",
+			"命令失败 (exit " .. tostring(ev.status) .. ")",
+			string.sub(ev.line, 1, 50) .. " · 可点底部 Bots 让 " .. watcher .. " 诊断"
+		)
 	end
 end)
 
-tern.on("agent_state", function(_ev: AgentStateEvent, cx: WindowCx)
-	queue_snapshot(cx)
-end)
+tern.on("agent_state", function(_ev: AgentStateEvent, cx: WindowCx) queue_snapshot(cx) end)
 
 tern.on("agent_finished", function(ev: AgentFinishedEvent, cx: WindowCx)
 	local map = read_live_map()
@@ -1368,14 +1377,10 @@ tern.on("agent_finished", function(ev: AgentFinishedEvent, cx: WindowCx)
 	elseif bot and ev.result == "done" then
 		if cx.session:focused() ~= ev.pane then
 			local preview = "点状态栏或侧栏查看"
-			local ok, msgs = pcall(function()
-				return cx.agents:transcript(ev.pane, { last = 1 })
-			end)
+			local ok, msgs = pcall(function() return cx.agents:transcript(ev.pane, { last = 1 }) end)
 			if ok and type(msgs) == "table" and #msgs > 0 then
 				local txt = msgs[#msgs].text or ""
-				if txt ~= "" then
-					preview = string.gsub(string.sub(txt, 1, 80), "%s+", " ")
-				end
+				if txt ~= "" then preview = string.gsub(string.sub(txt, 1, 80), "%s+", " ") end
 			end
 			cx:toast("info", bot .. " 已完成回复", preview)
 		end
@@ -1396,14 +1401,10 @@ tern.on("session_ended", function(ev: SessionEndedEvent, cx: WindowCx)
 end)
 tern.route.link(function(link: any, cx: WindowCx)
 	local q = string.match(link.url, "^tern%-bots://action%?n=([^&]+)$")
-	if not q then
-		return nil
-	end
-	local key = "launch:" .. q
+	if not q then return nil end
+	local key = keys.LAUNCH_PREFIX .. q
 	local ok, raw = pcall(tern.kv.get, key)
-	if not ok or type(raw) ~= "string" then
-		return { handled = true }
-	end
+	if not ok or type(raw) ~= "string" then return { handled = true } end
 	if not state.launch_is_recent(q) then
 		kv_set(key, nil)
 		return { handled = true }
@@ -1423,18 +1424,14 @@ tern.route.link(function(link: any, cx: WindowCx)
 			local agent = if type(payload.agent) == "string" and payload.agent ~= "" then payload.agent else nil
 			start_bot(cx, payload.bot, "", cwd, payload.sid, nil, nil, agent)
 		end)
-		if not ok3 then
-			cx:toast("error", "恢复会话失败", tostring(err3))
-		end
+		if not ok3 then cx:toast("error", "恢复会话失败", tostring(err3)) end
 	elseif payload.op == "chat" and type(payload.bot) == "string" then
 		local ok3, err3 = pcall(function()
 			local cwd = if type(payload.cwd) == "string" and payload.cwd ~= "" then payload.cwd else nil
 			local prompt = if type(payload.prompt) == "string" then payload.prompt else ""
 			start_bot(cx, payload.bot, prompt, cwd)
 		end)
-		if not ok3 then
-			cx:toast("error", "启动失败", tostring(err3))
-		end
+		if not ok3 then cx:toast("error", "启动失败", tostring(err3)) end
 	elseif payload.op == "quick_ask" and type(payload.bot) == "string" and type(payload.text) == "string" then
 		local ok3, err3 = pcall(function()
 			local target: LiveBotEntry? = nil
@@ -1455,14 +1452,10 @@ tern.route.link(function(link: any, cx: WindowCx)
 	elseif payload.op == "chat_here" and type(payload.bot) == "string" then
 		local ok3, err3 = pcall(function()
 			local cwd = focused_cwd(cx)
-			if cwd then
-				bots.add_workspace(payload.bot, cwd)
-			end
+			if cwd then bots.add_workspace(payload.bot, cwd) end
 			start_bot(cx, payload.bot, "", cwd)
 		end)
-		if not ok3 then
-			cx:toast("error", "启动失败", tostring(err3))
-		end
+		if not ok3 then cx:toast("error", "启动失败", tostring(err3)) end
 	elseif payload.op == "broadcast" and type(payload.bots) == "table" and type(payload.prompt) == "string" then
 		local cwd = if type(payload.cwd) == "string" and payload.cwd ~= "" then payload.cwd else focused_cwd(cx)
 		local sent, failed = 0, {}
@@ -1477,7 +1470,11 @@ tern.route.link(function(link: any, cx: WindowCx)
 					end
 					start_bot(cx, b, payload.prompt, cwd)
 				end)
-				if ok3 then sent += 1 else table.insert(failed, b .. "：" .. tostring(err3)) end
+				if ok3 then
+					sent += 1
+				else
+					table.insert(failed, b .. "：" .. tostring(err3))
+				end
 			end
 		end
 		if sent > 0 then
@@ -1514,9 +1511,7 @@ tern.route.link(function(link: any, cx: WindowCx)
 	elseif payload.op == "interrupt_pane" and type(payload.pane) == "number" then
 		interrupt_pane(cx, payload.pane)
 	elseif payload.op == "stop_pane" and type(payload.pane) == "number" then
-		pcall(function()
-			cx.agents:stop(payload.pane)
-		end)
+		pcall(function() cx.agents:stop(payload.pane) end)
 		unregister_live_pane(payload.pane)
 		sync_live_snapshot(cx)
 	elseif payload.op == "ask_live" and type(payload.pane) == "number" and type(payload.text) == "string" then
@@ -1524,14 +1519,10 @@ tern.route.link(function(link: any, cx: WindowCx)
 			cx.agents:ask(payload.pane, payload.text)
 			cx:toast("info", "已发送给 " .. (payload.bot or "Bot"), string.sub(payload.text, 1, 60))
 		end)
-		if not ok3 then
-			cx:toast("error", "发送失败", tostring(err3))
-		end
+		if not ok3 then cx:toast("error", "发送失败", tostring(err3)) end
 	elseif payload.op == "tidy" and type(payload.bot) == "string" then
 		local ok3, err3 = pcall(function() run_tidy_up(cx, payload.bot) end)
-		if not ok3 then
-			cx:toast("error", "整理记忆失败", tostring(err3))
-		end
+		if not ok3 then cx:toast("error", "整理记忆失败", tostring(err3)) end
 	elseif payload.op == "sync_schedule" then
 		ensure_auto_tidy_schedule()
 	elseif payload.op == "bind_here" and type(payload.bot) == "string" then
@@ -1596,13 +1587,16 @@ tern.carly.export("ask_bot", {
 	if target_pane then
 		local ok, err = pcall(function()
 			cx.agents:ask(target_pane, prompt)
-			await_reply(cx, target_pane, nil, 115000, nil, function(text, err2)
-				reply(target_pane :: number, text, err2)
-			end)
+			await_reply(
+				cx,
+				target_pane,
+				nil,
+				115000,
+				nil,
+				function(text, err2) reply(target_pane :: number, text, err2) end
+			)
 		end)
-		if not ok then
-			reply(target_pane, nil, tostring(err))
-		end
+		if not ok then reply(target_pane, nil, tostring(err)) end
 	else
 		start_and_await(cx, bot, prompt, cwd, 115000, reply)
 	end
@@ -1616,9 +1610,7 @@ tern.carly.export("broadcast_bots", {
 	local list: { string } = {}
 	if type(bot_names) == "table" then
 		for _, b in bot_names do
-			if type(b) == "string" and bots.is_bot(b) then
-				table.insert(list, b)
-			end
+			if type(b) == "string" and bots.is_bot(b) then table.insert(list, b) end
 		end
 	end
 	if #list == 0 then
@@ -1635,9 +1627,7 @@ tern.carly.export("broadcast_bots", {
 			error = if err then tostring(err) else nil,
 		}
 		remaining -= 1
-		if remaining == 0 then
-			call:reply(tern.json.array(results))
-		end
+		if remaining == 0 then call:reply(tern.json.array(results)) end
 	end
 	for i, b in list do
 		local live: number? = nil
@@ -1652,18 +1642,19 @@ tern.carly.export("broadcast_bots", {
 		local ok, err = pcall(function()
 			if live then
 				cx.agents:ask(live, prompt)
-				await_reply(cx, live, nil, 115000, nil, function(text, err2)
-					record(i, b, live, text, err2)
-				end)
+				await_reply(cx, live, nil, 115000, nil, function(text, err2) record(i, b, live, text, err2) end)
 			else
-				start_and_await(cx, b, prompt, cwd, 115000, function(pane, text, err2)
-					record(i, b, pane, text, err2)
-				end)
+				start_and_await(
+					cx,
+					b,
+					prompt,
+					cwd,
+					115000,
+					function(pane, text, err2) record(i, b, pane, text, err2) end
+				)
 			end
 		end)
-		if not ok then
-			record(i, b, live, nil, tostring(err))
-		end
+		if not ok then record(i, b, live, nil, tostring(err)) end
 	end
 	return call:wait(120000)
 end)
@@ -1674,17 +1665,14 @@ tern.carly.export("tidy_auto_bots", {
 }, function(cx: WindowCx)
 	local triggered: { string } = {}
 	for _, m in bots.list() do
-		if m.auto_tidy and pcall(run_tidy_up, cx, m.name) then
-			table.insert(triggered, m.name)
-		end
+		if m.auto_tidy and pcall(run_tidy_up, cx, m.name) then table.insert(triggered, m.name) end
 	end
 	return tern.json.array(triggered)
 end)
 
 tern.carly.context(function()
 	local names = bots.list_names()
-	if #names == 0 then
-		return nil
-	end
-	return "Persona bots you can delegate to with plugins[\"tern-bots\"].ask_bot(name, prompt, cwd?), broadcast_bots(bots, prompt, cwd?), or list_bots(): " .. table.concat(names, ", ")
+	if #names == 0 then return nil end
+	return 'Persona bots you can delegate to with plugins["tern-bots"].ask_bot(name, prompt, cwd?), broadcast_bots(bots, prompt, cwd?), or list_bots(): '
+		.. table.concat(names, ", ")
 end)

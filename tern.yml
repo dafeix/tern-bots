@@ -1,0 +1,41 @@
+# Tern-injected API used by this plugin. Complex/overloaded UI and host calls
+# are opaque to Selene; lib/tern_types.luau types the standalone-checked subset.
+base: luau
+globals:
+  # Luau accepts an omitted error message.
+  assert: { args: [{ type: any }, { type: any, required: false }, { type: "...", required: false }] }
+  tern.block.define: { any: true }
+  tern.carly.cancel: { any: true }
+  tern.carly.context: { any: true }
+  tern.carly.export: { any: true }
+  tern.carly.schedule: { any: true }
+  tern.carly.tasks: { any: true }
+  tern.chrome.refresh: { any: true }
+  tern.chrome.tab_title: { any: true }
+  tern.chrome.widget: { any: true }
+  tern.command: { any: true }
+  tern.fs.exists: { args: [{ type: string }] }
+  tern.fs.list: { args: [{ type: string }] }
+  tern.fs.mkdir: { args: [{ type: string }] }
+  tern.fs.read: { args: [{ type: string }, { type: number, required: false }] }
+  tern.fs.remove: { args: [{ type: string }] }
+  tern.fs.write: { args: [{ type: string }, { type: string }] }
+  tern.getenv: { args: [{ type: string }] }
+  tern.json.array: { args: [{ type: table, required: false }] }
+  tern.json.decode: { args: [{ type: string }] }
+  tern.json.encode: { args: [{ type: any }, { type: bool, required: false }] }
+  tern.json.null: { property: read-only }
+  tern.kv.get: { args: [{ type: string }] }
+  tern.kv.set: { args: [{ type: string }, { type: any }] }
+  tern.now: { args: [] }
+  tern.on: { any: true }
+  tern.pane.list: { any: true }
+  tern.plugin.data: { property: read-only }
+  tern.plugin.dir: { property: read-only }
+  tern.process.run: { any: true }
+  tern.process.spawn: { any: true }
+  tern.route.link: { any: true }
+  tern.route.open: { any: true }
+  tern.runtime.os: { property: read-only }
+  tern.timer: { args: [{ type: number }, { type: function }] }
+  tern.ui: { any: true }

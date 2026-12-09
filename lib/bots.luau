@@ -2,6 +2,12 @@
 -- Shared bot store, metadata, and prompt assembly for ~/bots/<name>/.
 -- Used by both host.luau (sidebar block) and window.luau (commands, Carly, launcher).
 
+local tern_types = require("./tern_types")
+type Child = tern_types.Child
+type TimerHandle = tern_types.TimerHandle
+type WindowCx = tern_types.WindowCx
+local tern: tern_types.Api = tern
+
 local HOME = tern.getenv("HOME") or ""
 local BOTS = HOME .. "/bots"
 
@@ -62,7 +68,9 @@ local function load_claude_models(cwd: string, done: ({ string }, { [string]: st
 				local decoded, msg = pcall(tern.json.decode, line)
 				if not decoded or type(msg) ~= "table" then return end
 				if msg.id == 1 then
-					if msg.result and pcall(send, 2, "session/new", { cwd = cwd, mcpServers = tern.json.array() }) then return end
+					if msg.result and pcall(send, 2, "session/new", { cwd = cwd, mcpServers = tern.json.array() }) then
+						return
+					end
 					finish({})
 				elseif msg.id == 2 then
 					local models, labels = {}, {}
@@ -84,7 +92,11 @@ local function load_claude_models(cwd: string, done: ({ string }, { [string]: st
 		})
 		send(1, "initialize", { protocolVersion = 1, clientCapabilities = {} })
 	end)
-	if ok then timer = tern.timer(8000, function() finish({}) end) else finish({}) end
+	if ok then
+		timer = tern.timer(8000, function() finish({}) end)
+	else
+		finish({})
+	end
 end
 
 function bots.load_models(agent: string, cwd: string, done: ({ string }, { [string]: string }?) -> ())
@@ -93,31 +105,41 @@ function bots.load_models(agent: string, cwd: string, done: ({ string }, { [stri
 		return
 	end
 	-- Use the login-shell PATH, not the plugin daemon's PATH.
-	local command = if agent == "omp" then "omp models --json"
+	local command = if agent == "omp"
+		then "omp models --json"
 		elseif agent == "pi" then "pi --list-models"
 		else "codex debug models"
-	local started = pcall(tern.process.run, { "/bin/zsh", "-lc", "exec " .. command }, { timeout_ms = 8000 }, function(res)
-		local models: { string } = {}
-		if res.status == 0 then
-			if agent == "pi" then
-				for line in string.gmatch(res.stdout, "[^\r\n]+") do
-					local provider, id = string.match(line, "^%s*(%S+)%s+(%S+)")
-					if provider and id and not (provider == "provider" and id == "model") then
-						table.insert(models, provider .. "/" .. id)
+	local opts: tern_types.ProcessOptions = { timeout_ms = 8000 }
+	local started = pcall(
+		tern.process.run,
+		{ "/bin/zsh", "-lc", "exec " .. command },
+		opts,
+		function(res: tern_types.ProcessResult)
+			local models: { string } = {}
+			if res.status == 0 then
+				if agent == "pi" then
+					for line in string.gmatch(res.stdout, "[^\r\n]+") do
+						local provider, id = string.match(line, "^%s*(%S+)%s+(%S+)")
+						if provider and id and not (provider == "provider" and id == "model") then
+							table.insert(models, provider .. "/" .. id)
+						end
 					end
-				end
-			else
-				local ok, catalog = pcall(tern.json.decode, res.stdout)
-				if ok and type(catalog) == "table" and type(catalog.models) == "table" then
-					for _, model in catalog.models do
-						local id = if agent == "omp" then model.selector elseif model.visibility == "list" then model.slug else nil
-						if type(id) == "string" then table.insert(models, id) end
+				else
+					local ok, catalog = pcall(tern.json.decode, res.stdout)
+					if ok and type(catalog) == "table" and type(catalog.models) == "table" then
+						for _, model in catalog.models do
+							local id = if agent == "omp"
+								then model.selector
+								elseif model.visibility == "list" then model.slug
+								else nil
+							if type(id) == "string" then table.insert(models, id) end
+						end
 					end
 				end
 			end
+			done(models)
 		end
-		done(models)
-	end)
+	)
 	if not started then done({}) end
 end
 
@@ -131,47 +153,29 @@ local RULES = table.concat({
 	"",
 }, "\n")
 
-function bots.shq(s: string): string
-	return "'" .. string.gsub(s, "'", "'\\''") .. "'"
-end
+function bots.shq(s: string): string return "'" .. string.gsub(s, "'", "'\\''") .. "'" end
 
 function bots.valid_name(name: string?): boolean
-	if type(name) ~= "string" then
-		return false
-	end
-	if not string.find(name, "%S") then
-		return false
-	end
-	if string.sub(name, 1, 1) == "." then
-		return false
-	end
-	if string.find(name, "[/\\:%z\r\n]") then
-		return false
-	end
+	if type(name) ~= "string" then return false end
+	if not string.find(name, "%S") then return false end
+	if string.sub(name, 1, 1) == "." then return false end
+	if string.find(name, "[/\\:%z\r\n]") then return false end
 	return true
 end
 
-function bots.dir(name: string): string
-	return BOTS .. "/" .. name
-end
+function bots.dir(name: string): string return BOTS .. "/" .. name end
 
 function bots.is_bot(name: string): boolean
 	return bots.valid_name(name) and tern.fs.exists(bots.dir(name) .. "/SOUL.md")
 end
 
 function bots.list_names(): { string }
-	if not tern.fs.exists(BOTS) then
-		return {}
-	end
+	if not tern.fs.exists(BOTS) then return {} end
 	local ok, entries = pcall(tern.fs.list, BOTS)
-	if not ok or type(entries) ~= "table" then
-		return {}
-	end
+	if not ok or type(entries) ~= "table" then return {} end
 	local out: { string } = {}
 	for _, name in entries do
-		if bots.is_bot(name) then
-			table.insert(out, name)
-		end
+		if bots.is_bot(name) then table.insert(out, name) end
 	end
 	table.sort(out)
 	return out
@@ -180,9 +184,7 @@ end
 -- The one watcher rule shared by panel and window: first by folder name.
 function bots.watcher_bot(): string?
 	for _, n in bots.list_names() do
-		if bots.read_json(n).watchFailures == true then
-			return n
-		end
+		if bots.read_json(n).watchFailures == true then return n end
 	end
 	return nil
 end
@@ -190,18 +192,21 @@ end
 local FAILURE_TTL = 24 * 3600
 
 function bots.is_recent_failure(raw: any): boolean
-	if type(raw) ~= "table" or type(raw.line) ~= "string" or type(raw.at) ~= "number" then
-		return false
-	end
+	if type(raw) ~= "table" or type(raw.line) ~= "string" or type(raw.at) ~= "number" then return false end
 	local age = os.time() - raw.at
 	return age >= 0 and age < FAILURE_TTL
 end
 
 -- `dir` -> "device:inode" for each path (symlinks followed), read-only.
 -- macOS resolves case and NFC/NFD aliases to one folder, so identity is the only reliable compare.
-function bots.dir_identities(paths: { string }, on_done: (ids: { [string]: string }?, err: string?, cx: WindowCx?) -> ())
+function bots.dir_identities(
+	paths: { string },
+	on_done: (ids: { [string]: string }?, err: string?, cx: WindowCx?) -> ()
+)
 	local argv = { "/usr/bin/stat", "-L", "-f", "%d:%i", "--" }
-	for _, p in paths do table.insert(argv, p) end
+	for _, p in paths do
+		table.insert(argv, p)
+	end
 	tern.process.run(argv, { timeout_ms = 5000 }):next(function(res, err, cx)
 		if not res or res.status ~= 0 then
 			on_done(nil, err or (if res then res.stderr else "stat failed"), cx)
@@ -231,6 +236,8 @@ local function decode_file(path: string): { [string]: any }?
 	if not ok or type(raw) ~= "string" then return nil end
 	local ok2, data = pcall(tern.json.decode, raw)
 	if not ok2 or type(data) ~= "table" then return nil end
+	-- Copy into a plain object: decoded arrays may carry a host JSON tag.
+	-- selene: allow(manual_table_clone)
 	local out: { [string]: any } = {}
 	for k, v in data do
 		out[k] = v
@@ -273,9 +280,7 @@ end
 function bots.first_line(name: string): string
 	local text = bots.read_soul(name)
 	for line in string.gmatch(text, "[^\n]+") do
-		if string.sub(line, 1, 1) ~= "#" and string.find(line, "%S") then
-			return (string.gsub(line, "^%s+", ""))
-		end
+		if string.sub(line, 1, 1) ~= "#" and string.find(line, "%S") then return (string.gsub(line, "^%s+", "")) end
 	end
 	return ""
 end
@@ -286,9 +291,7 @@ local MAX_DOCUMENT_BYTES = 1024 * 1024
 -- error and distinguish a missing optional index from an existing empty one.
 local function read_document(path: string, optional_dir: string?): (string, string?, boolean?)
 	local ok, text = pcall(tern.fs.read, path, MAX_DOCUMENT_BYTES)
-	if ok then
-		return text, nil, false
-	end
+	if ok then return text, nil, false end
 	if optional_dir then
 		local listed, entries = pcall(tern.fs.list, optional_dir)
 		if listed then
@@ -316,37 +319,25 @@ function bots.count_memories(name: string): number
 	return count
 end
 
-function bots.read_soul(name: string): (string, string?, boolean?)
-	return read_document(bots.dir(name) .. "/SOUL.md")
-end
+function bots.read_soul(name: string): (string, string?, boolean?) return read_document(bots.dir(name) .. "/SOUL.md") end
 
-function bots.write_soul(name: string, text: string)
-	tern.fs.write(bots.dir(name) .. "/SOUL.md", text)
-end
+function bots.write_soul(name: string, text: string) tern.fs.write(bots.dir(name) .. "/SOUL.md", text) end
 
 function bots.read_memory(name: string): (string, string?, boolean?)
 	local dir = bots.dir(name)
 	return read_document(dir .. "/MEMORY.md", dir)
 end
 
-function bots.write_memory(name: string, text: string)
-	tern.fs.write(bots.dir(name) .. "/MEMORY.md", text)
-end
+function bots.write_memory(name: string, text: string) tern.fs.write(bots.dir(name) .. "/MEMORY.md", text) end
 
 function bots.list_memory_topics(name: string): { string }
 	local dir = bots.dir(name) .. "/memory"
-	if not tern.fs.exists(dir) then
-		return {}
-	end
+	if not tern.fs.exists(dir) then return {} end
 	local ok, entries = pcall(tern.fs.list, dir)
-	if not ok or type(entries) ~= "table" then
-		return {}
-	end
+	if not ok or type(entries) ~= "table" then return {} end
 	local out: { string } = {}
 	for _, f in entries do
-		if string.sub(f, -3) == ".md" and string.sub(f, 1, 1) ~= "." then
-			table.insert(out, f)
-		end
+		if string.sub(f, -3) == ".md" and string.sub(f, 1, 1) ~= "." then table.insert(out, f) end
 	end
 	table.sort(out)
 	return out
@@ -354,12 +345,17 @@ end
 
 function bots.read_memory_topic(name: string, topic_file: string): (string, string?, boolean?)
 	if not bots.valid_name(topic_file) or string.sub(topic_file, -3) ~= ".md" then
-		return "", "主题文件名无效"
+		return "", "主题文件名无效", nil
 	end
 	return read_document(bots.dir(name) .. "/memory/" .. topic_file)
 end
 
-function bots.write_memory_topic(name: string, topic_file: string, text: string, create_only: boolean?): (boolean, string?)
+function bots.write_memory_topic(
+	name: string,
+	topic_file: string,
+	text: string,
+	create_only: boolean?
+): (boolean, string?)
 	if not bots.valid_name(topic_file) or string.sub(topic_file, -3) ~= ".md" then
 		return false, "主题文件名无效"
 	end
@@ -370,36 +366,27 @@ function bots.write_memory_topic(name: string, topic_file: string, text: string,
 		return false, "主题已存在：" .. topic_file
 	end
 	tern.fs.write(path, text)
-	return true
+	return true, nil
 end
 
 function bots.delete_memory_topic(name: string, topic_file: string): boolean
-	if not bots.valid_name(topic_file) or string.sub(topic_file, -3) ~= ".md" then
-		return false
-	end
+	if not bots.valid_name(topic_file) or string.sub(topic_file, -3) ~= ".md" then return false end
 	local p = bots.dir(name) .. "/memory/" .. topic_file
-	if not tern.fs.exists(p) then
-		return false
-	end
-	return pcall(tern.fs.remove, p)
+	if not tern.fs.exists(p) then return false end
+	local ok = pcall(tern.fs.remove, p)
+	return ok
 end
 
 function bots.list_skills(name: string): { string }
 	local dir = bots.dir(name) .. "/skills"
-	if not tern.fs.exists(dir) then
-		return {}
-	end
+	if not tern.fs.exists(dir) then return {} end
 	local ok, entries = pcall(tern.fs.list, dir)
-	if not ok or type(entries) ~= "table" then
-		return {}
-	end
+	if not ok or type(entries) ~= "table" then return {} end
 	local out: { string } = {}
 	for _, item in entries do
 		if string.sub(item, 1, 1) ~= "." then
 			local p = dir .. "/" .. item
-			if tern.fs.exists(p .. "/SKILL.md") or string.sub(item, -3) == ".md" then
-				table.insert(out, item)
-			end
+			if tern.fs.exists(p .. "/SKILL.md") or string.sub(item, -3) == ".md" then table.insert(out, item) end
 		end
 	end
 	table.sort(out)
@@ -407,21 +394,15 @@ function bots.list_skills(name: string): { string }
 end
 
 function bots.skill_path(name: string, skill: string): string?
-	if not bots.valid_name(skill) then
-		return nil
-	end
+	if not bots.valid_name(skill) then return nil end
 	local dir = bots.dir(name) .. "/skills"
-	if string.sub(skill, -3) == ".md" then
-		return dir .. "/" .. skill
-	end
+	if string.sub(skill, -3) == ".md" then return dir .. "/" .. skill end
 	return dir .. "/" .. skill .. "/SKILL.md"
 end
 
 function bots.read_skill(name: string, skill: string): (string, string?, boolean?)
 	local path = bots.skill_path(name, skill)
-	if not path then
-		return "", "技能名无效"
-	end
+	if not path then return "", "技能名无效", nil end
 	return read_document(path)
 end
 
@@ -431,20 +412,20 @@ function bots.check_skill(text: string, done: (reason: string?) -> ())
 	local script = tern.plugin.dir .. "/lib/skill-check.sh"
 	-- Login shell for the user's PATH (pi, node), like load_models.
 	local started = pcall(function()
-		tern.process.run({ "/bin/zsh", "-lc", 'exec /bin/bash "$0"', script }, { timeout_ms = 10000, stdin = text }, function(res)
-			done(if res.status == 3 then (string.gsub(res.stdout, "%s+$", "")) else nil)
-		end)
+		tern.process.run(
+			{ "/bin/zsh", "-lc", 'exec /bin/bash "$0"', script },
+			{ timeout_ms = 10000, stdin = text },
+			function(res) done(if res.status == 3 then (string.gsub(res.stdout, "%s+$", "")) else nil) end
+		)
 	end)
 	if not started then done(nil) end
 end
 
 function bots.write_skill(name: string, skill: string, text: string): (boolean, string?)
 	local path = bots.skill_path(name, skill)
-	if not path or not tern.fs.exists(path) then
-		return false, "技能文件不存在：" .. skill
-	end
+	if not path or not tern.fs.exists(path) then return false, "技能文件不存在：" .. skill end
 	tern.fs.write(path, text)
-	return true
+	return true, nil
 end
 
 function bots.create_skill(name: string, skill: string, text: string): (boolean, string)
@@ -452,15 +433,17 @@ function bots.create_skill(name: string, skill: string, text: string): (boolean,
 	clean = string.gsub(clean, "%.[mM][dD]$", "")
 	-- A folder skill must not look like a flat .md skill to skill_path.
 	local path = bots.skill_path(name, clean)
-	if not path or string.lower(string.sub(clean, -3)) == ".md" then
-		return false, "技能名无效"
-	end
+	if not path or string.lower(string.sub(clean, -3)) == ".md" then return false, "技能名无效" end
 	local dir = bots.dir(name) .. "/skills"
 	local sdir = dir .. "/" .. clean
 	tern.fs.mkdir(dir)
 	local entries = tern.fs.list(dir)
-	if tern.fs.exists(sdir) or tern.fs.exists(sdir .. ".md")
-		or table.find(entries, clean) or table.find(entries, clean .. ".md") then
+	if
+		tern.fs.exists(sdir)
+		or tern.fs.exists(sdir .. ".md")
+		or table.find(entries, clean)
+		or table.find(entries, clean .. ".md")
+	then
 		return false, "技能已存在：" .. clean
 	end
 	tern.fs.mkdir(sdir)
@@ -477,22 +460,17 @@ function bots.create_skill(name: string, skill: string, text: string): (boolean,
 end
 
 function bots.delete_skill(name: string, skill: string): boolean
-	if not bots.valid_name(skill) then
-		return false
-	end
+	if not bots.valid_name(skill) then return false end
 	local dir = bots.dir(name) .. "/skills"
 	local target = dir .. "/" .. skill
-	if not tern.fs.exists(target) then
-		return false
-	end
-	return pcall(tern.fs.remove, target)
+	if not tern.fs.exists(target) then return false end
+	local ok = pcall(tern.fs.remove, target)
+	return ok
 end
 
 function bots.skills_dir(name: string): string?
 	local list = bots.list_skills(name)
-	if #list == 0 then
-		return nil
-	end
+	if #list == 0 then return nil end
 	return bots.dir(name) .. "/skills"
 end
 
@@ -501,42 +479,30 @@ function bots.get_workspaces(name: string, json_opt: { [string]: any }?): { stri
 	local out: { string } = {}
 	if type(json.workspaces) == "table" then
 		for _, w in json.workspaces do
-			if type(w) == "string" and w ~= "" then
-				table.insert(out, w)
-			end
+			if type(w) == "string" and w ~= "" then table.insert(out, w) end
 		end
 	end
 	return out
 end
 
 function bots.add_workspace(name: string, path: string): boolean
-	if not bots.is_bot(name) or type(path) ~= "string" or path == "" then
-		return false
-	end
+	if not bots.is_bot(name) or type(path) ~= "string" or path == "" then return false end
 	local list = bots.get_workspaces(name, nil)
 	for _, w in list do
-		if w == path then
-			return true
-		end
+		if w == path then return true end
 	end
 	table.insert(list, 1, path)
-	if #list > 8 then
-		table.remove(list)
-	end
+	if #list > 8 then table.remove(list) end
 	bots.write_json(name, { workspaces = tern.json.array(list) })
 	return true
 end
 
 function bots.remove_workspace(name: string, path: string)
-	if not bots.is_bot(name) then
-		return
-	end
+	if not bots.is_bot(name) then return end
 	local list = bots.get_workspaces(name, nil)
 	local next_list: { string } = {}
 	for _, w in list do
-		if w ~= path then
-			table.insert(next_list, w)
-		end
+		if w ~= path then table.insert(next_list, w) end
 	end
 	bots.write_json(name, { workspaces = tern.json.array(next_list) })
 end
@@ -565,15 +531,11 @@ function bots.find_avatar_file(name: string): (string?, string?)
 	if type(meta.avatarFile) == "string" and meta.avatarFile ~= "" then
 		local p = dir .. "/" .. meta.avatarFile
 		local mime = bots.mime_for_ext(meta.avatarFile)
-		if mime and tern.fs.exists(p) then
-			return p, mime
-		end
+		if mime and tern.fs.exists(p) then return p, mime end
 	end
 	for _, cand in { "avatar.png", "avatar.jpg", "avatar.jpeg", "avatar.webp", "avatar.gif", "avatar.svg" } do
 		local p = dir .. "/" .. cand
-		if tern.fs.exists(p) then
-			return p, bots.mime_for_ext(cand)
-		end
+		if tern.fs.exists(p) then return p, bots.mime_for_ext(cand) end
 	end
 	return nil, nil
 end
@@ -584,9 +546,7 @@ function bots.get_meta(name: string): BotMeta
 	local add_dirs: { string } = {}
 	if type(json.addDirs) == "table" then
 		for _, d in json.addDirs do
-			if type(d) == "string" and d ~= "" then
-				table.insert(add_dirs, d)
-			end
+			if type(d) == "string" and d ~= "" then table.insert(add_dirs, d) end
 		end
 	end
 	return {
@@ -620,22 +580,30 @@ function bots.list(): { BotMeta }
 	return out
 end
 
-function bots.create(name: string, soul_text: string?, icon: string?, template_skills: { [string]: string }?): (boolean, string?)
+function bots.create(
+	name: string,
+	soul_text: string?,
+	icon: string?,
+	template_skills: { [string]: string }?
+): (boolean, string?)
 	local trimmed = string.gsub(name, "^%s*(.-)%s*$", "%1")
-	if not bots.valid_name(trimmed) then
-		return false, "Invalid bot name"
-	end
+	if not bots.valid_name(trimmed) then return false, "Invalid bot name" end
 	local dir = bots.dir(trimmed)
-	if tern.fs.exists(dir) then
-		return false, "Bot already exists: " .. trimmed
-	end
+	if tern.fs.exists(dir) then return false, "Bot already exists: " .. trimmed end
 	tern.fs.mkdir(dir .. "/memory")
 	tern.fs.mkdir(dir .. "/skills")
 	local soul = if soul_text and string.find(soul_text, "%S")
 		then soul_text
-		else "# " .. trimmed .. "\n\n你是" .. trimmed .. "。在这里写下你的人设：语气、准则、禁忌。\n"
+		else "# "
+			.. trimmed
+			.. "\n\n你是"
+			.. trimmed
+			.. "。在这里写下你的人设：语气、准则、禁忌。\n"
 	tern.fs.write(dir .. "/SOUL.md", soul)
-	tern.fs.write(dir .. "/MEMORY.md", "# Memory\n\n一行一条事实，最新在前，带日期，不存密钥。详细内容放 memory/<topic>.md。\n")
+	tern.fs.write(
+		dir .. "/MEMORY.md",
+		"# Memory\n\n一行一条事实，最新在前，带日期，不存密钥。详细内容放 memory/<topic>.md。\n"
+	)
 	if template_skills then
 		for skill_name, skill_md in template_skills do
 			if bots.valid_name(skill_name) then
@@ -646,21 +614,15 @@ function bots.create(name: string, soul_text: string?, icon: string?, template_s
 		end
 	end
 	local meta: { [string]: any } = { name = trimmed, seed = trimmed }
-	if icon and icon ~= "" then
-		meta.icon = icon
-	end
+	if icon and icon ~= "" then meta.icon = icon end
 	bots.write_json(trimmed, meta)
 	return true, nil
 end
 
 function bots.delete(name: string): boolean
-	if not bots.valid_name(name) then
-		return false
-	end
+	if not bots.valid_name(name) then return false end
 	local dir = bots.dir(name)
-	if not tern.fs.exists(dir) then
-		return false
-	end
+	if not tern.fs.exists(dir) then return false end
 	local ok = pcall(tern.fs.remove, dir)
 	return ok
 end
@@ -670,7 +632,10 @@ end
 function bots.is_avatar_file_name(file: string): boolean
 	local lower = string.lower(file)
 	return bots.mime_for_ext(lower) ~= nil
-		and (string.match(lower, "^avatar%.%a+$") ~= nil or string.match(lower, "^avatar%-%d%d%d%d%d%d%d%d%d%d+%-%d%d%d%d%d%d%.%a+$") ~= nil)
+		and (
+			string.match(lower, "^avatar%.%a+$") ~= nil
+			or string.match(lower, "^avatar%-%d%d%d%d%d%d%d%d%d%d+%-%d%d%d%d%d%d%.%a+$") ~= nil
+		)
 end
 
 -- Removes through `rm` without -r, which refuses directories: a folder that happens to carry
@@ -681,34 +646,30 @@ function bots.clear_avatar_files(name: string, keep: string?)
 	if not ok or type(entries) ~= "table" then return end
 	local argv = { "/bin/rm", "-f", "--" }
 	for _, cand in entries do
-		if cand ~= keep and bots.is_avatar_file_name(cand) then
-			table.insert(argv, dir .. "/" .. cand)
-		end
+		if cand ~= keep and bots.is_avatar_file_name(cand) then table.insert(argv, dir .. "/" .. cand) end
 	end
-	if #argv > 3 then
-		pcall(function() tern.process.run(argv, { timeout_ms = 5000 }):next(function() end) end)
-	end
+	if #argv > 3 then pcall(function()
+		tern.process.run(argv, { timeout_ms = 5000 }):next(function() end)
+	end) end
 end
 
 function bots.clear_avatar(name: string)
-	if not bots.is_bot(name) then
-		return
-	end
+	if not bots.is_bot(name) then return end
 	-- Old files go only once bot.json no longer points at them (a failed write raises first).
-	if not bots.write_json(name, {
-		avatarFile = tern.json.null,
-		avatarBlob = tern.json.null,
-		icon = tern.json.null,
-	}) then
+	if
+		not bots.write_json(name, {
+			avatarFile = tern.json.null,
+			avatarBlob = tern.json.null,
+			icon = tern.json.null,
+		})
+	then
 		error("保存头像设置失败：bot.json 无法编码", 0)
 	end
 	bots.clear_avatar_files(name)
 end
 
 function bots.set_icon(name: string, icon: string)
-	if not bots.is_bot(name) then
-		return
-	end
+	if not bots.is_bot(name) then return end
 	if not bots.write_json(name, {
 		avatarFile = tern.json.null,
 		avatarBlob = tern.json.null,
@@ -730,9 +691,7 @@ end
 
 function bots.sessions_dir(name: string, tern_session_id: number?): string
 	local base = bots.dir(name) .. "/sessions"
-	if tern_session_id ~= nil then
-		return base .. "/s-" .. tostring(math.floor(tern_session_id))
-	end
+	if tern_session_id ~= nil then return base .. "/s-" .. tostring(math.floor(tern_session_id)) end
 	return base
 end
 
@@ -745,7 +704,16 @@ function bots.new_session_id(): string
 		end
 		return table.concat(t)
 	end
-	return hex(8) .. "-" .. hex(4) .. "-7" .. hex(3) .. "-" .. string.format("%x", math.random(8, 11)) .. hex(3) .. "-" .. hex(12)
+	return hex(8)
+		.. "-"
+		.. hex(4)
+		.. "-7"
+		.. hex(3)
+		.. "-"
+		.. string.format("%x", math.random(8, 11))
+		.. hex(3)
+		.. "-"
+		.. hex(12)
 end
 
 export type SessionRec = {
@@ -760,24 +728,38 @@ export type SessionRec = {
 
 local function parse_stamp(stamp: string): number?
 	local y, mo, d, h, mi, s = string.match(stamp, "^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d)%-(%d%d)%-(%d%d)")
-	if not y then
-		return nil
-	end
+	if not y then return nil end
 	-- os.time interprets the table as local time; shift by the local UTC offset.
-	local local_t = os.time({ year = tonumber(y), month = tonumber(mo), day = tonumber(d), hour = tonumber(h), min = tonumber(mi), sec = tonumber(s) })
+	local local_t = os.time({
+		year = tonumber(y) :: number,
+		month = tonumber(mo) :: number,
+		day = tonumber(d) :: number,
+		hour = tonumber(h),
+		min = tonumber(mi),
+		sec = tonumber(s),
+	})
 	local now = os.time()
-	local offset = os.time(os.date("*t", now)) - os.time(os.date("!*t", now))
+	local function as_local_time(date: typeof(os.date("*t", 0))): number
+		return os.time({
+			year = date.year,
+			month = date.month,
+			day = date.day,
+			hour = date.hour,
+			min = date.min,
+			sec = date.sec,
+			isdst = date.isdst,
+		})
+	end
+	local offset = as_local_time(os.date("*t", now)) - as_local_time(os.date("!*t", now))
 	return local_t + offset
 end
 
-local function collect_session_files(dir: string, agent: string, files: { { file: string, path: string, agent: string } })
-	if not tern.fs.exists(dir) then
-		return
-	end
+type SessionFile = { file: string, path: string, agent: string }
+
+local function collect_session_files(dir: string, agent: string, files: { SessionFile })
+	if not tern.fs.exists(dir) then return end
 	local ok, entries = pcall(tern.fs.list, dir)
-	if not ok or type(entries) ~= "table" then
-		return
-	end
+	if not ok or type(entries) ~= "table" then return end
 	for _, f in entries do
 		if string.match(f, "^%d%d%d%d%-.-_[%w%-]+%.jsonl$") then
 			table.insert(files, { file = f, path = dir .. "/" .. f, agent = agent })
@@ -789,7 +771,7 @@ end
 -- (plus legacy top-level files when tern_session_id == nil).
 -- Titles/cwd are filled by bots.load_session_heads (files can be many MB).
 function bots.list_sessions(name: string, limit: number, tern_session_id: number?): ({ SessionRec }, number)
-	local files: { { file: string, path: string, agent: string } } = {}
+	local files: { SessionFile } = {}
 	if tern_session_id ~= nil then
 		local sdir = bots.sessions_dir(name, tern_session_id)
 		collect_session_files(sdir, "omp", files)
@@ -797,31 +779,41 @@ function bots.list_sessions(name: string, limit: number, tern_session_id: number
 	else
 		collect_session_files(bots.sessions_dir(name, nil), "omp", files)
 	end
-	table.sort(files, function(a, b)
-		return a.file > b.file
-	end)
+	table.sort(files, function(a: SessionFile, b: SessionFile) return a.file > b.file end)
 	local out: { SessionRec } = {}
 	for i = 1, math.min(limit, #files) do
 		local item = files[i]
 		local stamp, id = string.match(item.file, "^(.-)_([%w%-]+)%.jsonl$")
-		local rec: SessionRec = { id = id, agent = item.agent, title = "", ts = parse_stamp(stamp), cwd = nil, path = item.path }
+		-- collect_session_files only inserts matching names.
+		local rec: SessionRec = {
+			id = id :: string,
+			agent = item.agent,
+			title = "",
+			ts = parse_stamp(stamp :: string),
+			cwd = nil,
+			path = item.path,
+		}
 		table.insert(out, rec)
 	end
 	return out, #files
 end
 
 local function extract_pi_title(t: { [string]: any }): string?
-	if t.type == "session_info" and type(t.name) == "string" and t.name ~= "" then
-		return t.name
-	end
-	if t.type == "message" and type(t.message) == "table" and t.message.role == "user" then
-		local content = t.message.content
+	if t.type == "session_info" and type(t.name) == "string" and t.name ~= "" then return t.name end
+	local message: { [string]: any }? = if type(t.message) == "table" then t.message :: { [string]: any } else nil
+	if t.type == "message" and message and message.role == "user" then
+		local content = message.content
 		if type(content) == "string" and content ~= "" then
-			return string.gsub(string.sub(content, 1, 80), "%s+", " ")
+			return (string.gsub(string.sub(content, 1, 80), "%s+", " "))
 		elseif type(content) == "table" then
 			for _, part in content do
-				if type(part) == "table" and part.type == "text" and type(part.text) == "string" and part.text ~= "" then
-					return string.gsub(string.sub(part.text, 1, 80), "%s+", " ")
+				if
+					type(part) == "table"
+					and part.type == "text"
+					and type(part.text) == "string"
+					and part.text ~= ""
+				then
+					return (string.gsub(string.sub(part.text, 1, 80), "%s+", " "))
 				end
 			end
 		end
@@ -831,9 +823,7 @@ end
 
 -- Fills title/cwd from each file's first lines via one `head` process, then calls done().
 function bots.load_session_heads(recs: { SessionRec }, done: () -> ())
-	if #recs == 0 then
-		return
-	end
+	if #recs == 0 then return end
 	local argv = { "sh", "-c", 'for f in "$@"; do printf "@@%s\\n" "$f"; head -n 25 "$f"; done', "sh" }
 	for _, r in recs do
 		table.insert(argv, r.path)
@@ -858,14 +848,10 @@ function bots.load_session_heads(recs: { SessionRec }, done: () -> ())
 						if t.type == "session" and type(t.cwd) == "string" then
 							cur.cwd = t.cwd
 						else
-							if t.type == "message" or t.type == "session_info" then
-								cur.has_msg = true
-							end
+							if t.type == "message" or t.type == "session_info" then cur.has_msg = true end
 							if cur.title == "" then
 								local pt = extract_pi_title(t)
-								if pt then
-									cur.title = pt
-								end
+								if pt then cur.title = pt end
 							end
 						end
 					else
@@ -881,9 +867,7 @@ function bots.load_session_heads(recs: { SessionRec }, done: () -> ())
 			end
 		end
 		for _, r in recs do
-			if r.has_msg == nil then
-				r.has_msg = r.title ~= ""
-			end
+			if r.has_msg == nil then r.has_msg = r.title ~= "" end
 		end
 		done()
 	end)
@@ -900,9 +884,7 @@ local function launch_file(dir: string, suffix: string): string
 	return path .. "/" .. tostring(os.time()) .. "-" .. bots.new_session_id() .. suffix
 end
 
-function bots.new_reply_file(): string
-	return launch_file("replies", ".json")
-end
+function bots.new_reply_file(): string return launch_file("replies", ".json") end
 
 function bots.cleanup_launch_files()
 	-- Allow suspended starts and outstanding replies ample time to finish.
@@ -920,7 +902,14 @@ function bots.cleanup_launch_files()
 end
 
 -- Saved sidebar history supports both OMP and Pi, scoped per Tern session id when supplied.
-function bots.build_command(name: string, sid: string?, prompt: string?, reply_file: string?, tern_session_id: number?, resume_agent: string?): (string, string?, string)
+function bots.build_command(
+	name: string,
+	sid: string?,
+	prompt: string?,
+	reply_file: string?,
+	tern_session_id: number?,
+	resume_agent: string?
+): (string, string?, string)
 	local json = bots.read_json(name)
 	local agent = if sid then (resume_agent or "omp") else agent_for(json)
 	local cmd = if agent == "omp" then "omp" else "tern acp " .. agent
@@ -934,17 +923,24 @@ function bots.build_command(name: string, sid: string?, prompt: string?, reply_f
 		tern.fs.mkdir(sessions)
 		tracked_sid = sid or bots.new_session_id()
 		cmd ..= " --session-dir " .. bots.shq(sessions) .. " --session-id " .. bots.shq(tracked_sid :: string)
-		if skill_dir then cmd ..= " --skill " .. bots.shq(skill_dir) end
+		if skill_dir then
+			cmd ..= " --skill " .. bots.shq(skill_dir)
+		end
 	elseif agent == "pi" then
 		-- pi-acp spawns Pi through this wrapper, which installs the Bot's system prompt and session dir.
 		local pi_sessions = bots.sessions_dir(name, tern_session_id) .. "/pi"
 		tern.fs.mkdir(pi_sessions)
 		tracked_sid = sid or bots.new_session_id()
-		cmd = "PI_ACP_PI_COMMAND=" .. bots.shq(tern.plugin.dir .. "/lib/pi-bot.sh")
-			.. " TERN_BOT_PROMPT_FILE=" .. bots.shq(prompt_file :: string)
-			.. " TERN_BOT_SESSION_DIR=" .. bots.shq(pi_sessions)
-			.. " PI_ACP_SESSION_DIR=" .. bots.shq(pi_sessions)
-			.. " " .. cmd
+		cmd = "PI_ACP_PI_COMMAND="
+			.. bots.shq(tern.plugin.dir .. "/lib/pi-bot.sh")
+			.. " TERN_BOT_PROMPT_FILE="
+			.. bots.shq(prompt_file :: string)
+			.. " TERN_BOT_SESSION_DIR="
+			.. bots.shq(pi_sessions)
+			.. " PI_ACP_SESSION_DIR="
+			.. bots.shq(pi_sessions)
+			.. " "
+			.. cmd
 		if sid then
 			cmd ..= " --resume " .. bots.shq(sid)
 		else
@@ -966,7 +962,13 @@ function bots.build_command(name: string, sid: string?, prompt: string?, reply_f
 		cmd ..= " --model " .. bots.shq(json.model)
 	end
 	local thinking = json.thinking
-	if agent == "omp" and settings_match and type(thinking) == "string" and thinking ~= "" and table.find(bots.THINKING_CHOICES, thinking) then
+	if
+		agent == "omp"
+		and settings_match
+		and type(thinking) == "string"
+		and thinking ~= ""
+		and table.find(bots.THINKING_CHOICES, thinking)
+	then
 		cmd ..= " --thinking " .. bots.shq(thinking)
 	end
 	if (agent == "omp" or agent == "claude" or agent == "codex") and type(json.addDirs) == "table" then
@@ -976,7 +978,9 @@ function bots.build_command(name: string, sid: string?, prompt: string?, reply_f
 			end
 		end
 	end
-	if agent == "omp" and prompt and prompt ~= "" then cmd ..= " -- " .. bots.shq(prompt) end
+	if agent == "omp" and prompt and prompt ~= "" then
+		cmd ..= " -- " .. bots.shq(prompt)
+	end
 	return cmd, tracked_sid, agent
 end
 
