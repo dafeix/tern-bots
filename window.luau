@@ -17,7 +17,17 @@ local git_cache: { [string]: { at: number, pending: boolean?, data: { branch: st
 	{}
 local GIT_CACHE_TTL = 8
 local pending_git_sync: ((WindowCx) -> ())? = nil
-
+local JOBS_DIR = bots.ROOT .. "/.jobs"
+local async_pane_jobs: {
+	[number]: {
+		job_id: string,
+		bot: string,
+		output_file: string,
+		reply_file: string?,
+		agent: string,
+	},
+} =
+	{}
 local function sum_git_stat(stat: { number }?): (number, number)
 	if type(stat) ~= "table" then return 0, 0 end
 	return tonumber(stat[1]) or 0, tonumber(stat[2]) or 0
@@ -722,6 +732,100 @@ local function name_tag(name: string): string
 	end
 	return string.format("%08x", h)
 end
+local function safe_write_json(path: string, value: any): boolean
+	local ok_enc, encoded = pcall(tern.json.encode, value)
+	if not ok_enc or type(encoded) ~= "string" then return false end
+	local tmp = path .. ".tmp"
+	local ok_w = pcall(tern.fs.write, tmp, encoded)
+	if not ok_w then return false end
+	-- Atomic write via overwrite if rename isn't exposed; tern.fs only exposes write.
+	local ok_f = pcall(tern.fs.write, path, encoded)
+	pcall(tern.fs.remove, tmp)
+	return ok_f
+end
+
+local function job_file_path(job_id: string): string return JOBS_DIR .. "/" .. job_id .. ".json" end
+
+local function read_job_record(job_id: string): { [string]: any }?
+	local p = job_file_path(job_id)
+	if not tern.fs.exists(p) then return nil end
+	local ok, raw = pcall(tern.fs.read, p, 2097152)
+	if not ok or type(raw) ~= "string" then return nil end
+	local ok2, dec = pcall(tern.json.decode, raw)
+	if not ok2 or type(dec) ~= "table" then return nil end
+	return dec
+end
+
+local function update_async_job_task(
+	cx: WindowCx?,
+	pane: number,
+	new_state: string,
+	reply_override: string?,
+	err_override: string?
+)
+	local track = async_pane_jobs[pane]
+	if not track then return end
+	local job = read_job_record(track.job_id)
+	if not job or type(job.tasks) ~= "table" then
+		async_pane_jobs[pane] = nil
+		return
+	end
+
+	local reply_text = reply_override
+	local err_text = err_override
+	if
+		not reply_text
+		and not err_text
+		and track.agent == "pi"
+		and track.reply_file
+		and tern.fs.exists(track.reply_file)
+	then
+		local ok, raw = pcall(tern.fs.read, track.reply_file, 1048576)
+		if ok and type(raw) == "string" then
+			local ok2, dec = pcall(tern.json.decode, raw)
+			if ok2 and type(dec) == "table" then
+				if type(dec.reply) == "string" and dec.reply ~= "" then reply_text = dec.reply end
+				if type(dec.error) == "string" and dec.error ~= "" then err_text = dec.error end
+			end
+		end
+	end
+	if not reply_text and cx then
+		local ok, msgs = pcall(function() return cx.agents:transcript(pane, { last = 1 }) end)
+		if ok and type(msgs) == "table" and #msgs > 0 then
+			local txt = msgs[#msgs].text
+			if type(txt) == "string" and txt ~= "" then reply_text = txt end
+		end
+	end
+
+	local artifact_exists = tern.fs.exists(track.output_file)
+	local terminal_state = (new_state == "exited" or new_state == "closed")
+		or (
+			(new_state == "idle" or new_state == "waiting_input")
+			and (reply_text ~= nil or err_text ~= nil or artifact_exists)
+		)
+	-- Launch-time idle fires before the agent processes its initial prompt; wait for reply or exit.
+	if (new_state == "idle" or new_state == "waiting_input") and not terminal_state then return end
+
+	local all_done = true
+	for _, t in job.tasks do
+		if type(t) == "table" then
+			if t.pane == pane then
+				t.state = new_state
+				t.updated_at = os.time()
+				t.artifact_exists = artifact_exists
+				if reply_text then t.reply = reply_text end
+				if err_text then t.error = err_text end
+				if terminal_state then t.done = true end
+			end
+			if not t.done then all_done = false end
+		end
+	end
+	job.updated_at = os.time()
+	job.done = all_done
+	safe_write_json(job_file_path(track.job_id), job)
+	if all_done then pcall(tern.fs.write, JOBS_DIR .. "/" .. track.job_id .. ".done", tostring(os.time())) end
+	if terminal_state then async_pane_jobs[pane] = nil end
+end
 
 -- Local CLI bridge. Only claim explicit opens of private dispatch request files.
 tern.route.open(function(req, cx)
@@ -787,44 +891,93 @@ tern.route.open(function(req, cx)
 				error("cwd 须为存在的绝对目录：" .. tostring(task.cwd), 0)
 			end
 		end
+		local is_async = request.async == true
+		local job_id = if type(request.job_id) == "string" and string.match(request.job_id, "^[A-Za-z0-9_-]+$")
+			then request.job_id
+			else token
 		local function launch_all(lcx: WindowCx)
+			if is_async then pcall(tern.fs.mkdir, JOBS_DIR) end
 			local results = {}
 			local remaining = #tasks
 			local origin_anchor = anchor
 			local function finish(index, result)
 				results[index] = result
 				remaining -= 1
-				if remaining == 0 then respond({ results = results }) end
+				if remaining == 0 and not is_async then respond({ results = results }) end
 			end
 			for index, task in tasks do
 				-- The CLI gave up (request removed) mid-batch: start no further bots.
 				if not tern.fs.exists(path) then return end
+				local output_file = if is_async then (JOBS_DIR .. "/" .. job_id .. "-" .. task.bot .. ".md") else nil
+				local effective_prompt = task.prompt
+				if output_file then
+					effective_prompt = effective_prompt
+						.. "\n\n---\n【异步产物约定】请将最终完整结论与交付内容写入 `"
+						.. output_file
+						.. "`（使用 write 工具落盘），并在最后回复中简明给出结论摘要与文件路径。"
+				end
 				local result: { [string]: any } = { bot = task.bot }
+				if output_file then result.output_file = output_file end
 				local launched, failure = pcall(function()
-					local reply_file = prefix .. token .. "/pi-" .. tostring(index) .. ".json"
+					local reply_file = if is_async
+						then (JOBS_DIR .. "/" .. job_id .. "-pi-" .. tostring(index) .. ".json")
+						else (prefix .. token .. "/pi-" .. tostring(index) .. ".json")
 					local pane, agent =
-						start_bot(lcx, task.bot, task.prompt, task.cwd, nil, anchor, reply_file, nil, true)
+						start_bot(lcx, task.bot, effective_prompt, task.cwd, nil, anchor, reply_file, nil, true)
 					if origin_anchor ~= nil then register_parent_pane(pane, origin_anchor) end
 					pcall(function() lcx.layout:park(pane) end)
 					sync_live_snapshot(lcx)
 					result.pane = pane
-					await_reply(
-						lcx,
-						pane,
-						if agent == "pi" then reply_file else nil,
-						timeout_ms,
-						function() return tern.fs.exists(path) end,
-						function(reply, err)
-							result.reply = reply
-							result.error = err
-							finish(index, result)
-						end
-					)
+					if is_async then
+						result.state = "working"
+						result.done = false
+						async_pane_jobs[pane] = {
+							job_id = job_id,
+							bot = task.bot,
+							output_file = output_file :: string,
+							reply_file = if agent == "pi" then reply_file else nil,
+							agent = agent,
+						}
+						finish(index, result)
+					else
+						await_reply(
+							lcx,
+							pane,
+							if agent == "pi" then reply_file else nil,
+							timeout_ms,
+							function() return tern.fs.exists(path) end,
+							function(reply, err)
+								result.reply = reply
+								result.error = err
+								finish(index, result)
+							end
+						)
+					end
 				end)
 				if not launched then
 					result.error = tostring(failure)
+					if is_async then result.done = true end
 					finish(index, result)
 				end
+			end
+			if is_async then
+				local all_done = true
+				for _, r in results do
+					if not r.done then
+						all_done = false
+						break
+					end
+				end
+				local job_rec = {
+					job_id = job_id,
+					created_at = os.time(),
+					updated_at = os.time(),
+					done = all_done,
+					tasks = results,
+				}
+				safe_write_json(job_file_path(job_id), job_rec)
+				if all_done then pcall(tern.fs.write, JOBS_DIR .. "/" .. job_id .. ".done", tostring(os.time())) end
+				respond({ job_id = job_id, async = true, results = results })
 			end
 		end
 		-- Resolve every name to its listed folder by device:inode (macOS folds case and NFC/NFD),
@@ -1469,6 +1622,9 @@ local function last_message_preview(cx: WindowCx, pane: number, fallback: string
 end
 
 tern.on("agent_state", function(ev: AgentStateEvent, cx: WindowCx)
+	if ev.new == "idle" or ev.new == "waiting_input" or ev.new == "exited" then
+		update_async_job_task(cx, ev.pane, ev.new, nil, nil)
+	end
 	if ev.new == "waiting_input" and ev.old ~= "waiting_input" and cx.session:focused() ~= ev.pane then
 		local bot = read_live_map()[tostring(ev.pane)]
 		if bot then
@@ -1482,6 +1638,11 @@ end)
 tern.on("agent_finished", function(ev: AgentFinishedEvent, cx: WindowCx)
 	local map = read_live_map()
 	local bot = map[tostring(ev.pane)]
+	if ev.result == "exited" or ev.result == "closed" then
+		update_async_job_task(cx, ev.pane, ev.result, nil, "Bot 会话已退出：" .. ev.result)
+	elseif ev.result == "done" then
+		update_async_job_task(cx, ev.pane, "idle", nil, nil)
+	end
 	if bot and (ev.result == "exited" or ev.result == "closed") then
 		unregister_live_pane(ev.pane)
 	elseif bot and ev.result == "done" then
@@ -1494,11 +1655,11 @@ tern.on("agent_finished", function(ev: AgentFinishedEvent, cx: WindowCx)
 end)
 
 tern.on("pane_closed", function(ev: any, cx: WindowCx)
+	update_async_job_task(cx, ev.pane, "closed", nil, "分块已关闭")
 	prev_focus[ev.pane] = nil
 	forget_pane(ev.pane)
 	sync_live_snapshot(cx)
 end)
-
 tern.on("session_ended", function(ev: SessionEndedEvent, cx: WindowCx)
 	local ended_id = ev.session
 	kv_set(state.failure_key(cx:window_key(), ended_id), nil)
