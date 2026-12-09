@@ -6,6 +6,7 @@ local bots = require("../lib/bots")
 local avatars = require("../lib/avatars")
 local templates = require("../lib/templates")
 local tf = require("../lib/textfield")
+local window_state = require("../lib/window-state")
 
 local SEARCH_FIELD = "main.search"
 local ASK_FIELD = "dock.ask"
@@ -79,34 +80,12 @@ local function avatar_node(s: any, meta: bots.BotMeta, size: string): any
 	return ui.node("avatar", props)
 end
 
-local function session_key(sid: number?): string
-	return if sid ~= nil then "s-" .. tostring(math.floor(sid)) else "default"
-end
-
-local function kv_for_session(base: string, sid: number?): string
-	return base .. ":" .. session_key(sid)
-end
-
-local function read_tern_session_id(s: any): number?
-	local ok, map = pcall(tern.kv.get, "panel_sessions")
-	if ok and type(map) == "table" then
-		local sid = map[tostring(s.cx.pane)]
-		if type(sid) == "number" then
-			return math.floor(sid)
-		end
-	end
-	return nil
-end
-
-local function read_live_by_bot(tsid: number?): { [string]: { any } }
-	local ok, snap = pcall(tern.kv.get, kv_for_session("live_snapshot", tsid))
+local function live_by_bot(entries: { any }): { [string]: { any } }
 	local by_bot: { [string]: { any } } = {}
-	if ok and type(snap) == "table" then
-		for _, e in snap do
-			if type(e) == "table" and type(e.bot) == "string" then
-				by_bot[e.bot] = by_bot[e.bot] or {}
-				table.insert(by_bot[e.bot], e)
-			end
+	for _, e in entries do
+		if type(e) == "table" and type(e.bot) == "string" then
+			by_bot[e.bot] = by_bot[e.bot] or {}
+			table.insert(by_bot[e.bot], e)
 		end
 	end
 	return by_bot
@@ -146,32 +125,47 @@ local function history_for(s: any, name: string): ({ any }, number)
 	return h.list, h.total
 end
 
-local function read_focused_cwd(tsid: number?): string?
-	local ok, cwd = pcall(tern.kv.get, kv_for_session("focused_cwd", tsid))
-	if ok and type(cwd) == "string" and cwd ~= "" then
-		return cwd
+local function refresh_window(s: any, from_event: string?): boolean
+	local window: string = from_event or s.window
+	local panel_id = tostring(s.cx.pane)
+	local raw = window_state.read(window)
+	local sid = if raw and type(raw.panels) == "table" then raw.panels[panel_id] else nil
+	-- Panels restored from older versions have no window argument. Discover a
+	-- containing window without falling back to another window's active session.
+	if sid == nil and from_event == nil and tern.now() >= s.discover_after then
+		s.discover_after = tern.now() + 15000
+		for _, key in window_state.stored_keys() do
+			local candidate = string.match(key, "^window_state:(.*)$")
+			if candidate and candidate ~= window then
+				local value = window_state.read(candidate)
+				if value and type(value.panels) == "table" and value.panels[panel_id] ~= nil then
+					window, raw, sid = candidate, value, value.panels[panel_id]
+					break
+				end
+			end
+		end
 	end
-	return nil
-end
-
-local function read_focused_pane(tsid: number?): number?
-	local ok, p = pcall(tern.kv.get, kv_for_session("focused_pane", tsid))
-	if ok and type(p) == "number" then
-		return p
+	local visible = raw ~= nil and sid ~= nil and raw.session == sid
+	local ok, failure = pcall(tern.kv.get, window_state.failure_key(window, sid))
+	local next_state = {
+		window = window,
+		sid = sid,
+		live = if visible then raw.live else {},
+		nav = if visible then raw.nav else {},
+		pane = if visible then raw.focused_pane else nil,
+		cwd = if visible then raw.focused_cwd else nil,
+		failure = if sid ~= nil and ok and bots.is_recent_failure(failure) then failure else nil,
+	}
+	if window_state.equal(next_state, s.window_state) then return false end
+	local live = live_by_bot(next_state.live)
+	if sid ~= s.tern_session_id or not window_state.equal(open_sids_for_live(live), open_sids_for_live(s.live)) then
+		s.hist = nil
 	end
-	return nil
-end
-
-local function read_window_nav(tsid: number?): { any }
-	local ok, raw = pcall(tern.kv.get, kv_for_session("window_nav", tsid))
-	if ok and type(raw) == "table" then
-		return raw
-	end
-	return {}
-end
-local function read_last_failure(tsid: number?): { [string]: any }?
-	local ok, raw = pcall(tern.kv.get, kv_for_session("last_failure", tsid))
-	return if ok and bots.is_recent_failure(raw) then raw else nil
+	s.window_state = next_state
+	s.window, s.tern_session_id = window, sid
+	s.live, s.window_nav = live, next_state.nav
+	s.focused_pane, s.focused_cwd, s.last_failure = next_state.pane, next_state.cwd, next_state.failure
+	return true
 end
 local function folder_tail(path: string?): string
 	if not path or path == "" then
@@ -548,24 +542,38 @@ local function move_bot(s: any, item: string?, index: any)
 	table.insert(s.bots, dest, table.remove(s.bots, from))
 end
 
-local function reload_bots(s: any)
-	s.hist = nil
-	s.tern_session_id = read_tern_session_id(s)
-	s.bots = bots.list()
-	apply_bot_order(s.bots)
-	s.live = read_live_by_bot(s.tern_session_id)
-	s.focused_cwd = read_focused_cwd(s.tern_session_id)
-	s.focused_pane = read_focused_pane(s.tern_session_id)
-	s.window_nav = read_window_nav(s.tern_session_id)
-	s.last_failure = read_last_failure(s.tern_session_id)
+local function reload_bots(s: any, periodic: boolean?): boolean
+	local now = tern.now()
+	s.bots_due = now + 60000
+	local items = bots.list()
+	apply_bot_order(items)
+	local watcher: string? = nil
+	local cache: { [string]: any } = {}
 	local blobs: { [string]: string } = {}
-	for _, m in s.bots do
-		local b = avatars.load_blob(s.cx, m)
-		if b then
-			blobs[m.name] = b
+	for _, m in items do
+		if m.watch_failures and (watcher == nil or m.name < watcher) then watcher = m.name end
+		if m.avatar_file then
+			local entry = s.avatar_cache[m.name]
+			if not entry or entry.path ~= m.avatar_file or entry.mime ~= m.avatar_mime or now >= entry.expires then
+				entry = { path = m.avatar_file, mime = m.avatar_mime, blob = avatars.load_blob(s.cx, m), expires = now + 5 * 60000 }
+			end
+			cache[m.name] = entry
+			blobs[m.name] = entry.blob
 		end
 	end
-	s.blobs = blobs
+	local changed = not window_state.equal(s.bots, items) or not window_state.equal(s.blobs, blobs)
+	s.bots, s.blobs, s.avatar_cache, s.watcher = items, blobs, cache, watcher
+	if not periodic then
+		s.hist = nil
+	elseif s.hist then
+		local list, total = bots.list_sessions(s.hist.bot, HISTORY_LIMIT, s.hist.tsid)
+		local history_changed = total ~= s.hist.total or #list ~= #s.hist.list
+		for i, rec in list do
+			local previous = s.hist.list[i]
+			if not previous or previous.path ~= rec.path then history_changed = true; break end
+		end
+		if history_changed then s.hist = nil; changed = true end
+	end
 	if s.sel then
 		local found = false
 		for _, m in s.bots do
@@ -581,6 +589,7 @@ local function reload_bots(s: any)
 	if not s.sel and #s.bots > 0 then
 		s.sel = s.bots[1].name
 	end
+	return changed
 end
 local function selected_bot(s: any): bots.BotMeta?
 	if not s.sel then
@@ -609,14 +618,20 @@ local function filtered_bots(s: any): { bots.BotMeta }
 end
 
 local function dispatch_window(s: any, payload: { [string]: any }, window_key: string?)
-	s.launch_seq += 1
-	local nonce = tostring(os.time()) .. "-" .. tostring(s.cx.pane) .. "-" .. tostring(s.launch_seq)
+	local nonce = tostring(os.time()) .. "-" .. bots.new_session_id()
+	payload.window = window_key
 	local ok, encoded = pcall(tern.json.encode, payload)
 	if not ok or type(encoded) ~= "string" then
 		s.cx:toast("error", "Bots", "Failed to encode action")
 		return
 	end
-	pcall(tern.kv.set, "launch:" .. nonce, encoded)
+	local saved, err = pcall(tern.kv.set, "launch:" .. nonce, encoded)
+	if not saved then
+		s.cx:toast("error", "Bots", "Failed to queue action: " .. tostring(err))
+		return
+	end
+	-- Without an explicit key Tern routes a synchronous key/action handler
+	-- back to its originating window; the block's latest view may be elsewhere.
 	s.cx:open("tern-bots://action?n=" .. nonce, if window_key then { window = window_key } else nil)
 end
 
@@ -1024,19 +1039,13 @@ local function send_quick_ask(s: any, bot_name: string, window_key: string?)
 	end
 	if #targets > 1 or (#targets == 1 and targets[1] ~= bot_name) then
 		local prompt = if rest ~= "" then rest else text
-		dispatch_window(s, { op = "broadcast", bots = targets, prompt = prompt, cwd = s.focused_cwd }, window_key)
+		dispatch_window(s, { op = "broadcast", bots = targets, prompt = prompt }, window_key)
 		tf.set(s.ask, "")
 		set_focus(s, nil)
 		return
 	end
 
-	local live = best_live_entry(s.live[bot_name])
-	if live and live.state ~= "exited" then
-		dispatch_window(s, { op = "ask_live", pane = live.pane, bot = bot_name, text = text }, window_key)
-	else
-		local cwd = s.focused_cwd
-		dispatch_window(s, { op = "chat", bot = bot_name, prompt = text, cwd = cwd }, window_key)
-	end
+	dispatch_window(s, { op = "quick_ask", bot = bot_name, text = text }, window_key)
 	tf.set(s.ask, "")
 	set_focus(s, nil)
 end
@@ -1552,8 +1561,7 @@ end
 local panel: BlockDef<any> = {
 	features = { "edit" },
 
-	init = function(cx, _args, saved)
-		pcall(tern.fs.write, tern.plugin.data .. "/panel-cols", tostring(cx.cols))
+	init = function(cx, args, saved)
 		local s: any = {
 			cx = cx,
 			cols = cx.cols,
@@ -1572,10 +1580,12 @@ local panel: BlockDef<any> = {
 			multi = {},
 			query = tf.new(""),
 			ask = tf.new(""),
-			launch_seq = 0,
+			window = args[1] or "",
+			discover_after = 0,
+			avatar_cache = {},
 			alive = true,
-			tick_n = 0,
 		}
+		refresh_window(s, nil)
 		reload_bots(s)
 		local function tick()
 			tern.timer(2500, function()
@@ -1583,31 +1593,10 @@ local panel: BlockDef<any> = {
 					s.alive = false
 					return
 				end
-				s.tick_n += 1
 				if not s.dialog and not s.confirm then
-					local next_tsid = read_tern_session_id(s)
-					if next_tsid ~= s.tern_session_id then
-						s.tern_session_id = next_tsid
-						s.hist = nil
-					end
-					if s.tick_n % 6 == 0 then
-						reload_bots(s)
-					else
-						local prev_live = s.live
-						local next_live = read_live_by_bot(s.tern_session_id)
-						local prev_n, next_n = 0, 0
-						for _, arr in prev_live do prev_n += #arr end
-						for _, arr in next_live do next_n += #arr end
-						if next_n < prev_n then
-							s.hist = nil
-						end
-						s.live = next_live
-						s.window_nav = read_window_nav(s.tern_session_id)
-						s.focused_cwd = read_focused_cwd(s.tern_session_id)
-						s.focused_pane = read_focused_pane(s.tern_session_id)
-						s.last_failure = read_last_failure(s.tern_session_id)
-					end
-					s.cx:render()
+					local changed = refresh_window(s, nil)
+					if tern.now() >= s.bots_due then changed = reload_bots(s, true) or changed end
+					if changed then s.cx:render() end
 				end
 				tick()
 			end)
@@ -1622,7 +1611,6 @@ local panel: BlockDef<any> = {
 
 	resize = function(s, cols, _rows, _cx)
 		s.cols = cols
-		pcall(tern.fs.write, tern.plugin.data .. "/panel-cols", tostring(cols))
 	end,
 
 	title = function(s)
@@ -1674,7 +1662,7 @@ local panel: BlockDef<any> = {
 
 		local fail_banner: any? = nil
 		local fail = s.last_failure
-		local watcher = if bots.is_recent_failure(fail) then bots.watcher_bot() else nil
+		local watcher = if bots.is_recent_failure(fail) then s.watcher else nil
 		if watcher then
 			fail_banner = ui.el("div", { key = "failbar", class = "tb-fail-bar" }, {
 				ui.node("icon", { name = "warn" }),
@@ -2230,6 +2218,7 @@ local panel: BlockDef<any> = {
 		end
 		local act = ev.act or ""
 		local val = if type(ev.value) == "string" then ev.value else nil
+		refresh_window(s, if act == "request-close-sidebar" then val or ev.window else ev.window)
 		-- Native menu picks can carry the unsplit item ID instead of an action value.
 		if val == nil and is_field(ev.id, "bot-actions") then
 			local menu_act, menu_val = string.match(act, "^([^=]+)=(.+)$")
@@ -2240,7 +2229,7 @@ local panel: BlockDef<any> = {
 
 		if act == "request-close-sidebar" then
 			-- The window owns pane removal and focus restoration, not the block.
-			local window_key = val or ev.window
+			local window_key = val or ev.window or s.window
 			-- The quick-ask box holds a draft too; closing the pane would drop it.
 			local ask_dirty = string.find(s.ask.text, "%S") ~= nil
 			discard_if_dirty(s, ask_dirty or has_unsaved_changes(s.dialog), function()
@@ -2276,13 +2265,14 @@ local panel: BlockDef<any> = {
 			s.multi[val] = if s.multi[val] then nil else true
 			s.sel = val
 		elseif act == "diagnose" and val then
-			if val == bots.watcher_bot() and read_last_failure(s.tern_session_id) then
-				dispatch_window(s, { op = "diagnose", bot = val }, ev.window)
-				s.last_failure = nil
+			if val == s.watcher and s.last_failure then
+				dispatch_window(s, { op = "diagnose", bot = val, session = s.tern_session_id }, ev.window)
 			end
 		elseif act == "dismiss-fail" then
-			pcall(tern.kv.set, kv_for_session("last_failure", s.tern_session_id), nil)
-			s.last_failure = nil
+			if s.tern_session_id ~= nil then
+				pcall(tern.kv.set, window_state.failure_key(s.window, s.tern_session_id), nil)
+				refresh_window(s, ev.window)
+			end
 		elseif act == "select" and val then
 			if s.sel == val then
 				s.expanded = if s.expanded == val then nil else val

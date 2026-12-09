@@ -1,4 +1,5 @@
-import { renameSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { renameSync, unlinkSync, writeFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export default function (pi: ExtensionAPI) {
@@ -27,12 +28,17 @@ export default function (pi: ExtensionAPI) {
         break;
       }
     }
+    // Same directory for an atomic rename. Never recreate a directory that
+    // botctl has removed after cancellation or timeout.
+    const temp = `${path}.tmp-${randomUUID()}`;
     try {
-      writeFileSync(`${path}.tmp`, JSON.stringify(result), { mode: 0o600 });
-      renameSync(`${path}.tmp`, path);
+      writeFileSync(temp, JSON.stringify(result), { mode: 0o600, flag: "wx" });
+      renameSync(temp, path);
       published = true;
     } catch (error) {
+      try { unlinkSync(temp); } catch { /* best effort after failed publication */ }
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      published = true;
     }
   });
 }
