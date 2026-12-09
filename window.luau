@@ -1439,15 +1439,45 @@ tern.on("command_finished", function(ev: CommandFinishedEvent, cx: WindowCx)
 	tern.chrome.refresh()
 	local watcher = find_watcher_bot()
 	if watcher then
-		cx:toast(
-			"warn",
-			"命令失败 (exit " .. tostring(ev.status) .. ")",
-			string.sub(ev.line, 1, 50) .. " · 可点底部 Bots 让 " .. watcher .. " 诊断"
+		pcall(
+			function()
+				cx:toast(
+					"error",
+					"命令失败 (exit " .. tostring(ev.status) .. ")",
+					string.sub(ev.line, 1, 50) .. " · 可点底部 Bots 让 " .. watcher .. " 诊断"
+				)
+			end
 		)
 	end
 end)
 
-tern.on("agent_state", function(_ev: AgentStateEvent, cx: WindowCx) queue_snapshot(cx) end)
+local function last_message_preview(cx: WindowCx, pane: number, fallback: string): string
+	local ok, msgs = pcall(function() return cx.agents:transcript(pane, { last = 1 }) end)
+	if ok and type(msgs) == "table" and #msgs > 0 then
+		local txt = string.gsub(msgs[#msgs].text or "", "%s+", " ")
+		if txt ~= "" then
+			local len = utf8.len(txt)
+			if len and len > 40 then
+				local off = utf8.offset(txt, 41)
+				if off then return string.sub(txt, 1, off - 1) .. "…" end
+			elseif len then
+				return txt
+			end
+		end
+	end
+	return fallback
+end
+
+tern.on("agent_state", function(ev: AgentStateEvent, cx: WindowCx)
+	if ev.new == "waiting_input" and ev.old ~= "waiting_input" and cx.session:focused() ~= ev.pane then
+		local bot = read_live_map()[tostring(ev.pane)]
+		if bot then
+			local preview = last_message_preview(cx, ev.pane, "点左侧 Bots 卡片切过去处理")
+			pcall(function() cx:toast("info", bot .. " 等你确认", preview) end)
+		end
+	end
+	queue_snapshot(cx)
+end)
 
 tern.on("agent_finished", function(ev: AgentFinishedEvent, cx: WindowCx)
 	local map = read_live_map()
@@ -1456,13 +1486,8 @@ tern.on("agent_finished", function(ev: AgentFinishedEvent, cx: WindowCx)
 		unregister_live_pane(ev.pane)
 	elseif bot and ev.result == "done" then
 		if cx.session:focused() ~= ev.pane then
-			local preview = "点状态栏或侧栏查看"
-			local ok, msgs = pcall(function() return cx.agents:transcript(ev.pane, { last = 1 }) end)
-			if ok and type(msgs) == "table" and #msgs > 0 then
-				local txt = msgs[#msgs].text or ""
-				if txt ~= "" then preview = string.gsub(string.sub(txt, 1, 80), "%s+", " ") end
-			end
-			cx:toast("info", bot .. " 已完成回复", preview)
+			local preview = last_message_preview(cx, ev.pane, "点状态栏或侧栏查看")
+			pcall(function() cx:toast("info", bot .. " 已完成回复", preview) end)
 		end
 	end
 	sync_live_snapshot(cx)
@@ -1536,25 +1561,93 @@ tern.route.link(function(link: any, cx: WindowCx)
 			start_bot(cx, payload.bot, "", cwd)
 		end)
 		if not ok3 then cx:toast("error", "启动失败", tostring(err3)) end
+	elseif
+		payload.op == "squad_ask"
+		and type(payload.lead) == "string"
+		and type(payload.members) == "table"
+		and type(payload.prompt) == "string"
+	then
+		local ok3, err3 = pcall(function()
+			if not bots.is_bot(payload.lead) then error("找不到统筹 Bot：" .. payload.lead) end
+			local member_descs: { string } = {}
+			for _, m in payload.members do
+				if type(m) == "string" and m ~= payload.lead and bots.is_bot(m) then
+					local meta = bots.get_meta(m)
+					local desc = if meta.about ~= "" then (m .. "（" .. meta.about .. "）") else m
+					table.insert(member_descs, desc)
+				end
+			end
+			if #member_descs == 0 then error("小队成员为空") end
+			local cwd = if type(payload.cwd) == "string" and payload.cwd ~= "" then payload.cwd else focused_cwd(cx)
+			local lines: { string } = {
+				"【小队任务】请作为统筹，仅使用以下指定小队成员协作完成任务，不要自行拉入小队外成员：",
+				"- 指定成员：" .. table.concat(member_descs, "；"),
+			}
+			if cwd and cwd ~= "" then table.insert(lines, "- 当前工作目录：" .. cwd) end
+			table.insert(lines, "")
+			table.insert(lines, "任务目标：")
+			table.insert(lines, payload.prompt)
+			local full_prompt = table.concat(lines, "\n")
+
+			local target: LiveBotEntry? = nil
+			for _, entry in collect_live_bots(cx) do
+				if entry.bot == payload.lead and entry.state ~= "exited" then
+					target = entry
+					if entry.state == "idle" or entry.state == "waiting_input" then break end
+				end
+			end
+			if target then
+				cx.agents:ask(target.pane, full_prompt)
+				focus_bot_pane(cx, target.pane)
+				cx:toast("info", "已派发小队任务给 " .. payload.lead, string.sub(payload.prompt, 1, 60))
+			else
+				local pane = start_bot(cx, payload.lead, full_prompt, cwd)
+				focus_bot_pane(cx, pane)
+				cx:toast("info", "已启动 " .. payload.lead .. " 带队执行", string.sub(payload.prompt, 1, 60))
+			end
+		end)
+		if not ok3 then cx:toast("error", "小队派发失败", tostring(err3)) end
 	elseif payload.op == "broadcast" and type(payload.bots) == "table" and type(payload.prompt) == "string" then
 		local cwd = if type(payload.cwd) == "string" and payload.cwd ~= "" then payload.cwd else focused_cwd(cx)
-		local sent, failed = 0, {}
+		local valid_bots: { string } = {}
 		for _, b in payload.bots do
-			if type(b) == "string" and bots.is_bot(b) then
-				local ok3, err3 = pcall(function()
-					for _, e in collect_live_bots(cx) do
-						if e.bot == b and (e.state == "idle" or e.state == "waiting_input") then
-							cx.agents:ask(e.pane, payload.prompt)
-							return
-						end
+			if type(b) == "string" and bots.is_bot(b) then table.insert(valid_bots, b) end
+		end
+		local live = collect_live_bots(cx)
+		local sent, failed = 0, {}
+		local group_anchor: number? = nil
+		local use_new_tab = #valid_bots > 2
+		for _, b in valid_bots do
+			local ok3, err3 = pcall(function()
+				for _, e in live do
+					if e.bot == b and (e.state == "idle" or e.state == "waiting_input") then
+						cx.agents:ask(e.pane, payload.prompt)
+						return
 					end
-					start_bot(cx, b, payload.prompt, cwd)
-				end)
-				if ok3 then
-					sent += 1
-				else
-					table.insert(failed, b .. "：" .. tostring(err3))
 				end
+				if use_new_tab and group_anchor == nil then
+					local tsid = current_session_id(cx)
+					local cmd, sid, _agent = bots.build_command(b, nil, payload.prompt, nil, tsid, nil)
+					local target_cwd = if type(cwd) == "string" and cwd ~= "" then cwd else bots.dir(b)
+					local pane = cx.layout:new_tab({ cwd = target_cwd, command = cmd })
+					if pane == nil then error("无法打开新标签页") end
+					register_live_pane(pane, b)
+					if sid then
+						local sids = read_live_sids()
+						sids[tostring(pane)] = sid
+						kv_set(keys.LIVE_SIDS, sids)
+					end
+					sync_live_snapshot(cx)
+					group_anchor = pane
+				else
+					local pane = start_bot(cx, b, payload.prompt, cwd, nil, group_anchor)
+					if use_new_tab and group_anchor == nil then group_anchor = pane end
+				end
+			end)
+			if ok3 then
+				sent += 1
+			else
+				table.insert(failed, b .. "：" .. tostring(err3))
 			end
 		end
 		if sent > 0 then

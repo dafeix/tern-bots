@@ -221,7 +221,10 @@ local function render_avatar_wrap(s: any, m: bots.BotMeta, live_entry: any?, doc
 			}, { avatar_node(s, m, "xs") })
 		)
 	end
-	if live_entry then table.insert(kids, ui.el("span", { class = "tb-av-dot " .. live_entry.state })) end
+	if live_entry then
+		local dot_text = if st == "waiting_input" then "!" elseif st == "exited" then "×" else ""
+		table.insert(kids, ui.el("span", { class = "tb-av-dot " .. live_entry.state, text = dot_text }))
+	end
 	return ui.el("div", { class = "tb-av-wrap" .. active_cls }, kids)
 end
 
@@ -575,10 +578,29 @@ end
 local function bot_actions(m: bots.BotMeta, live_entry: any?): { any }
 	local items: { any } = {}
 	if live_entry then
-		table.insert(
-			items,
-			{ id = "focus-pane=" .. tostring(live_entry.pane), label = "切到活跃会话", icon = "eye" }
-		)
+		if live_entry.state == "exited" then
+			table.insert(
+				items,
+				{ id = "chat-here=" .. m.name, label = "重启会话（当前目录）", icon = "redo" }
+			)
+			table.insert(items, {
+				id = "close-pane=" .. tostring(live_entry.pane),
+				label = "清理已退出分块",
+				icon = "trash",
+				danger = true,
+			})
+		else
+			table.insert(
+				items,
+				{ id = "focus-pane=" .. tostring(live_entry.pane), label = "切到活跃会话", icon = "eye" }
+			)
+			if live_entry.state == "working" or live_entry.state == "waiting_input" then
+				table.insert(
+					items,
+					{ id = "interrupt-pane=" .. tostring(live_entry.pane), label = "中断 (Ctrl-C)", icon = "stop" }
+				)
+			end
+		end
 	end
 	table.insert(items, { id = "chat-here=" .. m.name, label = "分屏对话（当前目录）", icon = "folder" })
 	table.insert(items, { id = "chat=" .. m.name, label = "在 Bot 目录对话", icon = "terminal" })
@@ -1093,21 +1115,42 @@ local function submit_settings_dialog(s: any)
 	s.cx:toast("info", "已保存配置", d.bot)
 end
 
+local function find_lead_bot(s: any): bots.BotMeta?
+	for _, m in s.bots do
+		if m.role == "统筹" then return m end
+	end
+	return nil
+end
+
+local function effective_multi_dispatch(s: any): string
+	local lead = find_lead_bot(s)
+	if lead and s.multi_dispatch ~= "broadcast" then return "squad" end
+	return "broadcast"
+end
+
+local function collect_multi_targets(s: any, exclude_name: string?): { string }
+	local out: { string } = {}
+	for _, m in s.bots do
+		if s.multi[m.name] and m.name ~= exclude_name then table.insert(out, m.name) end
+	end
+	return out
+end
+
 local function send_quick_ask(s: any, bot_name: string, window_key: string?)
 	local text = string.gsub(s.ask.text, "^%s*(.-)%s*$", "%1")
 	if text == "" then return end
 
-	-- Broadcast mode: either multi-select checkboxes or @bot1 @bot2 prefix
-	local targets: { string } = {}
-	if next(s.multi) ~= nil then
-		for _, m in s.bots do
-			if s.multi[m.name] then table.insert(targets, m.name) end
-		end
-	end
+	local lead = find_lead_bot(s)
+	local mode = effective_multi_dispatch(s)
+	local exclude = if s.multi_mode and mode == "squad" and lead then lead.name else nil
+	local targets = if next(s.multi) ~= nil then collect_multi_targets(s, exclude) else {}
+
 	local rest = text
+	local has_explicit_mention = false
 	while true do
 		local mention, after = string.match(rest, "^@(%S+)%s*(.*)$")
 		if mention and bots.is_bot(mention) then
+			has_explicit_mention = true
 			local exists = false
 			for _, t in targets do
 				if t == mention then
@@ -1115,22 +1158,44 @@ local function send_quick_ask(s: any, bot_name: string, window_key: string?)
 					break
 				end
 			end
-			if not exists then table.insert(targets, mention) end
+			if not exists and mention ~= exclude then table.insert(targets, mention) end
 			rest = after
 		else
 			break
 		end
 	end
-	if #targets > 1 or (#targets == 1 and targets[1] ~= bot_name) then
-		local prompt = if rest ~= "" then rest else text
-		dispatch_window(s, { op = "broadcast", bots = targets, prompt = prompt }, window_key)
+
+	local prompt = if rest ~= "" then rest else text
+	if s.multi_mode and mode == "squad" and lead and #targets >= 2 and not has_explicit_mention then
+		dispatch_window(s, { op = "squad_ask", lead = lead.name, members = targets, prompt = prompt }, window_key)
 		tf.set(s.ask, "")
+		s.multi = {}
+		s.multi_mode = false
+		set_focus(s, nil)
+		return
+	end
+	if #targets > 1 or (#targets == 1 and (has_explicit_mention or targets[1] ~= bot_name)) then
+		if #targets == 1 then
+			dispatch_window(s, { op = "quick_ask", bot = targets[1], text = prompt }, window_key)
+		else
+			dispatch_window(s, { op = "broadcast", bots = targets, prompt = prompt }, window_key)
+		end
+		tf.set(s.ask, "")
+		if s.multi_mode then
+			s.multi = {}
+			s.multi_mode = false
+		end
 		set_focus(s, nil)
 		return
 	end
 
-	dispatch_window(s, { op = "quick_ask", bot = bot_name, text = text }, window_key)
+	local target_bot = if #targets == 1 then targets[1] else bot_name
+	dispatch_window(s, { op = "quick_ask", bot = target_bot, text = text }, window_key)
 	tf.set(s.ask, "")
+	if s.multi_mode then
+		s.multi = {}
+		s.multi_mode = false
+	end
 	set_focus(s, nil)
 end
 
@@ -1778,6 +1843,7 @@ local panel: BlockDef<any> = {
 			expanded = if type(saved) == "table" and type(saved.sel) == "string" then saved.sel else nil,
 			show_older = {},
 			multi_mode = false,
+			multi_dispatch = "squad",
 			multi = {},
 			query = tf.new(""),
 			ask = tf.new(""),
@@ -1857,6 +1923,16 @@ local panel: BlockDef<any> = {
 			),
 			btn("", "refresh", { variant = "ghost", size = "sm", icon = "redo", title = "刷新" }),
 			btn("", "new", { variant = "ghost", size = "sm", icon = "plus", title = "新建 Bot" }),
+			btn("", nil, {
+				variant = "ghost",
+				size = "sm",
+				icon = "sliders",
+				title = "批量操作与更多",
+				menu = {
+					{ id = "stop-all", label = "全部中断 (Ctrl-C)", icon = "stop" },
+					{ id = "clear-exited", label = "清理已退出会话", icon = "trash" },
+				},
+			}),
 		})
 
 		local search_box: any? = nil
@@ -1884,81 +1960,6 @@ local panel: BlockDef<any> = {
 				btn("让 " .. watcher .. " 诊断", "diagnose=" .. watcher, { size = "sm", variant = "danger" }),
 				btn("", "dismiss-fail", { size = "sm", variant = "ghost", icon = "x", title = "忽略" }),
 			})
-		end
-		local attention_bar: any? = nil
-		local wait_panes: { number } = {}
-		local wait_bots: { string } = {}
-		local active_cnt, exited_cnt = 0, 0
-		for _, entries in s.live do
-			for _, le in entries do
-				if le.state == "waiting_input" then
-					table.insert(wait_panes, le.pane)
-					if #wait_bots < 2 then table.insert(wait_bots, le.bot) end
-					active_cnt += 1
-				elseif le.state == "working" then
-					active_cnt += 1
-				elseif le.state == "exited" then
-					exited_cnt += 1
-				end
-			end
-		end
-		table.sort(wait_panes)
-		if #wait_panes > 0 or active_cnt > 0 or exited_cnt > 0 then
-			local bar_kids: { any } = {}
-			if #wait_panes > 0 then
-				local idx = (s.wait_idx or 0) % #wait_panes + 1
-				local target_pane = wait_panes[idx]
-				table.insert(
-					bar_kids,
-					ui.el("button", {
-						key = "wait-jump",
-						class = "tb-attn-jump",
-						title = "点击跳转到待确认会话 (" .. table.concat(wait_bots, "、") .. ")",
-						actions = { click = "jump-waiting=" .. tostring(target_pane) },
-					}, {
-						ui.el("span", { class = "tb-attn-dot" }),
-						ui.el("span", {
-							class = "tb-attn-txt",
-							text = tostring(#wait_panes) .. " 待确认 · 点跳转",
-						}),
-					})
-				)
-			else
-				table.insert(
-					bar_kids,
-					ui.el("span", {
-						class = "tb-attn-summary",
-						text = if active_cnt > 0
-							then ("运行 " .. tostring(active_cnt))
-							else ("已退出 " .. tostring(exited_cnt)),
-					})
-				)
-			end
-			table.insert(bar_kids, ui.el("div", { class = "tb-grow" }))
-			if active_cnt > 0 then
-				table.insert(
-					bar_kids,
-					btn(
-						"全停",
-						"stop-all",
-						{ size = "sm", variant = "danger", title = "向所有运行中 Bot 发送中断 (Ctrl-C)" }
-					)
-				)
-			end
-			if exited_cnt > 0 then
-				table.insert(
-					bar_kids,
-					btn(
-						"清已停",
-						"clear-exited",
-						{ size = "sm", variant = "ghost", title = "关闭所有已退出会话" }
-					)
-				)
-			end
-			attention_bar = ui.el("div", {
-				key = "attnbar",
-				class = "tb-attn-bar" .. (if #wait_panes > 0 then " warn" else ""),
-			}, bar_kids)
 		end
 		local titles: { [number]: string } = {}
 		for _, p in tern.pane.list() do
@@ -2048,6 +2049,10 @@ local panel: BlockDef<any> = {
 				if bm.role ~= "统筹" then table.insert(ordered_list, bm) end
 			end
 			local divider_inserted = false
+			local lead_bot_ref = find_lead_bot(s)
+			local squad_dispatch_active = s.multi_mode
+				and effective_multi_dispatch(s) == "squad"
+				and lead_bot_ref ~= nil
 			for _, m in ordered_list do
 				local is_lead = m.role == "统筹"
 				if not is_lead and lead_count > 0 and not divider_inserted then
@@ -2090,8 +2095,15 @@ local panel: BlockDef<any> = {
 					if clean_about == "" then clean_about = m.about end
 				end
 				local git_info = if live_entry and type(live_entry.git) == "table" then live_entry.git else nil
-				local sub = if live_entry and live_entry.last_message
-					then live_entry.last_message
+				local st_now_for_sub = if live_entry then live_entry.state else nil
+				local sub_cls = if st_now_for_sub == "waiting_input"
+					then "tb-row-sub warn"
+					elseif st_now_for_sub == "exited" then "tb-row-sub err"
+					else "tb-row-sub"
+				local sub = if st_now_for_sub == "waiting_input"
+					then "等你确认 · 点击直接跳转分块"
+					elseif st_now_for_sub == "exited" then "已退出 · 右键重启或清理"
+					elseif live_entry and live_entry.last_message then live_entry.last_message
 					elseif git_info and (git_info.files or 0) > 0 then (
 						"+"
 						.. tostring(git_info.adds or 0)
@@ -2103,7 +2115,6 @@ local panel: BlockDef<any> = {
 					)
 					elseif clean_about ~= "" then clean_about
 					else "（未写人设）"
-
 				local meta_tag: any? = nil
 				if is_dispatching then
 					meta_tag = render_dispatch_stack(s, bots_by_name, targets, bot_dispatch_counts[m.name])
@@ -2126,13 +2137,18 @@ local panel: BlockDef<any> = {
 				end
 				local row_kids: { any } = {}
 				if s.multi_mode then
-					table.insert(
-						row_kids,
-						ui.el("span", {
-							class = "tb-check" .. (if is_checked then " on" else ""),
-							text = if is_checked then "✓" else "",
-						})
-					)
+					local lead_locked = squad_dispatch_active and m.name == (lead_bot_ref :: bots.BotMeta).name
+					if lead_locked then
+						table.insert(row_kids, ui.el("span", { class = "tb-lead-check", text = "队" }))
+					else
+						table.insert(
+							row_kids,
+							ui.el("span", {
+								class = "tb-check" .. (if is_checked then " on" else ""),
+								text = if is_checked then "✓" else "",
+							})
+						)
+					end
 				end
 				table.insert(row_kids, render_avatar_wrap(s, m, live_entry, docked_in_stack[m.name] == true))
 				local top_kids: { any } = {
@@ -2172,7 +2188,7 @@ local panel: BlockDef<any> = {
 					row_kids,
 					ui.el("div", { class = "tb-row-info" }, {
 						ui.el("div", { class = "tb-row-top" }, top_kids),
-						ui.el("span", { class = "tb-row-sub", text = sub }),
+						ui.el("span", { class = sub_cls, text = sub }),
 					})
 				)
 				if not s.multi_mode then
@@ -2202,16 +2218,25 @@ local panel: BlockDef<any> = {
 				local row_cls = "tb-row"
 					.. (if is_lead then " lead" else "")
 					.. (if row_sel then " sel" else "")
-					.. (if st_now == "working" then " running" elseif st_now == "waiting_input" then " waiting" else "")
-					.. (if is_dispatching then " dispatching" else "")
+					.. (if st_now == "working"
+						then " running"
+						elseif st_now == "waiting_input" then " waiting"
+						elseif st_now == "exited" then " exited"
+						else "")
 					.. (if from_bot then " dispatched" else "")
 				local row_node = ui.el("div", {
 					key = "bot:" .. m.name,
 					class = row_cls,
 					title = m.about,
 					actions = {
-						click = if s.multi_mode then "multi-tog=" .. m.name else "select=" .. m.name,
-						dblclick = if live_entry then "focus-pane=" .. tostring(live_entry.pane) else "chat=" .. m.name,
+						click = if s.multi_mode
+							then (if squad_dispatch_active and m.name == (lead_bot_ref :: bots.BotMeta).name
+								then "select=" .. m.name
+								else "multi-tog=" .. m.name)
+							elseif st_now == "waiting_input" and live_entry then "focus-pane=" .. tostring(
+								live_entry.pane
+							)
+							else "select=" .. m.name,
 						menu = bot_actions(m, live_entry),
 					},
 				}, row_kids)
@@ -2234,7 +2259,6 @@ local panel: BlockDef<any> = {
 		local main_kids: { any } = { header }
 		if search_box then table.insert(main_kids, search_box) end
 		if fail_banner then table.insert(main_kids, fail_banner) end
-		if attention_bar then table.insert(main_kids, attention_bar) end
 		table.insert(
 			main_kids,
 			ui.node("scroll", {
@@ -2252,22 +2276,66 @@ local panel: BlockDef<any> = {
 		local dock: any? = nil
 		local cur = selected_bot(s)
 		if s.multi_mode and cur then
-			local ask_placeholder = if multi_count > 0
-				then "群发给已选的 " .. tostring(multi_count) .. " 个 Bot…"
-				else "勾选多个 Bot（或用 @名）群发消息…"
+			local lead = find_lead_bot(s)
+			local mode = effective_multi_dispatch(s)
+			local exclude = if mode == "squad" and lead then lead.name else nil
+			local sel_targets = collect_multi_targets(s, exclude)
 
-			dock = ui.col({
-				ui.el("div", { key = "dock", class = "tb-dock" }, {
-					ui.el("div", { key = "askrow", class = "tb-ask-row" }, {
-						ui.node("input", {
-							key = "ask",
-							text = s.ask.text,
-							cursor = tf.utf16(s.ask),
-							placeholder = ask_placeholder,
+			local ask_placeholder = if mode == "squad"
+					and lead
+					and #sel_targets >= 2
+				then ("交给 " .. lead.name .. " 带队（" .. table.concat(sel_targets, "、") .. "）…")
+				elseif #sel_targets == 1 then ("直接发给 " .. sel_targets[1] .. "（或用 @Bot名 指定）…")
+				elseif #sel_targets > 1 then ("群发给已选的 " .. tostring(#sel_targets) .. " 个 Bot…")
+				elseif mode == "squad" and lead then "点选小队成员，或输入 @Bot名 直接发消息…"
+				else "勾选多个 Bot（或用 @Bot名）发送消息…"
+
+			local dock_kids: { any } = {}
+			if lead then
+				table.insert(
+					dock_kids,
+					ui.el("div", { key = "sqmode", class = "tb-squad-bar" }, {
+						btn("由 " .. lead.name .. " 带队", "squad-mode=squad", {
+							size = "sm",
+							variant = if mode == "squad" then "on" else "ghost",
 						}),
-						btn("", "ask-send=" .. cur.name, { icon = "play", title = "发送 (Enter)" }),
+						btn("直接群发", "squad-mode=broadcast", {
+							size = "sm",
+							variant = if mode == "broadcast" then "on" else "ghost",
+						}),
+					})
+				)
+			end
+			local preset_kids: { any } = {
+				btn(
+					"开发+审",
+					"squad-preset=dev-review",
+					{ size = "sm", variant = "ghost", title = "快速选中 铁柱 + 翠花" }
+				),
+				btn(
+					"全流程",
+					"squad-preset=full",
+					{ size = "sm", variant = "ghost", title = "快速选中 秀兰 + 铁柱 + 翠花 + 栓子" }
+				),
+				ui.el("div", { class = "tb-grow" }),
+				btn("全选", "multi-all", { size = "sm", variant = "ghost" }),
+				btn("清空", "multi-clear", { size = "sm", variant = "ghost" }),
+			}
+			table.insert(dock_kids, ui.el("div", { key = "sqpresets", class = "tb-squad-presets" }, preset_kids))
+			table.insert(
+				dock_kids,
+				ui.el("div", { key = "askrow", class = "tb-ask-row" }, {
+					ui.node("input", {
+						key = "ask",
+						text = s.ask.text,
+						cursor = tf.utf16(s.ask),
+						placeholder = ask_placeholder,
 					}),
-				}),
+					btn("", "ask-send=" .. cur.name, { icon = "play", title = "发送 (Enter)" }),
+				})
+			)
+			dock = ui.col({
+				ui.el("div", { key = "dock", class = "tb-dock" }, dock_kids),
 			})
 		end
 		if s.focus_req then
@@ -2428,7 +2496,12 @@ local panel: BlockDef<any> = {
 			elseif k.name == "down" or k.name == "up" or k.name == "enter" then
 				set_focus(s, nil)
 				if k.name == "enter" and s.sel then
-					dispatch_window(s, { op = "chat", bot = s.sel }, nil)
+					local le = best_live_entry(s.live[s.sel])
+					if le and le.state ~= "exited" then
+						dispatch_window(s, { op = "focus_pane", pane = le.pane }, nil)
+					else
+						dispatch_window(s, { op = "chat", bot = s.sel }, nil)
+					end
 				elseif k.name == "down" then
 					move_selection(s, 1)
 				elseif k.name == "up" then
@@ -2439,14 +2512,29 @@ local panel: BlockDef<any> = {
 			return tf.key(s.query, k, false)
 		end
 
-		if k.name == "up" then
+		if k.name == "escape" then
+			if s.multi_mode then
+				s.multi_mode = false
+				s.multi = {}
+				return true
+			elseif s.search_open or s.query.text ~= "" then
+				tf.set(s.query, "")
+				s.search_open = false
+				return true
+			end
+		elseif k.name == "up" then
 			move_selection(s, -1)
 			return true
 		elseif k.name == "down" then
 			move_selection(s, 1)
 			return true
 		elseif k.name == "enter" and s.sel then
-			dispatch_window(s, { op = "chat", bot = s.sel }, nil)
+			local le = best_live_entry(s.live[s.sel])
+			if le and le.state ~= "exited" then
+				dispatch_window(s, { op = "focus_pane", pane = le.pane }, nil)
+			else
+				dispatch_window(s, { op = "chat", bot = s.sel }, nil)
+			end
 			return true
 		elseif k.name == "/" then
 			set_focus(s, SEARCH_FIELD)
@@ -2590,6 +2678,32 @@ local panel: BlockDef<any> = {
 		elseif act == "multi-tog" and val then
 			s.multi[val] = if s.multi[val] then nil else true
 			s.sel = val
+		elseif act == "squad-mode" and val then
+			s.multi_dispatch = if val == "broadcast" then "broadcast" else "squad"
+		elseif act == "squad-preset" and val then
+			s.multi = {}
+			local wanted = if val == "dev-review"
+				then { ["铁柱"] = true, ["翠花"] = true }
+				elseif val == "full" then {
+					["秀兰"] = true,
+					["铁柱"] = true,
+					["翠花"] = true,
+					["栓子"] = true,
+				}
+				else {}
+			for _, m in s.bots do
+				if wanted[m.name] then s.multi[m.name] = true end
+			end
+			set_focus(s, ASK_FIELD)
+		elseif act == "multi-all" then
+			local lead = find_lead_bot(s)
+			local exclude = if effective_multi_dispatch(s) == "squad" and lead then lead.name else nil
+			s.multi = {}
+			for _, m in s.bots do
+				if m.name ~= exclude then s.multi[m.name] = true end
+			end
+		elseif act == "multi-clear" then
+			s.multi = {}
 		elseif act == "diagnose" and val then
 			if val == s.watcher and s.last_failure then
 				dispatch_window(s, { op = "diagnose", bot = val, session = s.tern_session_id }, ev.window)
