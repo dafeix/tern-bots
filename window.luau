@@ -17,17 +17,17 @@ local git_cache: { [string]: { at: number, pending: boolean?, data: { branch: st
 	{}
 local GIT_CACHE_TTL = 8
 local pending_git_sync: ((WindowCx) -> ())? = nil
+local update_async_job_task: ((cx: WindowCx?, pane: number, new_state: string, reply_override: string?, err_override: string?) -> ())? =
+	nil
 local JOBS_DIR = bots.ROOT .. "/.jobs"
-local async_pane_jobs: {
-	[number]: {
-		job_id: string,
-		bot: string,
-		output_file: string,
-		reply_file: string?,
-		agent: string,
-	},
-} =
-	{}
+local ASYNC_JOBS_KV = "async_pane_jobs"
+local function read_async_pane_jobs(): {
+	[string]: { job_id: string, bot: string, output_file: string, reply_file: string?, agent: string },
+}
+	local ok, raw = pcall(tern.kv.get, ASYNC_JOBS_KV)
+	return if ok and type(raw) == "table" then raw else {}
+end
+local function write_async_pane_jobs(map: { [string]: any }) pcall(tern.kv.set, ASYNC_JOBS_KV, map) end
 local function sum_git_stat(stat: { number }?): (number, number)
 	if type(stat) ~= "table" then return 0, 0 end
 	return tonumber(stat[1]) or 0, tonumber(stat[2]) or 0
@@ -288,9 +288,9 @@ local function collect_live_bots(
 			if p.tab then pane_tab[p.pane] = p.tab end
 		end
 	end
-
 	local out: { LiveBotEntry } = {}
 	local sids = read_live_sids()
+	local jobs_map = read_async_pane_jobs()
 	for _, a in agents do
 		local k = tostring(a.pane)
 		if session_panes[a.pane] then
@@ -305,6 +305,15 @@ local function collect_live_bots(
 				if not st_rec or st_rec.state ~= a.state then
 					st_rec = { state = a.state, ts = now_ts }
 					pane_state_cache[a.pane] = st_rec
+				end
+				local track = jobs_map[k]
+				if track and update_async_job_task then
+					local pi_done = track.agent == "pi" and track.reply_file and tern.fs.exists(track.reply_file)
+					if a.state == "idle" or a.state == "waiting_input" or a.state == "exited" then
+						update_async_job_task(cx, a.pane, a.state, a.last_message, nil)
+					elseif tern.fs.exists(track.output_file) or pi_done then
+						update_async_job_task(cx, a.pane, "idle", a.last_message, nil)
+					end
 				end
 				local preview = if type(a.last_message) == "string" and a.last_message ~= ""
 					then string.gsub(string.sub(a.last_message, 1, 140), "%s+", " ")
@@ -756,21 +765,21 @@ local function read_job_record(job_id: string): { [string]: any }?
 	return dec
 end
 
-local function update_async_job_task(
+local function apply_task_update(
 	cx: WindowCx?,
-	pane: number,
+	t: { [string]: any },
+	track: {
+		job_id: string,
+		bot: string,
+		output_file: string,
+		reply_file: string?,
+		agent: string,
+	},
 	new_state: string,
 	reply_override: string?,
 	err_override: string?
-)
-	local track = async_pane_jobs[pane]
-	if not track then return end
-	local job = read_job_record(track.job_id)
-	if not job or type(job.tasks) ~= "table" then
-		async_pane_jobs[pane] = nil
-		return
-	end
-
+): boolean
+	local pane = t.pane
 	local reply_text = reply_override
 	local err_text = err_override
 	if
@@ -789,7 +798,7 @@ local function update_async_job_task(
 			end
 		end
 	end
-	if not reply_text and cx then
+	if not reply_text and cx and type(pane) == "number" then
 		local ok, msgs = pcall(function() return cx.agents:transcript(pane, { last = 1 }) end)
 		if ok and type(msgs) == "table" and #msgs > 0 then
 			local txt = msgs[#msgs].text
@@ -803,28 +812,73 @@ local function update_async_job_task(
 			(new_state == "idle" or new_state == "waiting_input")
 			and (reply_text ~= nil or err_text ~= nil or artifact_exists)
 		)
-	-- Launch-time idle fires before the agent processes its initial prompt; wait for reply or exit.
-	if (new_state == "idle" or new_state == "waiting_input") and not terminal_state then return end
+	if (new_state == "idle" or new_state == "waiting_input") and not terminal_state then return false end
 
+	t.state = new_state
+	t.updated_at = os.time()
+	t.artifact_exists = artifact_exists
+	if reply_text then t.reply = reply_text end
+	if err_text then t.error = err_text end
+	if terminal_state then t.done = true end
+	return terminal_state
+end
+
+update_async_job_task = function(
+	cx: WindowCx?,
+	pane: number,
+	new_state: string,
+	reply_override: string?,
+	err_override: string?
+)
+	local jobs_map = read_async_pane_jobs()
+	local track = jobs_map[tostring(pane)]
+	if not track then return end
+	local job = read_job_record(track.job_id)
+	if not job or type(job.tasks) ~= "table" then
+		jobs_map[tostring(pane)] = nil
+		write_async_pane_jobs(jobs_map)
+		return
+	end
+
+	local finished_now = false
 	local all_done = true
 	for _, t in job.tasks do
 		if type(t) == "table" then
 			if t.pane == pane then
-				t.state = new_state
-				t.updated_at = os.time()
-				t.artifact_exists = artifact_exists
-				if reply_text then t.reply = reply_text end
-				if err_text then t.error = err_text end
-				if terminal_state then t.done = true end
+				finished_now = apply_task_update(cx, t, track, new_state, reply_override, err_override)
 			end
 			if not t.done then all_done = false end
 		end
 	end
+	if not finished_now then return end
+
+	-- Also sweep sibling tasks of the same job whose artifacts or reply files are already ready.
+	all_done = true
+	for _, t in job.tasks do
+		if type(t) == "table" then
+			if not t.done and type(t.pane) == "number" then
+				local sib_track = jobs_map[tostring(t.pane)]
+				if sib_track then
+					local pi_ok = sib_track.agent == "pi"
+						and sib_track.reply_file
+						and tern.fs.exists(sib_track.reply_file)
+					if tern.fs.exists(sib_track.output_file) or pi_ok then
+						if apply_task_update(cx, t, sib_track, "idle", nil, nil) then
+							jobs_map[tostring(t.pane)] = nil
+						end
+					end
+				end
+			end
+			if not t.done then all_done = false end
+		end
+	end
+
 	job.updated_at = os.time()
 	job.done = all_done
 	safe_write_json(job_file_path(track.job_id), job)
 	if all_done then pcall(tern.fs.write, JOBS_DIR .. "/" .. track.job_id .. ".done", tostring(os.time())) end
-	if terminal_state then async_pane_jobs[pane] = nil end
+	jobs_map[tostring(pane)] = nil
+	write_async_pane_jobs(jobs_map)
 end
 
 -- Local CLI bridge. Only claim explicit opens of private dispatch request files.
@@ -900,6 +954,7 @@ tern.route.open(function(req, cx)
 			local results = {}
 			local remaining = #tasks
 			local origin_anchor = anchor
+			local batch_tracks: { [string]: any } = {}
 			local function finish(index, result)
 				results[index] = result
 				remaining -= 1
@@ -926,12 +981,11 @@ tern.route.open(function(req, cx)
 						start_bot(lcx, task.bot, effective_prompt, task.cwd, nil, anchor, reply_file, nil, true)
 					if origin_anchor ~= nil then register_parent_pane(pane, origin_anchor) end
 					pcall(function() lcx.layout:park(pane) end)
-					sync_live_snapshot(lcx)
 					result.pane = pane
 					if is_async then
 						result.state = "working"
 						result.done = false
-						async_pane_jobs[pane] = {
+						batch_tracks[tostring(pane)] = {
 							job_id = job_id,
 							bot = task.bot,
 							output_file = output_file :: string,
@@ -940,8 +994,8 @@ tern.route.open(function(req, cx)
 						}
 						finish(index, result)
 					else
+						sync_live_snapshot(lcx)
 						await_reply(
-							lcx,
 							pane,
 							if agent == "pi" then reply_file else nil,
 							timeout_ms,
@@ -976,6 +1030,12 @@ tern.route.open(function(req, cx)
 					tasks = results,
 				}
 				safe_write_json(job_file_path(job_id), job_rec)
+				local jobs_map = read_async_pane_jobs()
+				for pk, tv in batch_tracks do
+					jobs_map[pk] = tv
+				end
+				write_async_pane_jobs(jobs_map)
+				sync_live_snapshot(lcx)
 				if all_done then pcall(tern.fs.write, JOBS_DIR .. "/" .. job_id .. ".done", tostring(os.time())) end
 				respond({ job_id = job_id, async = true, results = results })
 			end
@@ -1516,9 +1576,46 @@ tern.on("window_start", function(cx: WindowCx)
 end)
 
 -- Reconcile a snapshot lost to the KV file's cross-VM last-rename-wins race.
+local function reconcile_async_jobs(cx: WindowCx)
+	local jobs_map = read_async_pane_jobs()
+	if next(jobs_map) == nil then return end
+	local ok, agents = pcall(function() return cx.agents:list() end)
+	local by_pane: { [number]: AgentBlock } = {}
+	if ok and type(agents) == "table" then
+		for _, a in agents do
+			by_pane[a.pane] = a
+		end
+	end
+	local pending_panes: { number } = {}
+	for pane_str in jobs_map do
+		local pnum = tonumber(pane_str)
+		if pnum then table.insert(pending_panes, pnum) end
+	end
+	for _, pane in pending_panes do
+		local track = jobs_map[tostring(pane)]
+		if track and update_async_job_task then
+			local a = by_pane[pane]
+			local pi_done = track.agent == "pi" and track.reply_file and tern.fs.exists(track.reply_file)
+			local art_done = tern.fs.exists(track.output_file)
+			if a then
+				if a.state == "idle" or a.state == "waiting_input" or a.state == "exited" then
+					update_async_job_task(cx, pane, a.state, a.last_message, nil)
+				elseif art_done or pi_done then
+					update_async_job_task(cx, pane, "idle", a.last_message, nil)
+				end
+			elseif art_done or pi_done then
+				update_async_job_task(cx, pane, "idle", nil, nil)
+			end
+		end
+	end
+end
+
 local function refresh_snapshot()
 	tern.timer(2500, function(cx)
-		if cx then sync_live_snapshot(cx, true) end
+		if cx then
+			reconcile_async_jobs(cx)
+			sync_live_snapshot(cx, true)
+		end
 		refresh_snapshot()
 	end)
 end
