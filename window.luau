@@ -1196,7 +1196,7 @@ tern.command({
 	icon = "sparkle",
 	run = function(cx)
 		pick_bot(cx, "Which bot?", function(name, picked_cx)
-			try_start(picked_cx, name, "你好")
+			try_start(picked_cx, name, "")
 		end)
 	end,
 })
@@ -1208,7 +1208,7 @@ tern.command({
 	run = function(cx)
 		local cwd = focused_cwd(cx)
 		pick_bot(cx, "Which bot in " .. (folder_tail(cwd) ~= "" and folder_tail(cwd) or "current dir") .. "?", function(name, picked_cx)
-			try_start(picked_cx, name, "你好", cwd)
+			try_start(picked_cx, name, "", cwd)
 		end)
 	end,
 })
@@ -1395,7 +1395,7 @@ tern.route.link(function(link: any, cx: WindowCx)
 	elseif payload.op == "chat" and type(payload.bot) == "string" then
 		local ok3, err3 = pcall(function()
 			local cwd = if type(payload.cwd) == "string" and payload.cwd ~= "" then payload.cwd else nil
-			local prompt = if type(payload.prompt) == "string" and payload.prompt ~= "" then payload.prompt else "你好"
+			local prompt = if type(payload.prompt) == "string" then payload.prompt else ""
 			local split_anchor = if payload.split then anchor_pane(cx) else nil
 			start_bot(cx, payload.bot, prompt, cwd, nil, split_anchor)
 		end)
@@ -1409,7 +1409,7 @@ tern.route.link(function(link: any, cx: WindowCx)
 				bots.add_workspace(payload.bot, cwd)
 			end
 			local split_anchor = if payload.split then anchor_pane(cx) else nil
-			start_bot(cx, payload.bot, "你好", cwd, nil, split_anchor)
+			start_bot(cx, payload.bot, "", cwd, nil, split_anchor)
 		end)
 		if not ok3 then
 			cx:toast("error", "启动失败", tostring(err3))

@@ -929,13 +929,13 @@ function bots.build_command(name: string, sid: string?, prompt: string?, reply_f
 		end
 		if skill_dir then cmd = "TERN_BOT_SKILL_DIR=" .. bots.shq(skill_dir) .. " " .. cmd end
 		if reply_file then cmd = "TERN_BOT_REPLY_FILE=" .. bots.shq(reply_file) .. " " .. cmd end
-		if not sid or (prompt and prompt ~= "") then
-			cmd ..= " --prompt " .. bots.shq(if prompt and prompt ~= "" then prompt else "你好")
+		if prompt and prompt ~= "" then
+			cmd ..= " --prompt " .. bots.shq(prompt)
 		end
 	else
 		local context = prompt_text(name, skill_dir)
-		local request = if prompt and prompt ~= "" then prompt else "你好"
-		cmd ..= " --prompt " .. bots.shq(context .. "\n\n本轮用户消息：\n" .. request)
+		local msg = if prompt and prompt ~= "" then context .. "\n\n本轮用户消息：\n" .. prompt else context
+		cmd ..= " --prompt " .. bots.shq(msg)
 	end
 	local settings_match = agent == agent_for(json)
 	if settings_match and type(json.model) == "string" and json.model ~= "" then
