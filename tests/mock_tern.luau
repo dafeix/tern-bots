@@ -11,6 +11,7 @@ local mock = {
 	kv = { get = function(key: string): any return kv[key] end },
 	json = {
 		decode = function(text: string): any return serde.decode("json", text) end,
+		encode = function(value: any): string return serde.encode("json", value) end,
 	},
 	fs = {
 		exists = function(path: string): boolean return files[path] ~= nil or directories[path] ~= nil end,

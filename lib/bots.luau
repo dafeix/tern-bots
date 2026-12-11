@@ -918,6 +918,17 @@ function bots.build_command(
 	local prompt_file = if agent == "omp" or agent == "pi" then launch_file("launch-prompts", ".md") else nil
 	if prompt_file then tern.fs.write(prompt_file, prompt_text(name, nil)) end
 	if agent == "omp" then
+		-- Each Bot keeps its own Hindsight bank (hindsightBank overrides the feige-<name> default).
+		-- The overlay only names the bank; omp-bot.sh adds the tenant key from hindsight.env.
+		local bank = if type(json.hindsightBank) == "string" and json.hindsightBank ~= ""
+			then json.hindsightBank
+			else "feige-" .. name
+		local overlay = launch_file("launch-prompts", ".yml")
+		tern.fs.write(
+			overlay,
+			"memory:\n  backend: hindsight\nhindsight:\n  scoping: global\n  bankId: " .. tern.json.encode(bank) .. "\n"
+		)
+		cmd = "TERN_BOT_HINDSIGHT_CONFIG=" .. bots.shq(overlay) .. " " .. bots.shq(tern.plugin.dir .. "/lib/omp-bot.sh")
 		cmd ..= " --append-system-prompt " .. bots.shq(prompt_file :: string)
 		local sessions = bots.sessions_dir(name, tern_session_id)
 		tern.fs.mkdir(sessions)

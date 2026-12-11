@@ -68,7 +68,13 @@ for _, agent in { "omp", "pi", "claude", "codex" } do
 		end
 		contains(command, QUOTED_PROMPT:sub(2))
 		if agent == "omp" then
-			assert(command:sub(1, 4) == "omp ")
+			contains(command, "TERN_BOT_HINDSIGHT_CONFIG='/mock data/launch-prompts/")
+			contains(command, " '/mock plugin/lib/omp-bot.sh' --append-system-prompt ")
+			local overlay = assert(string.match(command, "TERN_BOT_HINDSIGHT_CONFIG='([^']+)'"))
+			contains(assert(mock.files[overlay]), 'bankId: "feige-test"')
+			contains(assert(mock.files[overlay]), "backend: hindsight")
+			excludes(command, "TENANT")
+			excludes(command, "hindsight.env")
 			local tracked = assert(id)
 			assert(tracked:match("^%x+%-%x+%-7%x+%-[89ab]%x+%-%x+$") and #tracked == 36)
 			check_prompt_file(command, " --append-system-prompt ")
@@ -119,6 +125,13 @@ for _, agent in { "omp", "pi", "claude", "codex" } do
 		check_omitted(nil)
 	end)
 end
+
+test("omp bank defaults to feige-<name>, hindsightBank overrides it", function()
+	mock.files[HOME .. "/bot.json"] = mock.encode({ agent = "omp", hindsightBank = "shared-中文" })
+	local command = bots.build_command("test", nil, nil, nil, 42)
+	local overlay = assert(string.match(command, "TERN_BOT_HINDSIGHT_CONFIG='([^']+)'"))
+	contains(assert(mock.files[overlay]), 'bankId: "shared-中文"')
+end)
 
 test("resume preserves id and agent without leaking settings from another agent", function()
 	settings("claude", "claude-model", "high")
