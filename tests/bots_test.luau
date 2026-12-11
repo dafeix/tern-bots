@@ -73,6 +73,8 @@ for _, agent in { "omp", "pi", "claude", "codex" } do
 			local overlay = assert(string.match(command, "TERN_BOT_HINDSIGHT_CONFIG='([^']+)'"))
 			contains(assert(mock.files[overlay]), 'bankId: "feige-test"')
 			contains(assert(mock.files[overlay]), "backend: hindsight")
+			contains(assert(mock.files[overlay]), "retainMission: ")
+			contains(assert(mock.files[overlay]), "一次性任务状态")
 			excludes(command, "TENANT")
 			excludes(command, "hindsight.env")
 			local tracked = assert(id)

@@ -38,6 +38,10 @@ export type BotMeta = {
 
 bots.THINKING_CHOICES = { "", "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto" }
 
+-- Hindsight extracts facts under this mission, so one-off task state and unverified findings stay out of the bank.
+bots.RETAIN_MISSION =
+	"只保留这个 Bot 本行可复用的长期经验：有效做法、踩坑及已查明的根因、约定、用户对本行工作的偏好。不要记录项目细节、一次性任务状态、排查过程流水、临时配置、未验证的结论和任何密钥。"
+
 bots.AGENTS = { "omp", "pi", "claude", "codex" }
 bots.AGENT_LABELS = { omp = "OMP", pi = "PI", claude = "Claude", codex = "Codex" }
 
@@ -926,7 +930,11 @@ function bots.build_command(
 		local overlay = launch_file("launch-prompts", ".yml")
 		tern.fs.write(
 			overlay,
-			"memory:\n  backend: hindsight\nhindsight:\n  scoping: global\n  bankId: " .. tern.json.encode(bank) .. "\n"
+			"memory:\n  backend: hindsight\nhindsight:\n  scoping: global\n  bankId: "
+				.. tern.json.encode(bank)
+				.. "\n  retainMission: "
+				.. tern.json.encode(bots.RETAIN_MISSION)
+				.. "\n"
 		)
 		cmd = "TERN_BOT_HINDSIGHT_CONFIG=" .. bots.shq(overlay) .. " " .. bots.shq(tern.plugin.dir .. "/lib/omp-bot.sh")
 		cmd ..= " --append-system-prompt " .. bots.shq(prompt_file :: string)
