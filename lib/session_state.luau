@@ -10,6 +10,7 @@ state.keys = table.freeze({
 	ACTIVE_SESSION_ID = "active_session_id",
 	AUTO_TIDY_TASK_ID = "auto_tidy_task_id",
 	BOT_ORDER = "bot_order",
+	FEISHU_PANES = "feishu_acp_panes",
 	FOCUSED_CWD = "focused_cwd",
 	FOCUSED_PANE = "focused_pane",
 	LAST_FAILURE = "last_failure",

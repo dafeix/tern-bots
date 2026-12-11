@@ -342,7 +342,8 @@ local function collect_window_nav(
 	panes: { PaneInfo },
 	tabs: { TabInfo },
 	agents: { AgentBlock },
-	focused: number?
+	focused: number?,
+	feishu_by_pane: { [number]: boolean }
 ): { any }
 	local tabs_out: { any } = {}
 	local by_tab: { [number]: { any } } = {}
@@ -377,7 +378,7 @@ local function collect_window_nav(
 			then by_tab[tid]
 			elseif p.parked and (not owner or not tsid or owner == tsid) then parked_panes
 			else nil
-		if bucket and p.block ~= KIND then
+		if bucket and p.block ~= KIND and not feishu_by_pane[p.pane] then
 			local ag = agent_by_pane[p.pane]
 			local k = tostring(p.pane)
 			local bot_name = map[k]
@@ -420,6 +421,55 @@ local function collect_window_nav(
 	return non_empty
 end
 
+local FEISHU_AGENT_ID = "tern-feishu"
+
+local function valid_feishu_sid(sid: string): boolean return #sid == 32 and string.match(sid, "^[a-f0-9]+$") ~= nil end
+
+local function tracked_feishu_panes(): { [string]: number }
+	local ok, stored = pcall(tern.kv.get, keys.FEISHU_PANES)
+	return if ok and type(stored) == "table" then stored else {}
+end
+
+local function feishu_sid(line: string): string?
+	local plain = string.gsub(line, "['\"]", "")
+	local sid = string.match(plain, "^%s*tern acp tern%-feishu %-%-resume ([a-f0-9]+)%s*$")
+		or string.match(plain, "^%s*tern acp %-%-resume tern%-feishu:([a-f0-9]+)%s*$")
+	return if sid and valid_feishu_sid(sid) then sid else nil
+end
+
+local function feishu_panes(panes: { PaneInfo }, agents: { AgentBlock }, tracked: { [string]: number }): any
+	local by_pane, fallback, result = {}, {}, {}
+	for _, agent in agents do
+		by_pane[agent.pane] = agent
+	end
+	for sid, pane in tracked do
+		if valid_feishu_sid(sid) then fallback[pane] = sid end
+	end
+	for _, pane in panes do
+		local agent = by_pane[pane.pane]
+		local command = if agent and type(agent.command) == "string" then agent.command else ""
+		local line = if pane.running then pane.running.line else ""
+		local sid = feishu_sid(line) or feishu_sid(command)
+		if
+			not sid
+			and line == ""
+			and pane.cwd == tern.plugin.data
+			and (agent ~= nil or pane.kind == "agent")
+			and not pane.at_prompt
+		then
+			sid = fallback[pane.pane]
+		end
+		if sid and pane.exited == nil and not pane.error and (not agent or agent.state ~= "exited") then
+			result[sid] = {
+				pane = pane.pane,
+				parked = pane.parked == true,
+				working = pane.busy == true or (agent and agent.state == "working") == true,
+			}
+		end
+	end
+	return result
+end
+
 local snapshot_timer: TimerHandle? = nil
 local window_key: string? = nil
 
@@ -432,15 +482,42 @@ local function sync_live_snapshot(cx: WindowCx, verify: boolean?)
 	window_key = window
 	local panes, tabs, agents = cx.session:panes(), cx.session:tabs(), cx.agents:list()
 	local focused = cx.session:focused()
+	local feishu = feishu_panes(panes, agents, tracked_feishu_panes())
+	local feishu_by_pane: { [number]: boolean } = {}
+	for _, info in feishu do
+		feishu_by_pane[info.pane] = true
+	end
 	local snapshot = {
 		session = tsid,
 		panels = panel_sessions(panes, tabs),
 		live = tern.json.array(collect_live_bots(cx, tsid, panes, tabs, agents)),
-		nav = tern.json.array(collect_window_nav(tsid, panes, tabs, agents, focused)),
+		nav = tern.json.array(collect_window_nav(tsid, panes, tabs, agents, focused, feishu_by_pane)),
+		feishu = feishu,
 		focused_pane = focused,
 		focused_cwd = focused_cwd(cx),
 	}
-	if kv_set(state.key(window), snapshot, true, verify) then tern.chrome.refresh() end
+	local key = state.key(window)
+	local previous = last_written[key]
+	local changed_feishu = not state.equal(if previous then previous.feishu else nil, feishu)
+	if kv_set(key, snapshot, true, verify) then
+		tern.chrome.refresh()
+		if changed_feishu then
+			for _, pane in panes do
+				if pane.block == KIND then
+					-- On restart the layout can contain a restored panel before its
+					-- process is ready. Its poller will read the published snapshot.
+					pcall(
+						function()
+							cx.session:event(
+								pane.pane,
+								{ ev = "action", id = "main", act = "feishu-panes-changed", value = window }
+							)
+						end
+					)
+				end
+			end
+		end
+	end
 end
 local function queue_snapshot(cx: WindowCx)
 	local snapshot = last_written[state.key(cx:window_key())]
@@ -704,10 +781,11 @@ local function start_and_await(
 	prompt: string,
 	cwd: string?,
 	timeout_ms: number,
-	done: (pane: number, reply: string?, err: string?) -> ()
+	done: (pane: number, reply: string?, err: string?) -> (),
+	background: boolean?
 )
 	local reply_file = bots.new_reply_file()
-	local pane, agent = start_bot(cx, name, prompt, cwd, nil, nil, reply_file)
+	local pane, agent = start_bot(cx, name, prompt, cwd, nil, nil, reply_file, nil, background)
 	await_reply(
 		cx,
 		pane,
@@ -1096,6 +1174,124 @@ local function focus_bot_pane(cx: WindowCx, pane: number): boolean
 		end
 	end
 	return false
+end
+
+local function open_feishu(cx: WindowCx, sid: string, name: string, action: string, live_pane: number?)
+	if not valid_feishu_sid(sid) then return end
+	if cx.hosts:current().kind ~= "local" then
+		cx:toast("error", "飞书智能体", "请在本机 Tern 会话中打开。")
+		return
+	end
+	local tracked = tracked_feishu_panes()
+	local dialogs = feishu_panes(cx.session:panes(), cx.agents:list(), tracked)
+	local current = dialogs[sid]
+	if action == "close" or action == "park" then
+		if not current then return end
+		if action == "close" then
+			cx.layout:close(current.pane)
+		elseif not current.parked then
+			local owner = current_session_id(cx)
+			local ok, problem = cx.layout:park(current.pane)
+			if not ok then error(problem or "无法停靠分块") end
+			if owner then
+				local parked = parked_sessions()
+				parked[tostring(current.pane)] = owner
+				kv_set(PARKED_SESSIONS_KV, parked)
+			end
+		end
+		sync_live_snapshot(cx)
+		return
+	end
+
+	local anchor = anchor_pane(cx)
+	local target: number? = nil
+	local direction: ("right" | "down")? = nil
+	if action == "split" and anchor and (not current or anchor ~= current.pane) then
+		target, direction = bot_split(cx, anchor)
+		if current and target == current.pane then
+			target, direction = anchor, "right"
+		end
+	end
+	if current then
+		if current.parked then
+			local ok, problem = cx.layout:unpark(current.pane)
+			if not ok then error(problem or "无法恢复停靠分块") end
+		end
+		if action == "split" and target and direction and target ~= current.pane then
+			if not cx.layout:move(current.pane, target, direction) then error("无法移动到分屏") end
+		end
+		cx.layout:focus(current.pane)
+		tracked[sid] = current.pane
+		kv_set(keys.FEISHU_PANES, tracked)
+		sync_live_snapshot(cx)
+		return
+	end
+	-- The host verified this pane is still running; the window can only
+	-- focus panes in its own layout. Stale tracked ids do not block a reopen.
+	if live_pane and live_pane == tracked[sid] and not find_pane(cx, live_pane) then
+		error("此单聊已在另一个 Tern 窗口打开。")
+	end
+	-- A stale Restore action still points to the same Feishu chat even if
+	-- the old Tern process was lost. Open a new block with the same ACP id.
+	local launch = { cwd = tern.plugin.data, command = "tern acp " .. FEISHU_AGENT_ID .. " --resume " .. sid }
+	local pane = if target and direction then cx.layout:split(target, direction, launch) else cx.layout:new_tab(launch)
+	if not pane then error("Tern 无法打开 ACP 分块。") end
+	tracked[sid] = pane
+	kv_set(keys.FEISHU_PANES, tracked)
+	if not target then
+		local tab = cx.session:tab_of(pane)
+		if tab and name ~= "" then cx.layout:name_tab(tab, name) end
+	end
+	sync_live_snapshot(cx)
+end
+
+local function send_mixed_team(cx: WindowCx, payload: any)
+	local panel = find_pane(cx, payload.panel)
+	if not panel or panel.block ~= KIND then return end
+	local live = collect_live_bots(cx)
+	local cwd = focused_cwd(cx)
+	local window = cx:window_key()
+	for _, name in payload.bots do
+		if type(name) ~= "string" then continue end
+		local function report(status: string, message: string?, reply: string?)
+			local value = tern.json.encode({
+				id = payload.id,
+				name = name,
+				status = status,
+				message = message,
+				reply = reply,
+			})
+			-- A reply can arrive after the launch route's window context has expired.
+			tern.timer(0, function(now_cx)
+				if not now_cx or now_cx:window_key() ~= window or not find_pane(now_cx, payload.panel) then return end
+				now_cx.session:event(payload.panel, { ev = "action", id = "main", act = "mixed-result", value = value })
+			end)
+		end
+		local function received(reply: string?, problem: string?)
+			report(if reply and reply ~= "" then "replied" else "no_reply", problem, reply)
+		end
+		local started, problem = pcall(function()
+			if not bots.is_bot(name) then error("所选团队成员已不可用。") end
+			for _, entry in live do
+				if entry.bot == name and (entry.state == "idle" or entry.state == "waiting_input") then
+					cx.agents:ask(entry.pane, payload.prompt)
+					await_reply(cx, entry.pane, nil, 120000, nil, received)
+					return true
+				end
+			end
+			start_and_await(
+				cx,
+				name,
+				payload.prompt,
+				cwd,
+				120000,
+				function(_, reply, err) received(reply, err) end,
+				true
+			)
+			return true
+		end)
+		if not started then report("unsent", tostring(problem), nil) end
+	end
 end
 
 -- Closes the sidebar pane once the panel has cleared its drafts, restoring the prior focus.
@@ -1755,6 +1951,14 @@ tern.on("pane_closed", function(ev: any, cx: WindowCx)
 	update_async_job_task(cx, ev.pane, "closed", nil, "分块已关闭")
 	prev_focus[ev.pane] = nil
 	forget_pane(ev.pane)
+	local feishu = tracked_feishu_panes()
+	for sid, pane in feishu do
+		if pane == ev.pane then
+			feishu[sid] = nil
+			kv_set(keys.FEISHU_PANES, feishu)
+			break
+		end
+	end
 	sync_live_snapshot(cx)
 end)
 tern.on("session_ended", function(ev: SessionEndedEvent, cx: WindowCx)
@@ -1781,7 +1985,23 @@ tern.route.link(function(link: any, cx: WindowCx)
 	if payload.window ~= nil and payload.window ~= cx:window_key() then return { handled = true } end
 	if not kv_set(key, nil) then return { handled = true } end
 
-	if payload.op == "resume" and type(payload.bot) == "string" and type(payload.sid) == "string" then
+	if payload.op == "feishu_open" and type(payload.session) == "string" and type(payload.name) == "string" then
+		local action = if type(payload.action) == "string" then payload.action else "open"
+		local live_pane = if type(payload.live_pane) == "number" then payload.live_pane else nil
+		local opened, problem = pcall(function()
+			open_feishu(cx, payload.session, payload.name, action, live_pane)
+			return true
+		end)
+		if not opened then cx:toast("error", "飞书智能体", tostring(problem)) end
+	elseif
+		payload.op == "mixed_team"
+		and type(payload.panel) == "number"
+		and type(payload.id) == "string"
+		and type(payload.bots) == "table"
+		and type(payload.prompt) == "string"
+	then
+		send_mixed_team(cx, payload)
+	elseif payload.op == "resume" and type(payload.bot) == "string" and type(payload.sid) == "string" then
 		local ok3, err3 = pcall(function()
 			local cwd = if type(payload.cwd) == "string" and payload.cwd ~= "" then payload.cwd else nil
 			local agent = if type(payload.agent) == "string" and payload.agent ~= "" then payload.agent else nil

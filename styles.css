@@ -309,6 +309,26 @@
 		gap: 4px;
 		min-width: 0;
 	}
+	.tb-page-tabs {
+		display: flex;
+		align-items: center;
+		gap: 4px;
+		padding-bottom: 4px;
+		border-bottom: 1px solid var(--l2);
+	}
+	.tb-account {
+		padding: 3px 4px;
+		color: var(--t3);
+		font-size: 11px;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.tb-wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
+	.tb-feishu-message { padding: 7px 6px; border-bottom: 1px solid var(--l2); }
+	.tb-add-result { padding: 4px; min-height: 36px; }
+	[role="tern-bots.feishu-dialog"], [role="tern-bots.confirm"] { max-height: 280px; }
+
 	.tb-heading {
 		display: flex;
 		align-items: center;

@@ -3,9 +3,9 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-for tool in luau-analyze luau-compile selene stylua shellcheck lune; do
+for tool in luau-analyze luau-compile selene stylua shellcheck lune python3; do
     if ! command -v "$tool" >/dev/null 2>&1; then
-        printf 'Missing tool: %s\nInstall with: brew install luau lune stylua selene shellcheck\n' "$tool" >&2
+        printf 'Missing tool: %s\nInstall with: brew install luau lune stylua selene shellcheck python\n' "$tool" >&2
         exit 1
     fi
 done
@@ -32,5 +32,8 @@ printf '\n==> Lune tests\n'
 for test_file in tests/*_test.luau; do
     lune run "$test_file"
 done
+
+printf '\n==> Feishu ACP fixture tests\n'
+python3 -B tests/feishu_test.py
 
 printf '\nAll checks passed.\n'

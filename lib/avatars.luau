@@ -5,6 +5,8 @@ local bots = require("./bots")
 local tern_types = require("./tern_types")
 local tern: tern_types.Api = tern
 
+type AvatarImage = { avatar_file: string?, avatar_mime: string? }
+
 type BlobContext = { blob: (self: BlobContext, bytes: string, mime: string) -> string }
 
 local avatars = {}
@@ -39,7 +41,7 @@ avatars.ICON_CHOICES = {
 local MAX_BYTES = 2 * 1024 * 1024
 
 -- Cache sha256 blobs per bot+file mtime/size-less key inside a block VM.
-function avatars.load_blob(cx: BlobContext, meta: bots.BotMeta): string?
+function avatars.load_blob(cx: BlobContext, meta: AvatarImage): string?
 	if not meta.avatar_file or not meta.avatar_mime then return nil end
 	local ok, raw = pcall(tern.fs.read, meta.avatar_file, MAX_BYTES)
 	if not ok or type(raw) ~= "string" or #raw == 0 then return nil end

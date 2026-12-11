@@ -6,6 +6,7 @@ local bots = require("../lib/bots")
 local avatars = require("../lib/avatars")
 local templates = require("../lib/templates")
 local tf = require("../lib/textfield")
+local feishu = require("./feishu")
 local window_state = require("../lib/window-state")
 local session_state = require("../lib/session_state")
 local keys = session_state.keys
@@ -74,8 +75,8 @@ local function btn(
 	}, kids)
 end
 
-local function avatar_node(s: any, meta: bots.BotMeta, size: string): any
-	local blob_id = s.blobs[meta.name]
+local function avatar_node(s: any, meta: any, size: string): any
+	local blob_id = meta.blob or s.blobs[meta.key or meta.name]
 	local props: any = {
 		variant = "square",
 		text = meta.name,
@@ -157,6 +158,7 @@ local function refresh_window(s: any, from_event: string?): boolean
 		sid = sid,
 		live = if visible then raw.live else {},
 		nav = if visible then raw.nav else {},
+		feishu = if visible then raw.feishu or {} else {},
 		pane = if visible then raw.focused_pane else nil,
 		cwd = if visible then raw.focused_cwd else nil,
 		failure = if sid ~= nil and ok and bots.is_recent_failure(failure) then failure else nil,
@@ -168,7 +170,7 @@ local function refresh_window(s: any, from_event: string?): boolean
 	end
 	s.window_state = next_state
 	s.window, s.tern_session_id = window, sid
-	s.live, s.window_nav = live, next_state.nav
+	s.live, s.window_nav, s.feishu_panes = live, next_state.nav, next_state.feishu
 	s.focused_pane, s.focused_cwd, s.last_failure = next_state.pane, next_state.cwd, next_state.failure
 	return true
 end
@@ -207,7 +209,7 @@ local function state_badge(state: string, state_ts: number?): (string, string)
 	end
 	return "已退出", ""
 end
-local function render_avatar_wrap(s: any, m: bots.BotMeta, live_entry: any?, docked: boolean?): any
+local function render_avatar_wrap(s: any, m: any, live_entry: any?, docked: boolean?): any
 	local st = if live_entry then live_entry.state else nil
 	local active_cls = if st == "working" then " working" elseif st == "waiting_input" then " waiting_input" else ""
 	local kids: { any } = { avatar_node(s, m, "md") }
@@ -215,8 +217,8 @@ local function render_avatar_wrap(s: any, m: bots.BotMeta, live_entry: any?, doc
 		table.insert(
 			kids,
 			ui.el("span", {
-				key = "da:" .. m.name,
-				motionKey = "disp-token:" .. m.name,
+				key = "da:" .. (m.key or m.name),
+				motionKey = "disp-token:" .. (m.key or m.name),
 				class = "tb-disp-anchor",
 			}, { avatar_node(s, m, "xs") })
 		)
@@ -286,6 +288,86 @@ local function render_dispatch_stack(
 	}, kids)
 end
 
+local function session_row(p: any): any
+	return ui.el("div", {
+		key = p.key,
+		class = "tb-tree-row tb-sess" .. (p.class or "") .. (if p.active then " sel" else ""),
+		title = p.title,
+		actions = { click = p.click, menu = p.menu },
+	}, {
+		ui.el("span", { class = "tb-dot" .. (if p.state then " " .. p.state else "") }),
+		ui.el("div", { class = "tb-row-info" }, {
+			ui.el("span", { class = "tb-row-name", text = p.name }),
+			if p.sub and p.sub ~= "" then ui.el("span", { class = "tb-row-sub", text = p.sub }) else nil,
+		}),
+		if p.badge then ui.el("span", { class = p.badge_class, text = p.badge }) else nil,
+		p.extra,
+		p.close,
+	})
+end
+
+local function render_member(s: any, m: any, p: any): any
+	local key: string = m.key or m.name
+	local st = if p.live then p.live.state else nil
+	local selected = p.selected and not p.active
+	local kids: { any } = {}
+	if s.multi_mode then
+		table.insert(
+			kids,
+			if p.locked
+				then ui.el("span", { class = "tb-lead-check", text = "队" })
+				else ui.el("span", {
+					class = "tb-check" .. (if p.checked then " on" else ""),
+					text = if p.checked then "✓" else "",
+				})
+		)
+	end
+	table.insert(kids, render_avatar_wrap(s, m, p.live, p.docked))
+	local top: { any } = { ui.el("span", { class = "tb-row-name", text = m.name }) }
+	for _, node in (p.tags or {}) :: { any } do
+		table.insert(top, node)
+	end
+	table.insert(
+		kids,
+		ui.el("div", { class = "tb-row-info" }, {
+			ui.el("div", { class = "tb-row-top" }, top),
+			ui.el("span", { class = p.sub_class or "tb-row-sub", text = p.sub }),
+		})
+	)
+	if not s.multi_mode then
+		table.insert(
+			kids,
+			ui.el("button", {
+				key = "fold:" .. key,
+				class = "tb-fold-btn",
+				title = if p.expanded then "收起" else "展开会话",
+				actions = { click = p.fold },
+			}, { ui.el("span", { text = if p.expanded then "▾" else "▸" }) })
+		)
+	end
+	local cls = "tb-row"
+		.. (if p.lead then " lead" else "")
+		.. (if selected then " sel" else "")
+		.. (if st == "working"
+			then " running"
+			elseif st == "waiting_input" then " waiting"
+			elseif st == "exited" then " exited"
+			else "")
+		.. (if p.dispatched then " dispatched" else "")
+	return ui.el("div", {
+		key = "botw:" .. key,
+		class = "tb-bot" .. (if p.lead then " lead" else "") .. (if p.selected then " sel" else ""),
+	}, {
+		ui.el("div", {
+			key = "bot:" .. key,
+			class = cls,
+			title = m.about,
+			actions = { click = p.click, menu = p.menu },
+		}, kids),
+		p.tree,
+	})
+end
+
 local function render_bot_tree(
 	s: any,
 	m: bots.BotMeta,
@@ -319,38 +401,34 @@ local function render_bot_tree(
 		local is_active = s.focused_pane ~= nil and s.focused_pane == le.pane
 		table.insert(
 			kids,
-			ui.el("div", {
+			session_row({
 				key = "sess:" .. tostring(le.pane),
-				class = "tb-tree-row tb-sess" .. (if is_active then " sel" else ""),
 				title = ttl .. "\n" .. (le.cwd or ""),
-				actions = {
-					click = "focus-pane=" .. tostring(le.pane),
-					menu = {
-						if le.state == "working"
-							then {
-								id = "interrupt-pane=" .. tostring(le.pane),
-								label = "中断 (Ctrl-C)",
-								icon = "stop",
-							}
-							else nil,
-						{ id = "stop-pane=" .. tostring(le.pane), label = "关闭会话", icon = "x", danger = true },
-					},
+				name = ttl,
+				sub = sub,
+				state = le.state,
+				active = is_active,
+				click = "focus-pane=" .. tostring(le.pane),
+				menu = {
+					if le.state == "working"
+						then {
+							id = "interrupt-pane=" .. tostring(le.pane),
+							label = "中断 (Ctrl-C)",
+							icon = "stop",
+						}
+						else nil,
+					{ id = "stop-pane=" .. tostring(le.pane), label = "关闭会话", icon = "x", danger = true },
 				},
-			}, {
-				ui.el("span", { class = "tb-dot " .. le.state }),
-				ui.el("div", { class = "tb-row-info" }, {
-					ui.el("span", { class = "tb-row-name", text = ttl }),
-					if sub ~= "" then ui.el("span", { class = "tb-row-sub", text = sub }) else nil,
-				}),
-				ui.el("span", { class = "tb-badge " .. st_cls, text = st_lbl }),
-				if le.state == "working"
+				badge = st_lbl,
+				badge_class = "tb-badge " .. st_cls,
+				extra = if le.state == "working"
 					then btn(
 						"",
 						"interrupt-pane=" .. tostring(le.pane),
 						{ size = "sm", variant = "ghost", icon = "stop", title = "中断 (Ctrl-C)", key = "int" }
 					)
 					else nil,
-				btn(
+				close = btn(
 					"",
 					"stop-pane=" .. tostring(le.pane),
 					{ size = "sm", variant = "ghost", icon = "x", title = "关闭会话", key = "stop" }
@@ -424,6 +502,103 @@ local function render_bot_tree(
 	)
 
 	return ui.el("div", { key = "tree:" .. m.name, class = "tb-tree" }, kids)
+end
+
+local function feishu_actions(member: any, live: any?): { any }
+	local key = member.key
+	local items: { any } = {
+		{
+			id = (if live and live.parked then "feishu-restore=" else "feishu-open=") .. key,
+			label = if live and live.parked then "恢复单聊" elseif live then "聚焦单聊" else "打开单聊",
+			icon = "terminal",
+		},
+	}
+	if member.chat_id ~= "" then
+		table.insert(items, { id = "feishu-split=" .. key, label = "分屏对话", icon = "layers" })
+		table.insert(items, { id = "feishu-history=" .. key, label = "查看飞书历史…", icon = "doc" })
+	end
+	if live then
+		if not live.parked then
+			table.insert(items, { id = "feishu-park=" .. key, label = "停靠单聊", icon = "bookmark" })
+		end
+		table.insert(items, { id = "feishu-close=" .. key, label = "关闭 Tern 会话", icon = "x" })
+	end
+	table.insert(items, { id = "feishu-profile=" .. key, label = "编辑 Tern 资料…", icon = "pen" })
+	table.insert(items, { id = "feishu-remove=" .. key, label = "从 Bots 移除…", icon = "trash", danger = true })
+	return items
+end
+
+local function feishu_row(s: any, member: any): any
+	local f = s.feishu
+	local key = member.key
+	local live = if member.session then s.feishu_panes[member.session] else nil
+	local expanded = f.expanded == key and not s.multi_mode
+	local result = s.dispatch_result
+	local row = result and result.by_cloud[key]
+	local waiting = (live and live.working)
+		or (row and result.sending and row.status == "pending" and member.chat_id ~= "")
+	local state = if waiting then "working" elseif live then "idle" else nil
+	local status = if live and live.parked
+		then (if waiting then "已停靠 · 等待回复" else "已停靠")
+		elseif waiting then "等待回复"
+		elseif live then "已打开"
+		elseif member.chat_id ~= "" then "未打开"
+		else "未绑定单聊"
+	local tags: { any } = {}
+	if member.role ~= "" then table.insert(tags, ui.el("span", { class = "tb-row-age", text = member.role })) end
+	table.insert(tags, ui.el("span", { class = "tb-row-age", text = status }))
+	local menu = feishu_actions(member, live)
+	local available = member.chat_id ~= ""
+	local tree = if expanded
+		then ui.el("div", { key = "tree:" .. key, class = "tb-tree" }, {
+			session_row({
+				key = "p2p",
+				name = "飞书单聊",
+				sub = if available then status else "打开可查看绑定提示",
+				state = state,
+				active = live and s.focused_pane == live.pane,
+				click = menu[1].id,
+				menu = menu,
+				extra = if available
+					then btn(
+						"",
+						"feishu-history=" .. key,
+						{ size = "sm", variant = "ghost", icon = "doc", title = "查看飞书历史", key = "history" }
+					)
+					else nil,
+				close = if live
+					then btn(
+						"",
+						"feishu-close=" .. key,
+						{ size = "sm", variant = "ghost", icon = "x", title = "关闭 Tern 会话", key = "close" }
+					)
+					else nil,
+			}),
+			ui.el("div", { key = "tree-foot", class = "tb-tree-foot" }, {
+				btn(menu[1].label, menu[1].id, { size = "sm", variant = "ghost", icon = "terminal" }),
+				if available
+					then btn("分屏", "feishu-split=" .. key, { size = "sm", variant = "ghost", icon = "layers" })
+					else nil,
+				if live and not live.parked
+					then btn("停靠", "feishu-park=" .. key, { size = "sm", variant = "ghost", icon = "bookmark" })
+					else nil,
+			}),
+		})
+		else nil
+	return render_member(s, member, {
+		selected = f.sel == key,
+		expanded = expanded,
+		active = expanded and live and s.focused_pane == live.pane,
+		checked = f.selected[key] ~= nil,
+		live = if state then { state = state } else nil,
+		docked = true,
+		tags = tags,
+		sub = member.about,
+		fold = "feishu-select=" .. key,
+		click = (if s.multi_mode then "feishu-multi=" else "feishu-select=") .. key,
+		menu = menu,
+		tree = tree,
+	})
 end
 
 local function render_nav_pane_row(s: any, p: any, depth: number, is_last: boolean): any
@@ -627,29 +802,46 @@ local function apply_bot_order(items: { bots.BotMeta })
 	end)
 end
 
-local function move_bot(s: any, item: string?, index: any)
-	if s.multi_mode or string.find(s.query.text, "%S") or not item then return end
-	if type(index) ~= "number" or index % 1 ~= 0 or index < 0 or index >= #s.bots then return end
-	local from = nil
-	for i, meta in s.bots do
-		if is_field(item, "botw:" .. meta.name) then
+local function drag_order(items: { any }, item: string?, index: any): ({ any }?, number?, number?)
+	if not item or type(index) ~= "number" or index % 1 ~= 0 or index < 0 or index >= #items then return nil end
+	local from
+	for i, member in items do
+		if is_field(item, "botw:" .. (member.key or member.name)) then
 			from = i
 			break
 		end
 	end
 	local dest = index + 1
-	if not from or from == dest then return end
-	local order = table.create(#s.bots)
-	for i, meta in s.bots do
-		order[i] = meta.name
+	if not from or from == dest then return nil end
+	local ordered = table.clone(items)
+	table.insert(ordered, dest, table.remove(ordered, from))
+	return ordered, from, dest
+end
+
+local function move_bot(s: any, item: string?, index: any)
+	if s.multi_mode then return end
+	local cloud = s.page == "feishu"
+	local items = if cloud then s.feishu.members else s.bots
+	local q = if cloud then s.feishu.filter else s.query
+	if string.find(q.text, "%S") then return end
+	local ordered = drag_order(items, item, index)
+	if not ordered then return end
+	local order = table.create(#ordered)
+	for i, member in ordered do
+		order[i] = if cloud then member.open_id else member.name
 	end
-	table.insert(order, dest, table.remove(order, from))
+	if cloud then
+		feishu.request(s, { op = "reorder", order = tern.json.array(order) }, function(output)
+			if output.status ~= "ready" then s.cx:toast("error", "无法保存顺序", output.message) end
+		end)
+		return
+	end
 	local ok, err = pcall(tern.kv.set, keys.BOT_ORDER, tern.json.array(order))
 	if not ok then
 		s.cx:toast("error", "无法保存 Bot 顺序", tostring(err))
 		return
 	end
-	table.insert(s.bots, dest, table.remove(s.bots, from))
+	s.bots = ordered
 end
 
 local function reload_bots(s: any, periodic: boolean?): boolean
@@ -716,34 +908,47 @@ local function selected_bot(s: any): bots.BotMeta?
 	return nil
 end
 
-local function filtered_bots(s: any): { bots.BotMeta }
-	local q = string.lower(string.gsub(s.query.text, "^%s*(.-)%s*$", "%1"))
-	if q == "" then return s.bots end
-	local out: { bots.BotMeta } = {}
-	for _, m in s.bots do
-		if string.find(string.lower(m.name), q, 1, true) or string.find(string.lower(m.about), q, 1, true) then
-			table.insert(out, m)
+local function filter_members(items: { any }, query: string): { any }
+	local q = string.lower((string.gsub(query, "^%s*(.-)%s*$", "%1")))
+	if q == "" then return items end
+	local out = {}
+	for _, member in items do
+		for _, value in { member.name, member.about, member.remote_name, member.key and member.role } do
+			if value and string.find(string.lower(value), q, 1, true) then
+				table.insert(out, member)
+				break
+			end
 		end
 	end
 	return out
 end
 
-local function dispatch_window(s: any, payload: { [string]: any }, window_key: string?)
+local function member_query(s: any): tf.Field return if s.page == "feishu" then s.feishu.filter else s.query end
+
+local function dispatch_window(s: any, payload: { [string]: any }, window_key: string?): boolean
 	local nonce = tostring(os.time()) .. "-" .. bots.new_session_id()
 	payload.window = window_key
 	local ok, encoded = pcall(tern.json.encode, payload)
 	if not ok or type(encoded) ~= "string" then
 		s.cx:toast("error", "Bots", "Failed to encode action")
-		return
+		return false
 	end
 	local saved, err = pcall(tern.kv.set, keys.LAUNCH_PREFIX .. nonce, encoded)
 	if not saved then
 		s.cx:toast("error", "Bots", "Failed to queue action: " .. tostring(err))
-		return
+		return false
 	end
 	-- Without an explicit key Tern routes a synchronous key/action handler
 	-- back to its originating window; the block's latest view may be elsewhere.
-	s.cx:open("tern-bots://action?n=" .. nonce, if window_key then { window = window_key } else nil)
+	local opened, problem = pcall(function()
+		s.cx:open("tern-bots://action?n=" .. nonce, if window_key then { window = window_key } else nil)
+		return true
+	end)
+	if not opened then
+		pcall(tern.kv.set, keys.LAUNCH_PREFIX .. nonce, nil)
+		s.cx:toast("error", "Bots", tostring(problem))
+	end
+	return opened
 end
 
 local function set_focus(s: any, field_id: string?)
@@ -780,6 +985,13 @@ end
 
 local function has_unsaved_changes(d: any): boolean
 	if not d then return false end
+	if d.kind == "feishu-profile" then
+		return d.image ~= nil
+			or d.reset_avatar == true
+			or d.fields["feishu-alias"].text ~= d.member.alias
+			or d.fields["feishu-role"].text ~= d.member.role
+			or d.fields["feishu-note"].text ~= d.member.note
+	end
 	if d.kind == "new" then
 		return new_template_changed(d) or d.name.text ~= ""
 	elseif d.kind == "soul" then
@@ -1124,7 +1336,7 @@ end
 
 local function effective_multi_dispatch(s: any): string
 	local lead = find_lead_bot(s)
-	if lead and s.multi_dispatch ~= "broadcast" then return "squad" end
+	if lead and s.multi_dispatch ~= "broadcast" and not next(s.feishu.selected) then return "squad" end
 	return "broadcast"
 end
 
@@ -1136,9 +1348,297 @@ local function collect_multi_targets(s: any, exclude_name: string?): { string }
 	return out
 end
 
-local function send_quick_ask(s: any, bot_name: string, window_key: string?)
+local function feishu_error(s: any, title: string, output: any)
+	s.cx:toast("error", title, output.message or "请刷新飞书名册后重试。")
+end
+
+local function feishu_layout(s: any, member: any, action: string, window_key: string?)
+	feishu.request(s, { op = "open", target = feishu.target(member) }, function(output)
+		if output.status ~= "ready" then
+			feishu_error(s, "飞书单聊", output)
+			return
+		end
+		-- Only the block's host can look up live panes outside this window.
+		local tracked = tern.kv.get(keys.FEISHU_PANES)
+		local candidate = if type(tracked) == "table" then tracked[output.session] else nil
+		local live_pane: number? = nil
+		if type(candidate) == "number" then
+			for _, pane in tern.pane.list() do
+				if pane.pane == candidate and pane.exited == nil then
+					live_pane = candidate
+					break
+				end
+			end
+		end
+		dispatch_window(s, {
+			op = "feishu_open",
+			session = output.session,
+			name = member.name,
+			action = action,
+			live_pane = live_pane,
+		}, window_key or s.window)
+	end)
+end
+
+local function add_dialog(s: any)
+	if not s.feishu.account then
+		feishu_error(s, "添加飞书成员", s.feishu)
+		feishu.refresh(s)
+		return
+	end
+	s.dialog = { kind = "feishu-add", query = tf.new(""), results = {} }
+	set_focus(s, "feishu-find")
+end
+
+local function find_feishu(s: any, d: any)
+	local query = string.gsub(d.query.text, "^%s*(.-)%s*$", "%1")
+	if query == "" or (utf8.len(query) or 51) > 50 then
+		d.error = "请输入 1–50 个字符的飞书搜索词。"
+		return
+	end
+	d.busy, d.error, d.results = true, nil, {}
+	local revision = {}
+	d.search = revision
+	feishu.request(s, { op = "search", query = query }, function(output)
+		if s.dialog ~= d or d.search ~= revision then return end
+		d.busy, d.searched = false, true
+		d.error, d.more = output.message, output.has_more
+		d.results = output.agents or {}
+	end)
+end
+
+local function fetch_feishu_history(s: any, d: any)
+	if d.busy then return end
+	d.busy = true
+	feishu.request(s, { op = "history", target = d.target, cursor = d.cursor }, function(output)
+		if s.dialog ~= d then return end
+		d.busy = false
+		d.error = output.message
+		if output.status ~= "ready" then return end
+		local old_cursor = d.cursor
+		d.cursor = if output.cursor ~= "" and output.cursor ~= old_cursor then output.cursor else nil
+		local messages = output.history
+		for i = #messages, 1, -1 do
+			local item = messages[i]
+			if not d.seen[item.id] then
+				table.insert(d.messages, item)
+				d.seen[item.id] = true
+			end
+		end
+	end)
+end
+
+local function feishu_member_event(s: any, act: string, key: string, window_key: string?): boolean
+	local f = s.feishu
+	local member = f.by_key[key]
+	if not member then return false end
+	if act == "feishu-select" then
+		f.sel = key
+		f.expanded = if f.expanded == key then nil else key
+		set_focus(s, nil)
+	elseif act == "feishu-multi" and s.multi_mode then
+		f.selected[key] = if f.selected[key] then nil else feishu.target(member)
+	elseif act == "feishu-profile" then
+		s.dialog = {
+			kind = "feishu-profile",
+			member = member,
+			fields = {
+				["feishu-alias"] = tf.new(member.alias),
+				["feishu-role"] = tf.new(member.role),
+				["feishu-note"] = tf.new(member.note),
+			},
+			icon = member.icon or "",
+		}
+		set_focus(s, "feishu-alias")
+	elseif act == "feishu-remove" then
+		local account = f.account
+		confirm_action(
+			s,
+			"从 Bots 移除飞书成员",
+			member.name
+				.. " · "
+				.. member.open_id
+				.. "\n当前飞书账号 "
+				.. f.identity
+				.. "\n飞书单聊及消息记录会保留。",
+			"移除",
+			function()
+				if f.account ~= account then return end
+				feishu.request(s, { op = "remove", target = feishu.target(member) }, function(output)
+					if output.status ~= "ready" then feishu_error(s, "移除失败", output) end
+				end)
+			end
+		)
+	elseif act == "feishu-history" then
+		local d = { kind = "feishu-history", member = member, target = feishu.target(member), messages = {}, seen = {} }
+		s.dialog = d
+		fetch_feishu_history(s, d)
+	elseif
+		act == "feishu-open"
+		or act == "feishu-split"
+		or act == "feishu-park"
+		or act == "feishu-restore"
+		or act == "feishu-close"
+	then
+		feishu_layout(s, member, string.sub(act, #"feishu-" + 1), window_key)
+	else
+		return false
+	end
+	return true
+end
+
+local DELIVERY_LABELS: { [string]: string } = {
+	replied = "成功 · 已收到回复",
+	unsent = "未发送",
+	no_reply = "已发送 · 未收到回复",
+	unknown = "发送结果待确认",
+	pending = "等待结果",
+}
+
+local function mixed_send(s: any, text: string, window_key: string?)
+	local previous = s.dispatch_result
+	if previous then
+		for _, row in previous.rows do
+			if row.status == "pending" then
+				s.dialog = { kind = "feishu-results", result = previous }
+				return
+			end
+		end
+	end
+	local f = s.feishu
+	local cloud = feishu.selected(s)
+	if #cloud == 0 then return end
+	local account, identity = f.account, f.identity
+	local targets, local_names, results, lines = {}, {}, {}, {}
+	for _, member in cloud do
+		local label = member.name .. (if member.alias ~= "" then "（" .. member.remote_name .. "）" else "")
+		table.insert(targets, feishu.target(member))
+		table.insert(results, { source = "飞书", name = label, status = "pending" })
+		table.insert(
+			lines,
+			"飞书 · "
+				.. label
+				.. " · "
+				.. member.open_id
+				.. (if member.chat_id == "" then "（未绑定单聊，未发送）" else "")
+		)
+	end
+	for _, name in collect_multi_targets(s) do
+		table.insert(local_names, name)
+		table.insert(results, { source = "团队", name = name, status = "pending" })
+		table.insert(lines, "团队 · " .. name)
+	end
+	local preview = { op = "preview", targets = tern.json.array(targets) }
+	local checking = { kind = "feishu-check" }
+	s.dialog = checking
+	feishu.request(s, preview, function(output)
+		if s.dialog ~= checking then return end
+		s.dialog = nil
+		if output.status ~= "ready" then
+			feishu_error(s, "无法确认派单", output)
+			return
+		end
+		identity = output.identity
+		confirm_action(
+			s,
+			"确认直接派单",
+			"飞书发送身份（当前用户） "
+				.. identity
+				.. "\n"
+				.. table.concat(lines, "\n")
+				.. "\n\n消息内容\n"
+				.. text,
+			"确认发送",
+			function()
+				local result =
+					{ id = bots.new_session_id(), account = account, rows = results, by_local = {}, by_cloud = {} }
+				for i, name in local_names do
+					result.by_local[name] = results[#targets + i]
+				end
+				for i, member in cloud do
+					result.by_cloud[member.key] = results[i]
+				end
+				s.dispatch_result = result
+				s.dialog = { kind = "feishu-results", result = result }
+				local function mark_unsent(message: string?)
+					for _, row in results do
+						row.status, row.message = "unsent", message
+					end
+				end
+				if f.account ~= account then
+					mark_unsent("飞书账号已切换。请重新选择成员。")
+					return
+				end
+				-- Revalidate the whole selection before starting the team path. Each
+				-- cloud turn also checks its binding and identity under the chat lock.
+				feishu.request(s, preview, function(checked)
+					if checked.status ~= "ready" then
+						mark_unsent(checked.message)
+						return
+					end
+					tf.set(s.ask, "")
+					s.multi, f.selected, s.multi_mode = {}, {}, false
+					if #local_names > 0 then
+						local queued = dispatch_window(
+							s,
+							{ op = "mixed_team", panel = s.cx.pane, id = result.id, bots = local_names, prompt = text },
+							window_key or s.window
+						)
+						if not queued then
+							for _, row in result.by_local do
+								row.status, row.message = "unsent", "Tern 无法投递团队请求。"
+							end
+						end
+					end
+					result.sending = true
+					feishu.run(
+						s,
+						{ op = "dispatch", account = account, targets = preview.targets, text = text },
+						function(sent)
+							result.sending = false
+							local invalid = sent.status == "account_changed" or sent.status == "signed_out"
+							for i = 1, #targets do
+								local row = results[i]
+								local delivery = sent.deliveries and sent.deliveries[i]
+								row.status = if delivery
+									then delivery.delivery
+									elseif sent.status == "bridge_error" then "unknown"
+									else "unsent"
+								row.message = if delivery then delivery.message else sent.message
+								row.reply = if delivery then delivery.reply else nil
+								if
+									delivery
+									and (delivery.status == "account_changed" or delivery.status == "signed_out")
+								then
+									invalid = true
+								end
+							end
+							if invalid then feishu.refresh(s) end
+						end,
+						20000 + 215000 * math.ceil(#targets / 4)
+					)
+				end)
+			end
+		)
+	end)
+end
+
+local function send_quick_ask(s: any, bot_name: string?, window_key: string?)
 	local text = string.gsub(s.ask.text, "^%s*(.-)%s*$", "%1")
 	if text == "" then return end
+	if s.multi_mode and s.feishu.selection_stale then
+		s.cx:toast(
+			"error",
+			"飞书选择已失效",
+			"账号或绑定已变化，请清空选择后重新选择成员。"
+		)
+		return
+	end
+	if next(s.feishu.selected) then
+		mixed_send(s, text, window_key or s.window)
+		return
+	end
+	if not bot_name then return end
 
 	local lead = find_lead_bot(s)
 	local mode = effective_multi_dispatch(s)
@@ -1200,17 +1700,275 @@ local function send_quick_ask(s: any, bot_name: string, window_key: string?)
 end
 
 local function move_selection(s: any, delta: number)
-	local list = filtered_bots(s)
+	local cloud = s.page == "feishu"
+	local source = if cloud then s.feishu else s
+	local items = if cloud then source.members else s.bots
+	local list = filter_members(items, member_query(s).text)
 	if #list == 0 then return end
-	local idx = 1
-	for i, m in list do
-		if m.name == s.sel then
-			idx = i
+	local at = if cloud then 0 else 1
+	for i, member in list do
+		if (member.key or member.name) == source.sel then
+			at = i
 			break
 		end
 	end
-	local next_idx = math.max(1, math.min(#list, idx + delta))
-	s.sel = list[next_idx].name
+	local member = list[math.clamp(at + delta, 1, #list)]
+	source.sel = member.key or member.name
+	if cloud then source.expanded = source.sel end
+end
+
+local function open_selected(s: any)
+	if s.page == "feishu" then
+		local member = s.feishu.by_key[s.feishu.sel]
+		if member then feishu_layout(s, member, "open", s.window) end
+	elseif s.sel then
+		local le = best_live_entry(s.live[s.sel])
+		if le and le.state ~= "exited" then
+			dispatch_window(s, { op = "focus_pane", pane = le.pane }, nil)
+		else
+			dispatch_window(s, { op = "chat", bot = s.sel }, nil)
+		end
+	end
+end
+
+local function feishu_layer(s: any, d: any): any?
+	local title, button, body = "", nil, {}
+	local function input(key: string, field: tf.Field, placeholder: string)
+		return ui.node("input", { key = key, text = field.text, cursor = tf.utf16(field), placeholder = placeholder })
+	end
+	local function label(value: string) return ui.el("div", { class = "tb-note tb-wrap", text = value }) end
+	local function status(value: string) table.insert(body, label(value)) end
+	local function scroll(rows: { any })
+		table.insert(
+			body,
+			ui.node("scroll", { key = "contents", role = "tern-bots.feishu-dialog", gap = "none" }, rows)
+		)
+	end
+	if d.error then table.insert(body, ui.el("div", { class = "tb-err", text = d.error })) end
+	if d.kind == "feishu-add" then
+		title = "添加飞书成员"
+		status("当前飞书账号 " .. s.feishu.identity)
+		table.insert(
+			body,
+			ui.el("div", { key = "find", class = "tb-ask-row" }, {
+				input("feishu-find", d.query, "按关键词搜索智能体…"),
+				btn("搜索", "feishu-find", { size = "sm", icon = "search", disabled = d.busy }),
+			})
+		)
+		if d.busy then
+			status("正在搜索…")
+		elseif d.searched and #d.results == 0 and not d.error then
+			status("没有匹配的智能体。")
+		end
+		local rows = {}
+		for _, agent in d.results do
+			local key = "feishu:" .. s.feishu.account .. ":" .. agent.open_id
+			local member = s.feishu.by_key[key]
+			local updating = member and agent.chat_id ~= "" and member.chat_id ~= agent.chat_id
+			table.insert(
+				rows,
+				ui.el("div", { key = agent.open_id, class = "tb-tree-row tb-add-result" }, {
+					avatar_node(s, { name = agent.name, seed = key, key = key }, "sm"),
+					ui.el("div", { class = "tb-row-info" }, {
+						ui.el("span", { class = "tb-row-name", text = agent.name }),
+						ui.el("span", {
+							class = "tb-row-sub",
+							text = agent.open_id
+								.. (if agent.chat_id == "" then " · 未绑定单聊" else " · 已有单聊"),
+						}),
+					}),
+					btn(
+						if updating then "更新单聊" elseif member then "已添加" else "添加",
+						"feishu-add=" .. agent.open_id,
+						{ size = "sm", disabled = d.saving or (member ~= nil and not updating) }
+					),
+				})
+			)
+		end
+		if #rows > 0 then scroll(rows) end
+		if d.more then status("只显示首批匹配结果，可缩小关键词。") end
+	elseif d.kind == "feishu-profile" then
+		title = "编辑 Tern 资料"
+		status(d.member.remote_name .. " · " .. d.member.open_id)
+		status("当前飞书账号 " .. s.feishu.identity)
+		local chips: { any } = {
+			btn("首字", "feishu-icon=initial", {
+				size = "sm",
+				variant = if d.icon == ""
+						and not d.image
+						and (d.reset_avatar or not d.member.avatar_file)
+					then "on"
+					else "ghost",
+			}),
+		}
+		for _, icon in avatars.ICON_CHOICES do
+			table.insert(
+				chips,
+				btn("", "feishu-icon=" .. icon, {
+					size = "sm",
+					variant = if d.icon == icon then "on" else "ghost",
+					icon = icon,
+					title = icon,
+					key = icon,
+				})
+			)
+		end
+		table.insert(
+			body,
+			ui.el("div", { class = "tb-av-preview" }, {
+				avatar_node(
+					s,
+					if d.reset_avatar then { name = d.member.name, seed = d.member.key, icon = d.icon } else d.member,
+					"lg"
+				),
+				btn(
+					if d.image then "已选本地图片" else "选本地图片…",
+					"feishu-image",
+					{ size = "sm", icon = "folder" }
+				),
+			})
+		)
+		table.insert(body, ui.el("div", { class = "tb-icon-grid" }, chips))
+		for _, spec in { { "feishu-alias", "别名" }, { "feishu-role", "角色标签" }, { "feishu-note", "备注" } } do
+			table.insert(
+				body,
+				ui.el("div", { key = spec[1] .. "-field", class = "tb-field" }, {
+					ui.el("span", { class = "tb-label", text = spec[2] }),
+					input(spec[1], d.fields[spec[1]], spec[2]),
+				})
+			)
+		end
+		button = btn("保存", "feishu-save", { variant = "primary", disabled = d.saving })
+	elseif d.kind == "feishu-history" then
+		title = "飞书单聊历史"
+		status(d.member.name .. " · 按近期在前显示当前账号可读的文本消息。")
+		local rows = {}
+		for _, item in d.messages do
+			local author = if item.role == "user" then "我" else d.member.name
+			local at = if item.time > 0 then " · " .. os.date("%Y-%m-%d %H:%M", math.floor(item.time / 1000)) else ""
+			table.insert(
+				rows,
+				ui.el("div", { key = item.id, class = "tb-feishu-message" }, {
+					label(author .. at),
+					ui.el("div", { class = "tb-wrap", text = item.text }),
+				})
+			)
+		end
+		if #rows > 0 then scroll(rows) end
+		if d.busy then
+			status("正在读取…")
+		elseif #rows == 0 and not d.error then
+			status("本页暂无可显示的消息。")
+		end
+		if d.cursor then
+			button = btn("加载更早", "feishu-history-next", { disabled = d.busy })
+		elseif d.error then
+			button = btn("重试读取", "feishu-history-next", { disabled = d.busy })
+		end
+	elseif d.kind == "feishu-check" then
+		title = "核对飞书账号和派单目标"
+		status("正在读取当前账号与所选单聊绑定。")
+	elseif d.kind == "feishu-results" then
+		title = "直接派单结果"
+		local result = d.result
+		local rows = {}
+		for _, row in result.rows do
+			local hidden = row.source == "飞书" and s.feishu.account ~= result.account
+			local details = if hidden
+				then {
+					label("飞书 · " .. DELIVERY_LABELS[row.status]),
+					label(
+						if row.status == "unsent"
+							then row.message or "未发送。"
+							else "切回派单账号可查看该成员的结果。"
+					),
+				}
+				else {
+					ui.el("div", { class = "tb-label", text = row.source .. " · " .. row.name }),
+					label(DELIVERY_LABELS[row.status]),
+				}
+			if not hidden then
+				if row.message then table.insert(details, label(row.message)) end
+				if row.reply then table.insert(details, ui.el("div", { class = "tb-wrap", text = row.reply })) end
+			end
+			table.insert(rows, ui.el("div", { class = "tb-feishu-message" }, details))
+		end
+		scroll(rows)
+	else
+		return nil
+	end
+	table.insert(
+		body,
+		ui.el("div", { key = "foot", class = "tb-foot" }, {
+			ui.el("div", { class = "tb-grow" }),
+			btn(if d.kind == "feishu-check" then "取消" else "关闭", "dlg-close"),
+			button,
+		})
+	)
+	table.insert(
+		body,
+		btn("", "dlg-close", { key = "end", size = "sm", variant = "ghost", icon = "x", title = "关闭" })
+	)
+	return ui.col({
+		ui.node("overlay", {
+			key = "dlg",
+			head = title,
+			icon = "user",
+			size = "md",
+			modal = true,
+			["end"] = "layer.dlg.end",
+			foot = "layer.dlg.foot",
+		}, body),
+	})
+end
+
+local function feishu_dialog_event(s: any, d: any, act: string, val: string?): boolean
+	if act == "feishu-find" and d.kind == "feishu-add" then
+		find_feishu(s, d)
+	elseif act == "feishu-add" and d.kind == "feishu-add" and not d.saving then
+		for _, agent in d.results do
+			if agent.open_id == val then
+				d.saving = true
+				feishu.request(s, { op = "favorite", agent = agent, add = true }, function(output)
+					if s.dialog ~= d then return end
+					d.saving, d.error = false, output.message
+				end)
+				break
+			end
+		end
+	elseif act == "feishu-history-next" and d.kind == "feishu-history" then
+		fetch_feishu_history(s, d)
+	elseif act == "feishu-icon" and d.kind == "feishu-profile" and not d.saving and val then
+		d.icon, d.image, d.reset_avatar = if val == "initial" then "" else val, nil, true
+	elseif act == "feishu-image" and d.kind == "feishu-profile" and not d.saving then
+		avatars.pick_image_macos(function(path, err)
+			if s.dialog ~= d then return end
+			d.error = err
+			if path then
+				d.image, d.icon = path, ""
+			end
+			s.cx:render()
+		end)
+	elseif act == "feishu-save" and d.kind == "feishu-profile" and not d.saving then
+		d.saving = true
+		feishu.request(s, {
+			op = "edit",
+			target = feishu.target(d.member),
+			icon = d.icon,
+			alias = d.fields["feishu-alias"].text,
+			role = d.fields["feishu-role"].text,
+			note = d.fields["feishu-note"].text,
+			image = d.image,
+			reset_avatar = d.reset_avatar,
+		}, function(output)
+			if s.dialog ~= d then return end
+			d.saving, d.error = false, output.message
+			if output.status == "ready" then close_dialog(s) end
+		end)
+	else
+		return false
+	end
+	return true
 end
 
 local function build_layer(s: any): any?
@@ -1226,7 +1984,9 @@ local function build_layer(s: any): any?
 				["end"] = "layer.confirm.end",
 				foot = "layer.confirm.foot",
 			}, {
-				ui.el("div", { class = "tb-note", text = c.detail }),
+				ui.node("scroll", { key = "detail", role = "tern-bots.confirm", gap = "none" }, {
+					ui.el("div", { class = "tb-note tb-wrap", text = c.detail }),
+				}),
 				ui.el("div", { key = "foot", class = "tb-foot" }, {
 					ui.el("div", { class = "tb-grow" }),
 					btn("取消", "confirm-cancel"),
@@ -1243,6 +2003,7 @@ local function build_layer(s: any): any?
 
 	local d = s.dialog
 	if not d then return nil end
+	if string.sub(d.kind, 1, 7) == "feishu-" then return feishu_layer(s, d) end
 
 	if d.kind == "new" then
 		local chips: { any } = {}
@@ -1824,6 +2585,21 @@ local function build_layer(s: any): any?
 	return nil
 end
 
+local function page_tabs(s: any): any
+	return ui.el("div", { key = "pages", class = "tb-page-tabs" }, {
+		btn(
+			"团队 " .. tostring(#s.bots),
+			"open-team-tab",
+			{ size = "sm", variant = if s.page == "team" then "on" else "ghost" }
+		),
+		btn(
+			"飞书 " .. tostring(#s.feishu.members),
+			"open-feishu-tab",
+			{ size = "sm", variant = if s.page == "feishu" then "on" else "ghost" }
+		),
+	})
+end
+
 local panel: BlockDef<any> = {
 	features = { "edit" },
 
@@ -1834,6 +2610,7 @@ local panel: BlockDef<any> = {
 			bots = {},
 			live = {},
 			window_nav = {},
+			feishu_panes = {},
 			nav_collapsed = {},
 			focused_cwd = nil,
 			focused_pane = nil,
@@ -1846,6 +2623,8 @@ local panel: BlockDef<any> = {
 			multi_dispatch = "squad",
 			multi = {},
 			query = tf.new(""),
+			page = if type(saved) == "table" and saved.source == "feishu" then "feishu" else "team",
+			feishu = feishu.new(),
 			ask = tf.new(""),
 			window = args[1] or "",
 			discover_after = 0,
@@ -1854,12 +2633,14 @@ local panel: BlockDef<any> = {
 		}
 		refresh_window(s, nil)
 		reload_bots(s)
+		feishu.refresh(s)
 		local function tick()
 			tern.timer(2500, function()
 				if not s.alive or not pane_alive(s.cx.pane) then
 					s.alive = false
 					return
 				end
+				if not s.confirm then feishu.tick(s) end
 				if not s.dialog and not s.confirm then
 					local changed = refresh_window(s, nil)
 					if tern.now() >= s.bots_due then changed = reload_bots(s, true) or changed end
@@ -1882,34 +2663,46 @@ local panel: BlockDef<any> = {
 		return s
 	end,
 
-	save = function(s) return { sel = s.sel } end,
+	save = function(s) return { sel = s.sel, source = s.page } end,
 
 	resize = function(s, cols, _rows, _cx) s.cols = cols end,
 
 	title = function(s) return "Bots (" .. tostring(#s.bots) .. ")" end,
 
 	view = function(s, _cx)
+		local tabs = page_tabs(s)
+		local cloud = s.page == "feishu"
+		local items = if cloud then s.feishu.members else s.bots
+		local q = member_query(s)
+		local source = if cloud then s.feishu else s
 		local narrow = (s.cols or 40) < 36
-		local list = filtered_bots(s)
+		local list = filter_members(items, q.text)
 
-		local multi_count = 0
+		local multi_count = #feishu.selected(s)
 		for _, on in s.multi do
 			if on then
 				multi_count += 1
 			end
+		end
+		local more: { any } = {}
+		if not cloud then
+			table.insert(more, { id = "stop-all", label = "全部中断 (Ctrl-C)", icon = "stop" })
+			table.insert(more, { id = "clear-exited", label = "清理已退出会话", icon = "trash" })
+		end
+		if s.dispatch_result then
+			table.insert(more, { id = "feishu-results", label = "查看最近派单结果", icon = "doc" })
 		end
 
 		local header = ui.el("div", { key = "nav", class = "tb-nav" }, {
 			ui.el("div", { class = "tb-heading" }, {
 				ui.node("icon", { name = "sparkle" }),
 				ui.el("span", { class = "tb-title", text = "Bots" }),
-				ui.el("span", { class = "tb-count", text = tostring(#s.bots) }),
 			}),
 			btn("", "toggle-search", {
-				variant = if s.search_open then "on" else "ghost",
+				variant = if source.search_open then "on" else "ghost",
 				size = "sm",
 				icon = "search",
-				title = "搜索 Bot (/)",
+				title = if cloud then "筛选飞书成员 (/)" else "搜索 Bot (/)",
 			}),
 			btn(
 				if narrow and multi_count == 0 then "" elseif multi_count > 0 then tostring(multi_count) else "",
@@ -1922,27 +2715,31 @@ local panel: BlockDef<any> = {
 				}
 			),
 			btn("", "refresh", { variant = "ghost", size = "sm", icon = "redo", title = "刷新" }),
-			btn("", "new", { variant = "ghost", size = "sm", icon = "plus", title = "新建 Bot" }),
-			btn("", nil, {
+			btn("", "new", {
 				variant = "ghost",
 				size = "sm",
-				icon = "sliders",
-				title = "批量操作与更多",
-				menu = {
-					{ id = "stop-all", label = "全部中断 (Ctrl-C)", icon = "stop" },
-					{ id = "clear-exited", label = "清理已退出会话", icon = "trash" },
-				},
+				icon = "plus",
+				title = if cloud then "添加飞书成员" else "新建 Bot",
 			}),
+			if #more > 0
+				then btn("", nil, {
+					variant = "ghost",
+					size = "sm",
+					icon = "sliders",
+					title = "批量操作与更多",
+					menu = more,
+				})
+				else nil,
 		})
 
 		local search_box: any? = nil
-		if s.search_open or s.query.text ~= "" then
+		if source.search_open or q.text ~= "" or s.focus == SEARCH_FIELD then
 			search_box = ui.node("input", {
 				key = "search",
 				icon = "search",
-				text = s.query.text,
-				cursor = tf.utf16(s.query),
-				placeholder = "搜索 Bot…",
+				text = q.text,
+				cursor = tf.utf16(q),
+				placeholder = if cloud then "筛选飞书成员…" else "搜索 Bot…",
 				clearable = true,
 			})
 		end
@@ -1950,7 +2747,7 @@ local panel: BlockDef<any> = {
 		local fail_banner: any? = nil
 		local fail = s.last_failure
 		local watcher = if bots.is_recent_failure(fail) then s.watcher else nil
-		if watcher then
+		if watcher and not cloud then
 			fail_banner = ui.el("div", { key = "failbar", class = "tb-fail-bar" }, {
 				ui.node("icon", { name = "warn" }),
 				ui.el("span", {
@@ -1967,7 +2764,27 @@ local panel: BlockDef<any> = {
 		end
 
 		local rows: { any } = {}
-		if #list == 0 then
+		if cloud then
+			for _, member in list do
+				table.insert(rows, feishu_row(s, member))
+			end
+			if #rows == 0 then
+				table.insert(
+					rows,
+					ui.el("div", { key = "empty", class = "tb-empty" }, {
+						ui.el("span", {
+							class = "tb-empty-title",
+							text = if s.feishu.account
+								then (if #items == 0 then "还没有飞书成员" else "没有匹配的飞书成员")
+								else s.feishu.message or "正在读取飞书账号…",
+						}),
+						if s.feishu.account and #items == 0
+							then btn("添加飞书成员", "new", { variant = "primary", size = "sm", icon = "plus" })
+							else nil,
+					})
+				)
+			end
+		elseif #list == 0 then
 			table.insert(
 				rows,
 				ui.el("div", { key = "empty", class = "tb-empty" }, {
@@ -2135,25 +2952,7 @@ local panel: BlockDef<any> = {
 				elseif not is_lead and m.role then
 					meta_tag = ui.el("span", { class = "tb-row-age", text = m.role })
 				end
-				local row_kids: { any } = {}
-				if s.multi_mode then
-					local lead_locked = squad_dispatch_active and m.name == (lead_bot_ref :: bots.BotMeta).name
-					if lead_locked then
-						table.insert(row_kids, ui.el("span", { class = "tb-lead-check", text = "队" }))
-					else
-						table.insert(
-							row_kids,
-							ui.el("span", {
-								class = "tb-check" .. (if is_checked then " on" else ""),
-								text = if is_checked then "✓" else "",
-							})
-						)
-					end
-				end
-				table.insert(row_kids, render_avatar_wrap(s, m, live_entry, docked_in_stack[m.name] == true))
-				local top_kids: { any } = {
-					ui.el("span", { class = "tb-row-name", text = m.name }),
-				}
+				local top_kids: { any } = {}
 				if is_lead then table.insert(top_kids, ui.el("span", { class = "tb-lead-badge", text = "统筹" })) end
 				if git_info and type(git_info.branch) == "string" and git_info.branch ~= "" then
 					table.insert(
@@ -2184,81 +2983,55 @@ local panel: BlockDef<any> = {
 					end
 				end
 				if meta_tag then table.insert(top_kids, meta_tag) end
-				table.insert(
-					row_kids,
-					ui.el("div", { class = "tb-row-info" }, {
-						ui.el("div", { class = "tb-row-top" }, top_kids),
-						ui.el("span", { class = sub_cls, text = sub }),
-					})
-				)
-				if not s.multi_mode then
-					table.insert(
-						row_kids,
-						ui.el("button", {
-							key = "fold:" .. m.name,
-							class = "tb-fold-btn",
-							title = if is_exp then "收起" else "展开会话",
-							actions = { click = "toggle-bot=" .. m.name },
-						}, {
-							ui.el("span", { text = if is_exp then "▾" else "▸" }),
-						})
-					)
+				local active = false
+				for _, entry in entries do
+					if is_exp and entry.pane == s.focused_pane then active = true end
 				end
-				local has_active_sess = false
-				if is_exp and s.focused_pane ~= nil then
-					for _, le in entries do
-						if le.pane == s.focused_pane then
-							has_active_sess = true
-							break
-						end
-					end
-				end
-				local row_sel = is_sel and not has_active_sess
-				local st_now = if live_entry then live_entry.state else nil
-				local row_cls = "tb-row"
-					.. (if is_lead then " lead" else "")
-					.. (if row_sel then " sel" else "")
-					.. (if st_now == "working"
-						then " running"
-						elseif st_now == "waiting_input" then " waiting"
-						elseif st_now == "exited" then " exited"
-						else "")
-					.. (if from_bot then " dispatched" else "")
-				local row_node = ui.el("div", {
-					key = "bot:" .. m.name,
-					class = row_cls,
-					title = m.about,
-					actions = {
-						click = if s.multi_mode
-							then (if squad_dispatch_active and m.name == (lead_bot_ref :: bots.BotMeta).name
-								then "select=" .. m.name
-								else "multi-tog=" .. m.name)
-							elseif st_now == "waiting_input" and live_entry then "focus-pane=" .. tostring(
-								live_entry.pane
-							)
-							else "select=" .. m.name,
-						menu = bot_actions(m, live_entry),
-					},
-				}, row_kids)
-
-				local wrap_kids: { any } = { row_node }
-				if is_exp then
-					local here = s.focused_cwd ~= nil and s.focused_cwd ~= bots.dir(m.name)
-					table.insert(wrap_kids, render_bot_tree(s, m, entries, titles, here))
-				end
+				local here = s.focused_cwd ~= nil and s.focused_cwd ~= bots.dir(m.name)
+				local lead_locked = squad_dispatch_active and m.name == (lead_bot_ref :: bots.BotMeta).name
 				table.insert(
 					rows,
-					ui.el("div", {
-						key = "botw:" .. m.name,
-						class = "tb-bot" .. (if is_lead then " lead" else "") .. (if is_sel then " sel" else ""),
-					}, wrap_kids)
+					render_member(s, m, {
+						selected = is_sel,
+						expanded = is_exp,
+						active = active,
+						checked = is_checked,
+						locked = lead_locked,
+						lead = is_lead,
+						live = live_entry,
+						docked = docked_in_stack[m.name] == true,
+						dispatched = from_bot,
+						tags = top_kids,
+						sub = sub,
+						sub_class = sub_cls,
+						fold = "toggle-bot=" .. m.name,
+						click = if s.multi_mode and not lead_locked
+							then "multi-tog=" .. m.name
+							elseif
+								not s.multi_mode
+								and st_now_for_sub == "waiting_input"
+								and live_entry
+							then "focus-pane=" .. tostring(live_entry.pane)
+							else "select=" .. m.name,
+						menu = bot_actions(m, live_entry),
+						tree = if is_exp then render_bot_tree(s, m, entries, titles, here) else nil,
+					})
 				)
 			end
 		end
 
-		local main_kids: { any } = { header }
+		local main_kids: { any } = { tabs, header }
 		if search_box then table.insert(main_kids, search_box) end
 		if fail_banner then table.insert(main_kids, fail_banner) end
+		if cloud and s.feishu.identity then
+			table.insert(
+				main_kids,
+				ui.el(
+					"div",
+					{ key = "identity", class = "tb-account", title = s.feishu.identity, text = s.feishu.identity }
+				)
+			)
+		end
 		table.insert(
 			main_kids,
 			ui.node("scroll", {
@@ -2266,7 +3039,7 @@ local panel: BlockDef<any> = {
 				role = "tern-bots.rows",
 				transition = "layout",
 				transitionMs = 950,
-				drag = if list == s.bots and not s.multi_mode and #list > 1 then "reorder-bot" else nil,
+				drag = if list == items and #list > 1 and not s.multi_mode then "reorder-bot" else nil,
 				gap = "none",
 			}, rows)
 		)
@@ -2275,16 +3048,23 @@ local panel: BlockDef<any> = {
 
 		local dock: any? = nil
 		local cur = selected_bot(s)
-		if s.multi_mode and cur then
-			local lead = find_lead_bot(s)
+		if s.multi_mode and (cur or cloud or multi_count > 0) then
+			local has_cloud = next(s.feishu.selected) ~= nil
+			local lead = if has_cloud then nil else find_lead_bot(s)
 			local mode = effective_multi_dispatch(s)
 			local exclude = if mode == "squad" and lead then lead.name else nil
 			local sel_targets = collect_multi_targets(s, exclude)
 
-			local ask_placeholder = if mode == "squad"
-					and lead
-					and #sel_targets >= 2
-				then ("交给 " .. lead.name .. " 带队（" .. table.concat(sel_targets, "、") .. "）…")
+			local ask_placeholder = if has_cloud
+				then ("直接派单给已选的 " .. tostring(multi_count) .. " 个成员…")
+				elseif cloud and #sel_targets == 0 then "选中成员后输入派单内容…"
+				elseif mode == "squad" and lead and #sel_targets >= 2 then (
+					"交给 "
+					.. lead.name
+					.. " 带队（"
+					.. table.concat(sel_targets, "、")
+					.. "）…"
+				)
 				elseif #sel_targets == 1 then ("直接发给 " .. sel_targets[1] .. "（或用 @Bot名 指定）…")
 				elseif #sel_targets > 1 then ("群发给已选的 " .. tostring(#sel_targets) .. " 个 Bot…")
 				elseif mode == "squad" and lead then "点选小队成员，或输入 @Bot名 直接发消息…"
@@ -2331,7 +3111,11 @@ local panel: BlockDef<any> = {
 						cursor = tf.utf16(s.ask),
 						placeholder = ask_placeholder,
 					}),
-					btn("", "ask-send=" .. cur.name, { icon = "play", title = "发送 (Enter)" }),
+					btn("", "ask-send" .. (if cur then "=" .. cur.name else ""), {
+						icon = "play",
+						title = "发送 (Enter)",
+						disabled = cloud and multi_count == 0,
+					}),
 				})
 			)
 			dock = ui.col({
@@ -2360,11 +3144,15 @@ local panel: BlockDef<any> = {
 				target = "layer.dlg.snf.skillname"
 			elseif req == SKILL_BODY_FIELD then
 				target = "layer.dlg.sbf.skillbody"
+			elseif req == "feishu-find" then
+				target = "layer.dlg.find.feishu-find"
+			elseif req == "feishu-alias" then
+				target = "layer.dlg.feishu-alias-field.feishu-alias"
 			elseif req == ASK_FIELD then
 				target = "dock.dock.askrow.ask"
 			end
 			tern.timer(0, function()
-				if s.alive then pcall(function() s.cx:frame({ { "focus", target } }) end) end
+				if s.alive and s.focus == req then pcall(function() s.cx:frame({ { "focus", target } }) end) end
 			end)
 		end
 		return {
@@ -2385,7 +3173,16 @@ local panel: BlockDef<any> = {
 				request_close_dialog(s)
 				return true
 			end
-			if d.kind == "new" then
+			if d.kind == "feishu-add" then
+				if k.name == "enter" then
+					find_feishu(s, d)
+					return true
+				end
+				return tf.key(d.query, k, false)
+			elseif d.kind == "feishu-profile" then
+				local field = d.fields[s.focus]
+				return if field then tf.key(field, k, false) else true
+			elseif d.kind == "new" then
 				if s.focus == NEW_NAME_FIELD then
 					if k.name == "enter" or k.name == "tab" then
 						set_focus(s, NEW_SOUL_FIELD)
@@ -2476,80 +3273,96 @@ local panel: BlockDef<any> = {
 			return true
 		end
 
+		local cloud = s.page == "feishu"
+		local source = if cloud then s.feishu else s
+		local q = member_query(s)
 		if s.focus == ASK_FIELD then
 			if k.name == "escape" then
 				tf.set(s.ask, "")
 				set_focus(s, nil)
 				return true
-			elseif k.name == "enter" and s.sel then
-				send_quick_ask(s, s.sel, nil)
+			elseif k.name == "enter" then
+				if not cloud or next(s.multi) or next(s.feishu.selected) then send_quick_ask(s, s.sel, nil) end
 				return true
 			end
 			return tf.key(s.ask, k, false)
 		end
-
 		if s.focus == SEARCH_FIELD then
 			if k.name == "escape" then
-				tf.set(s.query, "")
+				tf.set(q, "")
 				set_focus(s, nil)
 				return true
 			elseif k.name == "down" or k.name == "up" or k.name == "enter" then
 				set_focus(s, nil)
-				if k.name == "enter" and s.sel then
-					local le = best_live_entry(s.live[s.sel])
-					if le and le.state ~= "exited" then
-						dispatch_window(s, { op = "focus_pane", pane = le.pane }, nil)
-					else
-						dispatch_window(s, { op = "chat", bot = s.sel }, nil)
-					end
-				elseif k.name == "down" then
-					move_selection(s, 1)
-				elseif k.name == "up" then
-					move_selection(s, -1)
+				if k.name == "enter" then
+					open_selected(s)
+				else
+					move_selection(s, if k.name == "down" then 1 else -1)
 				end
 				return true
 			end
-			return tf.key(s.query, k, false)
+			return tf.key(q, k, false)
 		end
-
 		if k.name == "escape" then
 			if s.multi_mode then
-				s.multi_mode = false
-				s.multi = {}
+				s.multi_mode, s.multi, s.feishu.selected, s.feishu.selection_stale = false, {}, {}, false
 				return true
-			elseif s.search_open or s.query.text ~= "" then
-				tf.set(s.query, "")
-				s.search_open = false
+			elseif source.search_open or q.text ~= "" then
+				tf.set(q, "")
+				source.search_open = false
 				return true
 			end
-		elseif k.name == "up" then
-			move_selection(s, -1)
+		elseif k.name == "up" or k.name == "down" then
+			move_selection(s, if k.name == "down" then 1 else -1)
 			return true
-		elseif k.name == "down" then
-			move_selection(s, 1)
-			return true
-		elseif k.name == "enter" and s.sel then
-			local le = best_live_entry(s.live[s.sel])
-			if le and le.state ~= "exited" then
-				dispatch_window(s, { op = "focus_pane", pane = le.pane }, nil)
-			else
-				dispatch_window(s, { op = "chat", bot = s.sel }, nil)
-			end
+		elseif k.name == "enter" and source.sel then
+			open_selected(s)
 			return true
 		elseif k.name == "/" then
+			source.search_open = true
 			set_focus(s, SEARCH_FIELD)
 			return true
 		elseif k.name == "n" and (k.meta or k.ctrl) then
-			open_new_dialog(s)
+			if cloud then
+				add_dialog(s)
+			else
+				open_new_dialog(s)
+			end
 			return true
 		end
 		return false
 	end,
 
 	event = function(s, ev, cx)
+		if ev.ev == "action" and ev.act == "feishu-panes-changed" then
+			if refresh_window(s, if type(ev.value) == "string" then ev.value else ev.window) then cx:render() end
+			return
+		end
+		if ev.ev == "action" and ev.act == "mixed-result" and type(ev.value) == "string" then
+			local result = s.dispatch_result
+			local ok, update = pcall(tern.json.decode, ev.value)
+			if ok and type(update) == "table" and result and update.id == result.id then
+				local row = result.by_local[update.name]
+				if row then
+					row.status, row.message, row.reply = update.status, update.message, update.reply
+					cx:render()
+				end
+			end
+			return
+		end
 		if s.confirm then
 			if ev.ev == "action" and (ev.act == "confirm-accept" or ev.act == "confirm-cancel") then
 				finish_confirmation(s, ev.act == "confirm-accept")
+				cx:render()
+			end
+			return
+		end
+		if not s.dialog and ev.ev == "action" and (ev.act == "open-team-tab" or ev.act == "open-feishu-tab") then
+			local page = if ev.act == "open-feishu-tab" then "feishu" else "team"
+			if s.page ~= page then
+				set_focus(s, nil)
+				s.page = page
+				if page == "feishu" then feishu.refresh(s) end
 				cx:render()
 			end
 			return
@@ -2577,6 +3390,12 @@ local panel: BlockDef<any> = {
 				s.focus = SKILL_NAME_FIELD
 			elseif is_field(ev.id, SKILL_BODY_FIELD) then
 				s.focus = SKILL_BODY_FIELD
+			elseif s.dialog and s.dialog.kind == "feishu-add" and is_field(ev.id, "feishu-find") then
+				s.focus = "feishu-find"
+			elseif s.dialog and s.dialog.kind == "feishu-profile" then
+				for field in s.dialog.fields do
+					if is_field(ev.id, field) then s.focus = field end
+				end
 			else
 				s.focus = ev.id
 			end
@@ -2589,7 +3408,13 @@ local panel: BlockDef<any> = {
 			local target_field: tf.Field? = nil
 			local multiline = false
 			if ev.id == SEARCH_FIELD then
-				target_field = s.query
+				target_field = member_query(s)
+			elseif s.dialog and s.dialog.kind == "feishu-add" and is_field(ev.id, "feishu-find") then
+				target_field = s.dialog.query
+			elseif s.dialog and s.dialog.kind == "feishu-profile" then
+				for id, field in s.dialog.fields do
+					if is_field(ev.id, id) then target_field = field end
+				end
 			elseif is_field(ev.id, "ask") then
 				target_field = s.ask
 			elseif s.dialog and s.dialog.kind == "new" and is_field(ev.id, NEW_NAME_FIELD) then
@@ -2626,6 +3451,9 @@ local panel: BlockDef<any> = {
 				if s.dialog and target_field == s.dialog.model then
 					s.dialog.model_page = 1
 					s.dialog.filter_models = true
+				elseif s.dialog and s.dialog.kind == "feishu-add" then
+					local d = s.dialog
+					d.search, d.results, d.searched, d.busy, d.error, d.more = nil, {}, false, false, nil, false
 				end
 				cx:render()
 			end
@@ -2636,11 +3464,23 @@ local panel: BlockDef<any> = {
 		local val = if type(ev.value) == "string" then ev.value else nil
 		refresh_window(s, if act == "request-close-sidebar" then val or ev.window else ev.window)
 		-- Native menu picks can carry the unsplit item ID instead of an action value.
-		if val == nil and is_field(ev.id, "bot-actions") then
+		if val == nil then
 			local menu_act, menu_val = string.match(act, "^([^=]+)=(.+)$")
 			if menu_act then
 				act, val = menu_act, menu_val
 			end
+		end
+
+		local cloud = s.page == "feishu"
+		local source = if cloud then s.feishu else s
+		local q = member_query(s)
+		if s.dialog and feishu_dialog_event(s, s.dialog, act, val) then
+			cx:render()
+			return
+		end
+		if cloud and not s.dialog and val and feishu_member_event(s, act, val, ev.window) then
+			cx:render()
+			return
 		end
 
 		if act == "request-close-sidebar" then
@@ -2655,24 +3495,36 @@ local panel: BlockDef<any> = {
 		elseif act == "reorder-bot" then
 			move_bot(s, ev.item, ev.value)
 		elseif act == "clear" and ev.id == SEARCH_FIELD then
-			tf.set(s.query, "")
-			s.search_open = false
+			tf.set(q, "")
+			source.search_open = false
 		elseif act == "toggle-search" then
-			s.search_open = not s.search_open
-			if s.search_open then
+			source.search_open = not source.search_open
+			if source.search_open then
 				set_focus(s, SEARCH_FIELD)
 			else
-				tf.set(s.query, "")
+				tf.set(q, "")
 				set_focus(s, nil)
 			end
+		elseif act == "new" and not s.dialog then
+			if cloud then
+				add_dialog(s)
+			else
+				open_new_dialog(s)
+			end
 		elseif act == "refresh" then
-			reload_bots(s)
+			if cloud then
+				feishu.refresh(s)
+			else
+				reload_bots(s)
+			end
+		elseif act == "feishu-results" and s.dispatch_result then
+			s.dialog = { kind = "feishu-results", result = s.dispatch_result }
 		elseif act == "multi-mode" then
 			s.multi_mode = not s.multi_mode
 			if s.multi_mode then
 				set_focus(s, ASK_FIELD)
 			else
-				s.multi = {}
+				s.multi, s.feishu.selected, s.feishu.selection_stale = {}, {}, false
 				if s.focus == ASK_FIELD then set_focus(s, nil) end
 			end
 		elseif act == "multi-tog" and val then
@@ -2695,6 +3547,10 @@ local panel: BlockDef<any> = {
 				if wanted[m.name] then s.multi[m.name] = true end
 			end
 			set_focus(s, ASK_FIELD)
+		elseif act == "multi-all" and cloud then
+			for _, member in s.feishu.members do
+				s.feishu.selected[member.key] = feishu.target(member)
+			end
 		elseif act == "multi-all" then
 			local lead = find_lead_bot(s)
 			local exclude = if effective_multi_dispatch(s) == "squad" and lead then lead.name else nil
@@ -2703,7 +3559,7 @@ local panel: BlockDef<any> = {
 				if m.name ~= exclude then s.multi[m.name] = true end
 			end
 		elseif act == "multi-clear" then
-			s.multi = {}
+			s.multi, s.feishu.selected, s.feishu.selection_stale = {}, {}, false
 		elseif act == "diagnose" and val then
 			if val == s.watcher and s.last_failure then
 				dispatch_window(s, { op = "diagnose", bot = val, session = s.tern_session_id }, ev.window)
@@ -2836,8 +3692,8 @@ local panel: BlockDef<any> = {
 			dispatch_window(s, { op = "clear_exited" }, ev.window)
 		elseif act == "open-diff" and val then
 			dispatch_window(s, { op = "open_diff", cwd = val }, ev.window)
-		elseif act == "ask-send" and val then
-			send_quick_ask(s, val, ev.window)
+		elseif act == "ask-send" and (not cloud or next(s.multi) or next(s.feishu.selected)) then
+			send_quick_ask(s, val or s.sel, ev.window)
 		elseif act == "avatar" and val and not s.dialog then
 			s.sel = val
 			open_avatar_dialog(s, val)
