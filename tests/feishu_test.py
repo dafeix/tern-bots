@@ -1,5 +1,6 @@
 """Focused, no-network tests for the Feishu sidebar and ACP stdio adapter."""
 
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -32,25 +33,25 @@ class Fixture:
 
     def call(self, op, **args):
         return json.loads(subprocess.run(
-            [sys.executable, "-I", BRIDGE, "panel", "--state-dir", self.state],
+            [sys.executable, "-X", "utf8", "-I", BRIDGE, "panel", "--state-dir", self.state],
             input=json.dumps({"op": op, **args}), check=True, capture_output=True,
-            text=True, env=self.env, timeout=5).stdout)
+            encoding="utf-8", env=self.env, timeout=5).stdout)
 
     def commands(self, shortcut):
         return [row for row in self.calls() if shortcut in row[:2]]
 
     def calls(self):
         path = self.root / "calls.jsonl"
-        return list(map(json.loads, path.read_text().splitlines())) if path.exists() else []
+        return list(map(json.loads, path.read_text(encoding="utf-8").splitlines())) if path.exists() else []
 
-    def seed_legacy(self):
+    def seed_legacy(self, name="合成智能体"):
         account = hashlib.sha256(json.dumps(["feishu", "fixture_app", "tenant_a", "ou_user_a"]).encode()).hexdigest()
         sid = "b" * 32
         entry = {"is_agent": True, "open_id": "ou_fixture_bot", "chat_id": "oc_fixture",
-                 "name": "合成智能体", "description": "有会话"}
+                 "name": name, "description": "有会话"}
         path = self.state / "feishu" / "state.sqlite3"
         path.parent.mkdir(parents=True)
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.execute("""CREATE TABLE favorites (account TEXT NOT NULL, bot TEXT NOT NULL, entry TEXT NOT NULL,
                 PRIMARY KEY (account, bot))""")
             db.execute("""CREATE TABLE sessions (id TEXT PRIMARY KEY, account TEXT NOT NULL, chat TEXT NOT NULL,
@@ -63,9 +64,9 @@ class Fixture:
 class ACP:
     def __init__(self, fixture):
         self.proc = subprocess.Popen(
-            [sys.executable, "-I", BRIDGE, "acp", "--state-dir", fixture.state],
+            [sys.executable, "-X", "utf8", "-I", BRIDGE, "acp", "--state-dir", fixture.state],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, env=fixture.env)
+            encoding="utf-8", env=fixture.env)
         self.frames = Queue()
         Thread(target=self.read, daemon=True).start()
         self.send("initialize", 0, protocolVersion=1)
@@ -106,6 +107,95 @@ class FeishuTest(unittest.TestCase):
         temp = TemporaryDirectory(prefix="tern-feishu-test-")
         self.addCleanup(temp.cleanup)
         self.fixture = Fixture(Path(temp.name))
+
+    @unittest.skipUnless(os.name == "nt", "Windows npm shim layout")
+    def test_cli_resolution_uses_native_binary_not_cmd_wrapper(self):
+        prefix = self.fixture.root / "npm"
+        binary = prefix / "node_modules/@larksuite/cli/bin/lark-cli.exe"
+        binary.parent.mkdir(parents=True)
+        shim = prefix / "lark-cli.cmd"
+        shim.touch()
+        with patch.dict(os.environ, {"PATH": str(prefix), "APPDATA": str(self.fixture.root)}, clear=True):
+            with self.assertRaises(feishu_bridge.Failure):
+                feishu_bridge.cli_command()
+            binary.touch()
+            self.assertEqual(feishu_bridge.cli_command(), [str(binary)])
+            os.environ["TERN_FEISHU_CLI"] = str(shim)
+            with self.assertRaises(feishu_bridge.Failure):
+                feishu_bridge.cli_command()
+
+    def test_avatar_symlink_is_not_followed(self):
+        image = self.fixture.root / "avatar.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+        link = image.with_name("symlink.png")
+        try:
+            link.symlink_to(image)
+        except OSError as error:
+            if os.name != "nt" or error.winerror != 1314:
+                raise
+            self.skipTest("Windows account cannot create symbolic links")
+        with self.assertRaises((feishu_bridge.Failure, OSError)):
+            feishu_bridge.local_image(str(link))
+
+    def test_session_lock_is_shared_with_other_processes_and_released(self):
+        sid = "c" * 32
+        store = feishu_bridge.Store(str(self.fixture.state))
+        client = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from feishu_bridge import Failure, Store
+try:
+    with Store(sys.argv[2]).turn(sys.argv[3]):
+        pass
+except Failure:
+    sys.exit(42)
+"""
+        argv = [sys.executable, "-B", "-I", "-c", client, str(BRIDGE.parent), str(self.fixture.state), sid]
+        with store.turn(sid):
+            self.assertEqual(subprocess.run(argv, timeout=3).returncode, 42)
+        self.assertEqual(subprocess.run(argv, timeout=3).returncode, 0)
+
+    @unittest.skipUnless(os.name == "nt", "Windows job cancellation")
+    def test_cancel_send_terminates_cli_descendants_and_releases_turn(self):
+        import ctypes
+        from ctypes import wintypes
+
+        fixture = self.fixture
+        search = fixture.call("search", query="合成")
+        sid = fixture.call("open", account=search["account"], agent=search["agents"][0])["session"]
+        (fixture.root / "mode").write_text("send_wait_child")
+        acp = ACP(fixture)
+        self.addCleanup(acp.close)
+        acp.send("session/load", 1, sessionId=sid)
+        self.assertIn("result", acp.until(1)[0])
+        acp.send("session/prompt", 2, sessionId=sid, prompt=[{"type": "text", "text": "模拟发送"}])
+        marker = fixture.root / "send-child.pid"
+        deadline = time.monotonic() + 4
+        pid = ""
+        while time.monotonic() < deadline:
+            if marker.exists():
+                pid = marker.read_text()
+                if pid.isdecimal():
+                    break
+            time.sleep(0.02)
+        self.assertTrue(pid.isdecimal(), "the in-flight send did not start a descendant")
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = wintypes.DWORD, wintypes.BOOL, wintypes.DWORD
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.WaitForSingleObject.argtypes = wintypes.HANDLE, wintypes.DWORD
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        child = kernel.OpenProcess(0x100000, False, int(pid))
+        self.assertTrue(child)
+        try:
+            acp.send("session/cancel", sessionId=sid)
+            self.assertEqual(acp.until(2)[0]["result"]["stopReason"], "cancelled")
+            self.assertEqual(kernel.WaitForSingleObject(child, 1000), 0)
+            self.assertFalse((fixture.root / "late-send").exists())
+        finally:
+            kernel.CloseHandle(child)
+        with feishu_bridge.Store(str(fixture.state)).turn(sid):
+            self.assertFalse((fixture.root / "sent-oc_fixture.json").exists())
 
     def test_favorites_are_explicit_and_account_scoped(self):
         f = self.fixture
@@ -153,10 +243,8 @@ class FeishuTest(unittest.TestCase):
         persisted = f.call("status")["members"]
         self.assertEqual([m["open_id"] for m in persisted], order)
         self.assertEqual(persisted[1]["note"], "本地备注")
-        for image_path in ("https://example.invalid/avatar.png", str(f.root / "symlink.png")):
-            if image_path.endswith("symlink.png"):
-                Path(image_path).symlink_to(image)
-            self.assertNotEqual(f.call("edit", account=account, target=target, image=image_path)["status"], "ready")
+        self.assertNotEqual(f.call("edit", account=account, target=target,
+                                   image="https://example.invalid/avatar.png")["status"], "ready")
         page = f.call("history", account=account, target=target)
         self.assertEqual([row["id"] for row in page["history"]], ["om_user_history", "om_history"])
         older = f.call("history", account=account, target=target, cursor=page["cursor"])

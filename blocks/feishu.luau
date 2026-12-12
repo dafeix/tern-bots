@@ -2,6 +2,7 @@
 -- Feishu roster and IPC. The Bots panel owns the shared member and session UI.
 local avatars = require("../lib/avatars")
 local tf = require("../lib/textfield")
+local process = require("./feishu-process")
 local feishu = {}
 
 function feishu.new(): any
@@ -24,23 +25,25 @@ function feishu.run(s: any, request: any, done: (any) -> (), timeout: number?)
 		done(output)
 		s.cx:render()
 	end
-	local ok = pcall(function()
-		tern.process.run({ "python3", "-I", tern.plugin.dir .. "/lib/feishu_bridge.py", "panel" }, {
-			stdin = tern.json.encode(request),
-			timeout_ms = timeout or 33000,
-		}, function(res)
-			local parsed, output = pcall(tern.json.decode, res.stdout)
-			finish(if res.status == 0
-					and parsed
-					and type(output) == "table"
-				then output
-				else {
-					status = "bridge_error",
-					message = "无法确认飞书组件执行结果。请检查本机 Python 和 lark-cli。",
-				})
-		end)
-	end)
-	if not ok then finish({ status = "bridge_error", message = "无法启动飞书组件。" }) end
+	process.run(
+		"feishu_bridge.py",
+		{ "panel", "--state-dir", tern.plugin.data },
+		tern.json.encode(request),
+		timeout or 33000,
+		function(res)
+			if res and res.status == 0 then
+				local parsed, output = pcall(tern.json.decode, res.stdout)
+				if parsed and type(output) == "table" then
+					finish(output)
+					return
+				end
+			end
+			finish({
+				status = "bridge_error",
+				message = "无法确认飞书组件执行结果。请检查本机 Python 和 lark-cli。",
+			})
+		end
+	)
 end
 
 local function apply(s: any, output: any)

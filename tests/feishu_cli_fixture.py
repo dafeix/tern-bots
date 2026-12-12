@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from datetime import datetime
 import sys
+import subprocess
 import time
 
 
@@ -39,7 +40,7 @@ def arg(flag):
     return argv[argv.index(flag) + 1]
 
 
-with (root / "calls.jsonl").open("a") as handle:
+with (root / "calls.jsonl").open("a", encoding="utf-8") as handle:
     handle.write(json.dumps(argv, ensure_ascii=False) + "\n")
 
 if argv == ["whoami"]:
@@ -68,6 +69,16 @@ elif argv[:2] == ["contact", "+search-bot"]:
         sys.exit(0)
     ok(bots=rows if query in {"合成", "--合成"} else [], has_more=False)
 elif argv[:2] == ["im", "+messages-send"]:
+    if mode == "send_wait_child":
+        child = """
+import os, sys, time
+from pathlib import Path
+root = Path(sys.argv[1])
+(root / "send-child.pid").write_text(str(os.getpid()))
+time.sleep(30)
+(root / "late-send").touch()
+"""
+        subprocess.run([sys.executable, "-I", "-c", child, str(root)], check=True)
     destination = arg("--chat-id")
     assert explicit_profile and destination in {chat, "oc_fixture_fail"}
     key = arg("--idempotency-key")

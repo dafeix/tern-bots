@@ -132,6 +132,7 @@ class Settings(Base):
                 self.op(op="configure", **bad)
         self.assertEqual(self.op(op="configure", model="a/b-1")["settings"]["model"], "a/b-1")
 
+    @unittest.skipIf(os.name == "nt", "Windows uses the user data directory's ACLs, not POSIX modes")
     def test_file_permissions(self):
         self.op(op="status")
         self.assertEqual(stat.S_IMODE(self.store.path.stat().st_mode), 0o600)
@@ -139,13 +140,12 @@ class Settings(Base):
 
     def test_entry_json_contract(self):
         env = dict(os.environ)
-        done = subprocess.run([sys.executable, "-I", str(ROOT / "lib/feishu_delegate.py"), "panel",
-                               "--state-dir", self.dir], input='{"op":"status"}', capture_output=True,
-                              text=True, env=env)
+        argv = [sys.executable, "-B", "-X", "utf8", "-I", str(ROOT / "lib/feishu_delegate.py"),
+                "panel", "--state-dir", self.dir]
+        done = subprocess.run(argv, input='{"op":"status"}', capture_output=True, encoding="utf-8", env=env)
         out = json.loads(done.stdout)
         self.assertTrue(out["ok"])
-        done = subprocess.run([sys.executable, "-I", str(ROOT / "lib/feishu_delegate.py"), "panel",
-                               "--state-dir", self.dir], input='{"op":"nope"}', capture_output=True, text=True)
+        done = subprocess.run(argv, input='{"op":"nope"}', capture_output=True, encoding="utf-8", env=env)
         self.assertFalse(json.loads(done.stdout)["ok"])
 
 
@@ -854,19 +854,6 @@ class Review(Base):
         done = self.rows()[0]
         self.assertEqual((done["context"], done["draft"]), ([], ""))
 
-    def test_omp_offline(self):
-        script = Path(self.dir) / "omp2"
-        out = Path(self.dir) / "o2.json"
-        script.write_text("#!/usr/bin/env python3\nimport json,sys\n"
-                          f"open({str(out)!r},'w').write(json.dumps(sys.argv[1:]))\nprint('x')\n")
-        script.chmod(0o755)
-        os.environ["TERN_FEISHU_DELEGATE_OMP"] = str(script)
-        try:
-            d.omp_drafter("p/m", "x", [{"id": "1", "text": "t", "author": "A"}])
-        finally:
-            del os.environ["TERN_FEISHU_DELEGATE_OMP"]
-        self.assertIn("--offline", json.loads(out.read_text()))
-
 
 class Model(Base):
     def test_parse_options_orders_tones_and_degrades_to_plain_text(self):
@@ -880,23 +867,25 @@ class Model(Base):
         self.assertEqual(d.parse_options("好的，收到"), "好的，收到")
 
     def test_omp_invocation_isolated_stdin_only(self):
-        script = Path(self.dir) / "omp"
         out = Path(self.dir) / "out.json"
-        script.write_text("#!/usr/bin/env python3\nimport json,os,sys\n"
-                          f"open({str(out)!r},'w').write(json.dumps({{'argv':sys.argv[1:],'stdin':sys.stdin.read(),"
-                          "'cwd':os.getcwd(),'env':sorted(os.environ)}))\nprint('回复')\n")
-        script.chmod(0o755)
-        os.environ["TERN_FEISHU_DELEGATE_OMP"] = str(script)
-        os.environ["LARKSUITE_CLI_TOKEN"] = "x" * 8
-        try:
+        script = (
+            "import json,os,sys\n"
+            f"open({str(out)!r},'w').write(json.dumps({{'argv':sys.argv[1:],'stdin':sys.stdin.read(),"
+            "'cwd':os.getcwd(),'env':sorted(os.environ)}))\nprint('回复')\n"
+        )
+        spawn = subprocess.run
+
+        def launch(argv, **options):
+            return spawn([argv[0], "-X", "utf8", "-c", script, *argv[1:]], **options)
+
+        with (patch.object(d, "omp_executable", return_value=sys.executable),
+              patch.object(d.subprocess, "run", side_effect=launch),
+              patch.dict(os.environ, {"LARKSUITE_CLI_TOKEN": "fixture-only"})):
             text = d.omp_drafter("p/m", "x", [{"id": "1", "text": "私密正文", "author": "A"}])
-        finally:
-            del os.environ["TERN_FEISHU_DELEGATE_OMP"]
-            del os.environ["LARKSUITE_CLI_TOKEN"]
         got = json.loads(out.read_text())
         self.assertEqual(text, "回复")
         for flag in ("--no-tools", "--no-session", "--no-skills", "--no-extensions", "--no-context-files",
-                     "--no-judge", "--no-spotlight"):
+                     "--no-judge", "--no-spotlight", "--offline"):
             self.assertIn(flag, got["argv"])
         self.assertEqual(got["argv"][got["argv"].index("--model") + 1], "p/m")
         self.assertIn("私密正文", got["stdin"])

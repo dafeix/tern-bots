@@ -3,6 +3,7 @@
 -- workspace launch, quick ask, memory tidy-up, and Carly delegation.
 
 local bots = require("./lib/bots")
+local platform = require("./lib/platform")
 local state = require("./lib/window-state")
 local session_state = require("./lib/session_state")
 local delegate = require("./blocks/delegate-window")
@@ -265,6 +266,28 @@ local function focused_cwd(cx: WindowCx): string?
 	return nil
 end
 
+local function bot_root_relative(path: string): string?
+	path = platform.path(path)
+	local prefix = bots.ROOT .. "/"
+	local head = string.sub(path, 1, #prefix)
+	if platform.windows then
+		head, prefix = string.lower(head), string.lower(prefix)
+	end
+	return if head == prefix then string.sub(path, #prefix + 1) else nil
+end
+
+local function bot_name_in_cwd(path: string): string?
+	local name = bot_root_relative(path)
+	if name and platform.windows then name = string.gsub(name, "/+$", "") end
+	return name
+end
+
+local function absolute_cwd(path: string): boolean
+	if not platform.windows then return string.sub(path, 1, 1) == "/" end
+	local normalized = platform.path(path)
+	return string.match(normalized, "^%a:/") ~= nil or string.match(normalized, "^//[^/.?][^/]*/[^/]+") ~= nil
+end
+
 local function collect_live_bots(
 	cx: WindowCx,
 	target_sid: number?,
@@ -298,7 +321,7 @@ local function collect_live_bots(
 			local bot_name = map[k]
 			if not bot_name then
 				-- Infer manual launches without enumerating every bot directory.
-				bot_name = string.match(a.cwd, "^(.+)/[^/]+$") == bots.ROOT and folder_tail(a.cwd) or nil
+				bot_name = bot_name_in_cwd(a.cwd)
 			end
 			if bot_name and bots.is_bot(bot_name) then
 				local st_rec = pane_state_cache[a.pane]
@@ -652,8 +675,8 @@ local function start_bot(
 ): (number, string)
 	if not bots.is_bot(name) then error("no bot named " .. name) end
 	local tsid = current_session_id(cx)
-	local cmd, sid, agent = bots.build_command(name, session_id, prompt, reply_file, tsid, resume_agent)
 	local target_cwd = if type(cwd_override) == "string" and cwd_override ~= "" then cwd_override else bots.dir(name)
+	local cmd, sid, agent = bots.build_command(name, session_id, prompt, reply_file, tsid, resume_agent, target_cwd)
 	local pane: number? = nil
 	local anchor = split_anchor or anchor_pane(cx)
 	local reveal = if background then { focus = false } else nil
@@ -802,13 +825,9 @@ local function bot_of_pane(cx: WindowCx, pane: number): string?
 	local tracked = read_live_map()[tostring(pane)]
 	if tracked then return tracked end
 	local info = find_pane(cx, pane)
-	if info and type(info.cwd) == "string" then
-		-- May be an alias spelling (case, NFC/NFD) of the folder; dispatch compares identities.
-		local prefix = bots.ROOT .. "/"
-		local tail = if string.sub(info.cwd, 1, #prefix) == prefix then string.sub(info.cwd, #prefix + 1) else nil
-		if tail and bots.is_bot(tail) then return tail end
-	end
-	return nil
+	-- May be an alias spelling of the folder; dispatch compares filesystem identities.
+	local name = if info and type(info.cwd) == "string" then bot_name_in_cwd(info.cwd) else nil
+	return if name and bots.is_bot(name) then name else nil
 end
 
 -- Fixed-length tag for a bot name (FNV-1a 32-bit), for widget action ids capped at 64 chars.
@@ -962,13 +981,14 @@ end
 
 -- Local CLI bridge. Only claim explicit opens of private dispatch request files.
 tern.route.open(function(req, cx)
-	local path = req.path
-	local prefix = bots.ROOT .. "/.dispatch-"
-	if req.origin ~= "cli" or string.sub(path, 1, #prefix) ~= prefix then return nil end
-	local token = string.match(string.sub(path, #prefix + 1), "^([A-Za-z0-9]+)/request%.json$")
+	if req.origin ~= "cli" then return nil end
+	local relative = bot_root_relative(req.path)
+	local token = if relative then string.match(relative, "^%.dispatch%-([A-Za-z0-9]+)/request%.json$") else nil
 	if not token then return nil end
-	local result_path = prefix .. token .. "/result.json"
-	local claim_path = prefix .. token .. "/claimed"
+	local request_dir = bots.ROOT .. "/.dispatch-" .. token
+	local path = request_dir .. "/request.json"
+	local result_path = request_dir .. "/result.json"
+	local claim_path = request_dir .. "/claimed"
 	-- The claim file lives in the request dir, so every window VM and a reloaded plugin see it,
 	-- and botctl's cleanup removes it with the request. A reopen never starts the batch twice,
 	-- even when writing the result failed.
@@ -1002,10 +1022,11 @@ tern.route.open(function(req, cx)
 		end
 		local timeout_ms = math.floor((timeout or 115) * 1000)
 		local anchor = request.anchor
-		if anchor ~= nil and (type(anchor) ~= "number" or not find_pane(cx, anchor)) then
-			error("找不到发起派单的 Tern 分块", 0)
-		end
-		local dispatcher = if anchor ~= nil then bot_of_pane(cx, anchor) else nil
+		local anchor_info = if type(anchor) == "number" then find_pane(cx, anchor) else nil
+		if anchor ~= nil and not anchor_info then error("找不到发起派单的 Tern 分块", 0) end
+		local dispatcher = if anchor_info then bot_of_pane(cx, anchor) else nil
+		local cwd = if platform.windows and not dispatcher and anchor_info then anchor_info.cwd else nil
+		local anchor_alias = if type(cwd) == "string" and absolute_cwd(cwd) then cwd else nil
 		for _, task in tasks do
 			if type(task) ~= "table" or type(task.bot) ~= "string" or not bots.is_bot(task.bot) then
 				error("任务须指定已存在的 Bot：" .. tostring(type(task) == "table" and task.bot or task), 0)
@@ -1015,11 +1036,7 @@ tern.route.open(function(req, cx)
 			end
 			if
 				task.cwd ~= nil
-				and (
-					type(task.cwd) ~= "string"
-					or string.sub(task.cwd, 1, 1) ~= "/"
-					or not pcall(tern.fs.list, task.cwd)
-				)
+				and (type(task.cwd) ~= "string" or not absolute_cwd(task.cwd) or not pcall(tern.fs.list, task.cwd))
 			then
 				error("cwd 须为存在的绝对目录：" .. tostring(task.cwd), 0)
 			end
@@ -1055,7 +1072,7 @@ tern.route.open(function(req, cx)
 				local launched, failure = pcall(function()
 					local reply_file = if is_async
 						then (JOBS_DIR .. "/" .. job_id .. "-pi-" .. tostring(index) .. ".json")
-						else (prefix .. token .. "/pi-" .. tostring(index) .. ".json")
+						else (request_dir .. "/pi-" .. tostring(index) .. ".json")
 					local pane, agent =
 						start_bot(lcx, task.bot, effective_prompt, task.cwd, nil, anchor, reply_file, nil, true)
 					if origin_anchor ~= nil then register_parent_pane(pane, origin_anchor) end
@@ -1120,14 +1137,18 @@ tern.route.open(function(req, cx)
 				respond({ job_id = job_id, async = true, results = results })
 			end
 		end
-		-- Resolve every name to its listed folder by device:inode (macOS folds case and NFC/NFD),
+		-- Resolve every name to its listed folder by device:inode (case, normalization and linked-folder aliases),
 		-- so a bot cannot dispatch to itself (endless recursion) under an alias spelling.
 		local names = bots.list_names()
 		local paths: { string } = {}
 		for _, n in names do
 			table.insert(paths, bots.dir(n))
 		end
-		if dispatcher then table.insert(paths, bots.dir(dispatcher)) end
+		if dispatcher then
+			table.insert(paths, bots.dir(dispatcher))
+		elseif anchor_alias then
+			table.insert(paths, anchor_alias)
+		end
 		for _, task in tasks do
 			table.insert(paths, bots.dir(task.bot))
 		end
@@ -1138,8 +1159,12 @@ tern.route.open(function(req, cx)
 				if not ids or not now_cx then
 					error("无法确认 Bot 目录身份，已拒绝派单：" .. tostring(id_err), 0)
 				end
-				if anchor ~= nil and not find_pane(now_cx :: WindowCx, anchor) then
-					error("找不到发起派单的 Tern 分块", 0)
+				if anchor ~= nil then
+					local current = find_pane(now_cx :: WindowCx, anchor)
+					if not current then error("找不到发起派单的 Tern 分块", 0) end
+					if anchor_alias and current.cwd ~= anchor_alias then
+						error("发起派单的分块已切换目录，请重试", 0)
+					end
 				end
 				-- Several listed names on one folder (symlinks): the first by sorted name owns it.
 				local by_id: { [string]: string } = {}
@@ -1152,7 +1177,10 @@ tern.route.open(function(req, cx)
 					if not n then error("无法确认 Bot 目录身份，已拒绝派单：" .. name, 0) end
 					return n
 				end
-				local self_name = if dispatcher then listed(dispatcher) else nil
+				local self_name = if dispatcher
+					then listed(dispatcher)
+					elseif anchor_alias then by_id[ids[anchor_alias]]
+					else nil
 				for _, task in tasks do
 					task.bot = listed(task.bot)
 					if task.bot == self_name then
@@ -2125,8 +2153,8 @@ tern.route.link(function(link: any, cx: WindowCx)
 				end
 				if use_new_tab and group_anchor == nil then
 					local tsid = current_session_id(cx)
-					local cmd, sid, _agent = bots.build_command(b, nil, payload.prompt, nil, tsid, nil)
 					local target_cwd = if type(cwd) == "string" and cwd ~= "" then cwd else bots.dir(b)
+					local cmd, sid, _agent = bots.build_command(b, nil, payload.prompt, nil, tsid, nil, target_cwd)
 					local pane = cx.layout:new_tab({ cwd = target_cwd, command = cmd })
 					if pane == nil then error("无法打开新标签页") end
 					register_live_pane(pane, b)

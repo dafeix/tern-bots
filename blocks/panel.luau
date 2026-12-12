@@ -2490,8 +2490,9 @@ local function build_layer(s: any): any?
 			ui.el("div", { key = "agent", class = "tb-field" }, {
 				ui.el("span", { class = "tb-label", text = "Agent（仅影响新会话）" }),
 				ui.el("div", { class = "tb-mem-tabs" }, agent_chips),
-				if d.agent ~= "omp"
-					then ui.el("span", {
+				if tern.runtime.os == "windows"
+					then ui.el("span", { class = "tb-label", text = "Windows 的 Bot 会话仅支持 OMP" })
+					elseif d.agent ~= "omp" then ui.el("span", {
 						class = "tb-label",
 						text = "使用 Tern ACP；推理强度由会话中的 Agent 控件管理",
 					})
@@ -3683,9 +3684,12 @@ local panel: BlockDef<any> = {
 					"将永久删除「" .. ttl .. "」的会话记录。",
 					"删除",
 					function()
-						bots.delete_session(rec.path)
-						s.hist = nil
-						s.cx:render()
+						bots.delete_session(rec.path, function(err)
+							if not s.alive or not pane_alive(s.cx.pane) then return end
+							s.hist = nil
+							if err then s.cx:toast("error", "删除历史会话失败", err) end
+							s.cx:render()
+						end)
 					end
 				)
 			end
@@ -3911,7 +3915,7 @@ local panel: BlockDef<any> = {
 		elseif act == "av-pick" and s.dialog and s.dialog.kind == "avatar" then
 			local bot_name = s.dialog.bot
 			s.dialog.picking = true
-			avatars.pick_image_macos(function(path, err)
+			avatars.pick_image(function(path, err)
 				if not s.alive or not pane_alive(s.cx.pane) then return end
 				if s.dialog and s.dialog.kind == "avatar" then s.dialog.picking = false end
 				if err then

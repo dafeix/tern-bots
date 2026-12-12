@@ -5,8 +5,10 @@ local files: { [string]: string } = {}
 local directories: { [string]: { string } } = {}
 local kv: { [string]: any } = {}
 
+local env: { [string]: string } = { HOME = "/mock home" }
 local mock = {
-	getenv = function(name: string): string? return if name == "HOME" then "/mock home" else nil end,
+	runtime = { os = "macos" },
+	getenv = function(name: string): string? return env[name] end,
 	plugin = { dir = "/mock plugin", data = "/mock data" },
 	kv = { get = function(key: string): any return kv[key] end },
 	json = {
@@ -26,6 +28,7 @@ local mock = {
 
 return {
 	api = mock,
+	env = env,
 	files = files,
 	directories = directories,
 	kv = kv,

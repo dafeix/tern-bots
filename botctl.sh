@@ -55,7 +55,22 @@ case $op in
     ;;
 esac
 
-jobs_dir="$HOME/bots/.jobs"
+bot_home=$HOME
+tern_cli=tern
+if [[ ${OS-} == Windows_NT ]]; then
+  bot_home=${USERPROFILE:-$HOME}
+  bot_home=${bot_home//\\//}
+  tern_cli=tern.com
+  if ! jq_bin=$(command -v jq); then
+    jq_bin="$(dirname -- "${BASH_SOURCE[0]}")/lib/jq.exe"
+    if [[ ! -x $jq_bin ]]; then
+      printf 'botctl: install jq for Windows and add it to PATH.\n' >&2
+      exit 1
+    fi
+  fi
+  jq() { MSYS2_ARG_CONV_EXCL='*' "$jq_bin" -b "$@"; }
+fi
+jobs_dir="$bot_home/bots/.jobs"
 
 read_job_status() {
   local jid=$1
@@ -72,7 +87,13 @@ read_job_status() {
   for ((i=0; i<count; i++)); do
     ofile=$(jq -r --argjson idx "$i" '.tasks[$idx].output_file // empty' <<< "$out")
     if [[ -n $ofile && -s $ofile ]]; then
-      out=$(jq --argjson idx "$i" --rawfile art "$ofile" '.tasks[$idx].artifact = $art | .tasks[$idx].artifact_exists = true' <<< "$out")
+      if [[ ${OS-} == Windows_NT ]]; then
+        # Some Windows jq builds cannot open Unicode paths. Bash opens the file.
+        out=$({ printf '%s\n' "$out"; jq -Rs . < "$ofile"; } |
+          jq -s --argjson idx "$i" '.[1] as $art | .[0] | .tasks[$idx] += {artifact: $art, artifact_exists: true}')
+      else
+        out=$(jq --argjson idx "$i" --rawfile art "$ofile" '.tasks[$idx].artifact = $art | .tasks[$idx].artifact_exists = true' <<< "$out")
+      fi
     fi
   done
   printf '%s\n' "$out"
@@ -102,7 +123,7 @@ if [[ $op == wait ]]; then
 fi
 
 umask 077
-request_dir=$(mktemp -d "$HOME/bots/.dispatch-XXXXXXXX")
+request_dir=$(mktemp -d "$bot_home/bots/.dispatch-XXXXXXXX")
 trap 'rm -rf "$request_dir"' EXIT
 timeout=115
 is_async=false
@@ -122,13 +143,19 @@ else
     printf '{"error":"stdin 须为单个 JSON 对象"}\n'; exit 1
   fi
   # Validate before `tern open`: once opened, tasks may start and the cleanup trap would drop their result.
-  if ! timeout=$(jq -er 'if .timeout == null then 115 else .timeout end | select(type == "number" and . >= 10 and . <= 3600) | ceil' "$request_dir/request.json"); then
+  if ! timeout=$(jq -er 'if .timeout == null then 115 else .timeout end | select(type == "number" and . >= 10 and . <= 3600) | ceil' < "$request_dir/request.json"); then
     printf '{"error":"timeout 须为 10–3600 秒"}\n'; exit 1
   fi
-  is_async=$(jq -r '.async // false' "$request_dir/request.json")
+  is_async=$(jq -r '.async // false' < "$request_dir/request.json")
 fi
 
-tern open "$request_dir/request.json"
+request_file="$request_dir/request.json"
+if [[ ${OS-} == Windows_NT ]]; then
+  request_file=$(cygpath -aw -- "$request_file")
+  MSYS2_ARG_CONV_EXCL='*' "$tern_cli" open "$request_file"
+else
+  "$tern_cli" open "$request_file"
+fi
 if [[ $is_async == true ]]; then
   limit=120
 else
@@ -136,7 +163,7 @@ else
   limit=$(( (timeout + 10) * 4 ))
 fi
 for ((i=0; i<limit; i++)); do
-  if [[ -s $request_dir/result.json ]] && reply=$(jq -ce . "$request_dir/result.json" 2>/dev/null); then
+  if [[ -s $request_dir/result.json ]] && reply=$(jq -ce . 2>/dev/null < "$request_dir/result.json"); then
     printf '%s\n' "$reply"
     # Non-zero when the request or any task failed.
     jq -e 'has("error") | not' <<< "$reply" >/dev/null || exit 1

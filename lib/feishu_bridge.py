@@ -2,7 +2,8 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-import fcntl
+import errno
+from functools import cache
 import hashlib
 import json
 import os
@@ -20,6 +21,14 @@ import uuid
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 
+
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    import msvcrt
+else:
+    import fcntl
+
+PROCESS_OPTIONS = ({"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {"start_new_session": True})
 
 ID = re.compile(r"[a-f0-9]{32}")
 CLI_TIMEOUT = 6
@@ -58,34 +67,171 @@ def read_object(raw):
     return result if isinstance(result, dict) else {}
 
 
-def executable():
+def windows_path(name):
+    for directory in os.get_exec_path():
+        path = Path(directory.strip('"'))
+        candidate = path / name
+        if path.is_absolute() and candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def cli_command():
     override = os.environ.get("TERN_FEISHU_CLI")
     if override is not None:
-        if Path(override).is_absolute() and Path(override).is_file() and os.access(override, os.X_OK):
-            return override
+        path = Path(override)
+        if path.is_absolute() and path.is_file():
+            if (WINDOWS and path.suffix.lower() == ".exe") or (not WINDOWS and os.access(path, os.X_OK)):
+                return [str(path)]
+            if path.suffix.lower() == ".py":
+                return [sys.executable, "-X", "utf8", "-I", str(path)]
         raise Failure("飞书 CLI 路径无效。")
+    if WINDOWS:
+        native = windows_path("lark-cli.exe")
+        if native:
+            return [native]
+        # npm's .cmd wrapper passes user text through cmd.exe and can install
+        # binaries on demand. Invoke the already-installed native binary instead.
+        shim = windows_path("lark-cli.cmd")
+        prefixes = [Path(shim).parent] if shim else []
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            prefixes.append(Path(appdata) / "npm")
+        for prefix in prefixes:
+            native = prefix / "node_modules/@larksuite/cli/bin/lark-cli.exe"
+            if native.is_file():
+                return [str(native)]
+        raise Failure("找不到 lark-cli.exe。请安装 Windows 版 lark-cli 后重试。")
     launcher = Path.home() / ".npm-global/bin/lark-cli"
     npm = launcher.parent.parent / "lib/node_modules/@larksuite/cli"
     # The npm entry uses env node and can auto-install. Use its already installed
     # binary when the Dock's environment has no Node (or the wrapper would install).
     binary = npm / "bin/lark-cli"
     if launcher.resolve() == npm / "scripts/run.js" and os.access(binary, os.X_OK):
-        return str(binary)
+        return [str(binary)]
     if launcher.is_file() and os.access(launcher, os.X_OK):
-        return str(launcher)
+        return [str(launcher)]
     path = shutil.which("lark-cli")
     if not path:
         raise Failure("找不到 lark-cli。请安装后重试。")
-    return str(Path(path).absolute())
+    return [str(Path(path).absolute())]
+
+
+def lock_file(handle):
+    if not WINDOWS:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return
+    # Windows byte-range locks may extend past EOF. All callers lock byte zero,
+    # including on an empty file, and closing the handle releases the lock.
+    handle.seek(0)
+    try:
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError as error:
+        if error.errno not in (errno.EACCES, errno.EAGAIN):
+            raise
+        raise BlockingIOError(error.errno, error.strerror) from None
+
+
+@cache
+def job_api():
+    import ctypes
+    from ctypes import wintypes
+
+    class Limits(ctypes.Structure):
+        _fields_ = [("process_time", ctypes.c_longlong), ("job_time", ctypes.c_longlong),
+                    ("flags", wintypes.DWORD), ("min_working_set", ctypes.c_size_t),
+                    ("max_working_set", ctypes.c_size_t), ("active_processes", wintypes.DWORD),
+                    ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD),
+                    ("scheduling_class", wintypes.DWORD)]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [("basic", Limits), ("io", ctypes.c_ulonglong * 6),
+                    ("process_memory", ctypes.c_size_t), ("job_memory", ctypes.c_size_t),
+                    ("peak_process_memory", ctypes.c_size_t), ("peak_job_memory", ctypes.c_size_t)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    def bind(name, result, *args):
+        function = getattr(kernel, name)
+        function.restype, function.argtypes = result, args
+        return function
+
+    create = bind("CreateJobObjectW", wintypes.HANDLE, ctypes.c_void_p, wintypes.LPCWSTR)
+    set_limits = bind("SetInformationJobObject", wintypes.BOOL, wintypes.HANDLE,
+                      ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    open_process = bind("OpenProcess", wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    assign = bind("AssignProcessToJobObject", wintypes.BOOL, wintypes.HANDLE, wintypes.HANDLE)
+    close = bind("CloseHandle", wintypes.BOOL, wintypes.HANDLE)
+    limits = ExtendedLimits()
+    limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    return create, set_limits, open_process, assign, close, limits
+
+
+@contextmanager
+def windows_job(pid):
+    """Keep the launcher and every descendant in one kill-on-close job."""
+    import ctypes
+
+    create, set_limits, open_process, assign, close, limits = job_api()
+    job = create(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not set_limits(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        process = open_process(0x0101, False, pid)  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+        if not process:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if not assign(job, process):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            close(process)
+        yield
+    finally:
+        close(job)
+
+
+@contextmanager
+def cli_process(argv, env):
+    options = dict(cwd=Path.home(), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **PROCESS_OPTIONS)
+    if WINDOWS:
+        # Start with a pipe gate: no CLI code can run until the child has
+        # joined the job. Args are passed as data, not interpolated into code.
+        launcher = ("import subprocess,sys\n"
+                    "if sys.stdin.buffer.read(1) != b'\\n': sys.exit(1)\n"
+                    "sys.exit(subprocess.call(sys.argv[1:], stdin=subprocess.DEVNULL, "
+                    "creationflags=subprocess.CREATE_NO_WINDOW))")
+        with subprocess.Popen([sys.executable, "-I", "-c", launcher, *argv], stdin=subprocess.PIPE, **options) as proc:
+            try:
+                with windows_job(proc.pid):
+                    with proc.stdin as control:
+                        control.write(b"\n")
+                    proc.stdin = None
+                    yield proc
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        return
+
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, **options) as proc:
+        try:
+            yield proc
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
 
 class Lark:
     def __init__(self):
-        self.executable = executable()
+        self.command = cli_command()
         self.env = dict(os.environ, LARKSUITE_CLI_NO_UPDATE_NOTIFIER="1", LARKSUITE_CLI_NO_SKILLS_NOTIFIER="1")
 
     def call(self, *args, profile=None, cancel=None, deadline=None):
-        argv = [self.executable]
+        argv = self.command.copy()
         if profile:
             argv.extend(("--profile", profile))
         argv.extend((*args, "--as", "user"))
@@ -95,26 +241,18 @@ class Lark:
         if time.monotonic() >= deadline:
             raise Failure("飞书 CLI 请求超时。")
         try:
-            with subprocess.Popen(argv, cwd=Path.home(), env=self.env, stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as proc:
-                try:
-                    while True:
-                        if cancel and cancel.is_set():
-                            raise Cancelled()
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise Failure("飞书 CLI 请求超时。")
-                        try:
-                            stdout, stderr = proc.communicate(timeout=min(remaining, 0.15) if cancel else remaining)
-                            break
-                        except subprocess.TimeoutExpired:
-                            continue
-                finally:
-                    if proc.poll() is None:
-                        try:
-                            os.killpg(proc.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
+            with cli_process(argv, self.env) as proc:
+                while True:
+                    if cancel and cancel.is_set():
+                        raise Cancelled()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise Failure("飞书 CLI 请求超时。")
+                    try:
+                        stdout, stderr = proc.communicate(timeout=min(remaining, 0.15) if cancel else remaining)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
         except OSError:
             raise Failure("无法启动飞书 CLI。") from None
         if cancel and cancel.is_set():
@@ -342,7 +480,7 @@ class Store:
     def turn(self, sid):
         with (self.root / (sid + ".lock")).open("ab") as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_file(lock)
             except BlockingIOError:
                 raise Failure("这个飞书会话已有一轮在等待回复。") from None
             yield
@@ -362,11 +500,53 @@ def agent_entry(item):
     }
 
 
+def open_image(source):
+    if not WINDOWS:
+        return os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    # Open the leaf itself: checking a path and then following it leaves a
+    # symlink race. Reject remote and device namespaces before opening.
+    if Path(source).drive.startswith("\\\\"):
+        raise Failure("请从本机文件选择头像。")
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    get_type = kernel.GetFileType
+    get_type.argtypes = (wintypes.HANDLE,)
+    get_type.restype = wintypes.DWORD
+    get_info = kernel.GetFileInformationByHandleEx
+    get_info.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    get_info.restype = wintypes.BOOL
+    close = kernel.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+    # GENERIC_READ, share read/write/delete, OPEN_EXISTING, OPEN_REPARSE_POINT.
+    handle = create(source, 0x80000000, 7, None, 3, 0x00200000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        # FILE_TYPE_DISK and FileAttributeTagInfo (attributes, reparse tag).
+        info = (wintypes.DWORD * 2)()
+        if get_type(handle) != 1 or not get_info(handle, 9, info, ctypes.sizeof(info)):
+            raise Failure("请选择本机普通图片文件。")
+        if info[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise Failure("头像不能使用链接文件。")
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        close(handle)
+        raise
+    return fd
+
+
 def local_image(source):
     if not isinstance(source, str) or not Path(source).is_absolute():
         raise Failure("请从本机文件选择头像。")
     limit = 2 * 1024 * 1024
-    with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+    with os.fdopen(open_image(source), "rb") as handle:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise Failure("头像必须是 2 MB 以内的本地图片。")
@@ -775,7 +955,7 @@ def main():
             parser.error("config requires an absolute --state-dir")
         print(json.dumps({
             "id": "tern-feishu", "name": "飞书智能体", "command": sys.executable,
-            "args": ["-I", str(Path(__file__).resolve()), "acp", "--state-dir", args.state_dir],
+            "args": ["-X", "utf8", "-I", str(Path(__file__).resolve()), "acp", "--state-dir", args.state_dir],
         }, ensure_ascii=False, indent=2))
         return 0
     try:

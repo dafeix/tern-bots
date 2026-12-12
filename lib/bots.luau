@@ -2,13 +2,14 @@
 -- Shared bot store, metadata, and prompt assembly for ~/bots/<name>/.
 -- Used by both host.luau (sidebar block) and window.luau (commands, Carly, launcher).
 
+local platform = require("./platform")
 local tern_types = require("./tern_types")
 type Child = tern_types.Child
 type TimerHandle = tern_types.TimerHandle
 type WindowCx = tern_types.WindowCx
 local tern: tern_types.Api = tern
 
-local HOME = tern.getenv("HOME") or ""
+local HOME = platform.path((if platform.windows then tern.getenv("USERPROFILE") else nil) or tern.getenv("HOME") or "")
 local BOTS = HOME .. "/bots"
 
 local bots = {}
@@ -42,7 +43,7 @@ bots.THINKING_CHOICES = { "", "off", "minimal", "low", "medium", "high", "xhigh"
 bots.RETAIN_MISSION =
 	"只保留这个 Bot 本行可复用的长期经验：有效做法、踩坑及已查明的根因、约定、用户对本行工作的偏好。不要记录项目细节、一次性任务状态、排查过程流水、临时配置、未验证的结论和任何密钥。"
 
-bots.AGENTS = { "omp", "pi", "claude", "codex" }
+bots.AGENTS = if platform.windows then { "omp" } else { "omp", "pi", "claude", "codex" }
 bots.AGENT_LABELS = { omp = "OMP", pi = "PI", claude = "Claude", codex = "Codex" }
 
 local function agent_for(json: { [string]: any }): string
@@ -104,6 +105,10 @@ local function load_claude_models(cwd: string, done: ({ string }, { [string]: st
 end
 
 function bots.load_models(agent: string, cwd: string, done: ({ string }, { [string]: string }?) -> ())
+	if platform.windows and agent ~= "omp" then
+		done({})
+		return
+	end
 	if agent == "claude" then
 		load_claude_models(cwd, done)
 		return
@@ -116,7 +121,7 @@ function bots.load_models(agent: string, cwd: string, done: ({ string }, { [stri
 	local opts: tern_types.ProcessOptions = { timeout_ms = 8000 }
 	local started = pcall(
 		tern.process.run,
-		{ "/bin/zsh", "-lc", "exec " .. command },
+		if platform.windows then { "omp.exe", "models", "--json" } else { "/bin/zsh", "-lc", "exec " .. command },
 		opts,
 		function(res: tern_types.ProcessResult)
 			local models: { string } = {}
@@ -201,25 +206,42 @@ function bots.is_recent_failure(raw: any): boolean
 	return age >= 0 and age < FAILURE_TTL
 end
 
--- `dir` -> "device:inode" for each path (symlinks followed), read-only.
--- macOS resolves case and NFC/NFD aliases to one folder, so identity is the only reliable compare.
+-- `dir` -> "device:inode" for each path (links followed), read-only.
+-- Compare real identities, not spellings: Windows has case aliases and junctions, macOS has case and NFC/NFD aliases.
 function bots.dir_identities(
 	paths: { string },
 	on_done: (ids: { [string]: string }?, err: string?, cx: WindowCx?) -> ()
 )
-	local argv = { "/usr/bin/stat", "-L", "-f", "%d:%i", "--" }
-	for _, p in paths do
-		table.insert(argv, p)
+	local argv
+	local opts: tern_types.ProcessOptions = { timeout_ms = 5000 }
+	if platform.windows then
+		local bash = platform.git_program("bin/bash.exe")
+		if not bash then
+			on_done(nil, "Windows 派单需要 Git for Windows")
+			return
+		end
+		-- MSYS executables parse a native command line differently; pass the paths on stdin.
+		argv = { bash, "-c", 'mapfile -t paths; exec /usr/bin/stat -L -c %d:%i -- "${paths[@]}"' }
+		opts.stdin = table.concat(paths, "\n") .. "\n"
+	else
+		argv = { "/usr/bin/stat", "-L", "-f", "%d:%i", "--" }
+		for _, p in paths do
+			table.insert(argv, p)
+		end
 	end
-	tern.process.run(argv, { timeout_ms = 5000 }):next(function(res, err, cx)
+	tern.process.run(argv, opts):next(function(res, err, cx)
 		if not res or res.status ~= 0 then
 			on_done(nil, err or (if res then res.stderr else "stat failed"), cx)
 			return
 		end
 		local ids: { [string]: string } = {}
 		local i = 0
-		for line in string.gmatch(res.stdout, "[^\n]+") do
+		for line in string.gmatch(res.stdout, "[^\r\n]+") do
 			i += 1
+			if not string.match(line, "^%d+:%d+$") then
+				on_done(nil, "stat 返回了无效目录标识", cx)
+				return
+			end
 			if paths[i] then ids[paths[i]] = line end
 		end
 		if i ~= #paths then
@@ -413,6 +435,10 @@ end
 -- Asks Pi's own frontmatter parser (lib/skill-check.sh) whether Pi will load a skill file with
 -- `text`; `done` gets the reason when Pi would skip it, nil when it loads or Pi is not installed.
 function bots.check_skill(text: string, done: (reason: string?) -> ())
+	if platform.windows then
+		done(nil) -- Pi's validator is unavailable; OMP still loads the skill itself.
+		return
+	end
 	local script = tern.plugin.dir .. "/lib/skill-check.sh"
 	-- Login shell for the user's PATH (pi, node), like load_models.
 	local started = pcall(function()
@@ -642,19 +668,43 @@ function bots.is_avatar_file_name(file: string): boolean
 		)
 end
 
--- Removes through `rm` without -r, which refuses directories: a folder that happens to carry
--- an avatar name is never deleted with its contents.
+-- tern.fs.remove is recursive. Never remove a directory that happens to have a managed file name.
+local function remove_files(paths: { string }, done: ((string?) -> ())?)
+	local started, problem = pcall(function()
+		local argv
+		local opts: tern_types.ProcessOptions = { timeout_ms = 5000 }
+		if platform.windows then
+			argv = platform.powershell([[
+foreach ($path in (ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd()))) {
+    try { [IO.File]::Delete($path) } catch { [Console]::Error.WriteLine($_.Exception.Message) }
+}
+]])
+			opts.stdin = tern.json.encode(paths)
+		else
+			argv = { "/bin/rm", "-f", "--" }
+			for _, path in paths do
+				table.insert(argv, path)
+			end
+		end
+		tern.process.run(argv, opts, function(res)
+			if not done then return end
+			local err = string.gsub(res.stderr, "%s+$", "")
+			if err == "" and (res.status ~= 0 or res.timed_out) then err = "无法删除文件" end
+			done(if err ~= "" then err else nil)
+		end)
+	end)
+	if not started and done then done(tostring(problem)) end
+end
+
 function bots.clear_avatar_files(name: string, keep: string?)
 	local dir = bots.dir(name)
 	local ok, entries = pcall(tern.fs.list, dir)
 	if not ok or type(entries) ~= "table" then return end
-	local argv = { "/bin/rm", "-f", "--" }
+	local paths = {}
 	for _, cand in entries do
-		if cand ~= keep and bots.is_avatar_file_name(cand) then table.insert(argv, dir .. "/" .. cand) end
+		if cand ~= keep and bots.is_avatar_file_name(cand) then table.insert(paths, dir .. "/" .. cand) end
 	end
-	if #argv > 3 then pcall(function()
-		tern.process.run(argv, { timeout_ms = 5000 }):next(function() end)
-	end) end
+	if #paths > 0 then remove_files(paths) end
 end
 
 function bots.clear_avatar(name: string)
@@ -825,62 +875,90 @@ local function extract_pi_title(t: { [string]: any }): string?
 	return nil
 end
 
--- Fills title/cwd from each file's first lines via one `head` process, then calls done().
-function bots.load_session_heads(recs: { SessionRec }, done: () -> ())
-	if #recs == 0 then return end
-	local argv = { "sh", "-c", 'for f in "$@"; do printf "@@%s\\n" "$f"; head -n 25 "$f"; done', "sh" }
-	for _, r in recs do
-		table.insert(argv, r.path)
+-- Each successful read emits its index, up to 25 space-prefixed lines, and a terminator.
+-- A failed file (or a truncated process response) is not mistaken for an empty conversation.
+local function read_session_heads(recs: { SessionRec }, done: () -> ())
+	local argv
+	local opts: tern_types.ProcessOptions = { timeout_ms = 5000 }
+	if platform.windows then
+		argv = platform.powershell([[
+$i = 0
+foreach ($path in (ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd()))) {
+    $i++
+    try { $lines = @(Get-Content -LiteralPath $path -Encoding UTF8 -TotalCount 25) } catch { continue }
+    [Console]::WriteLine('@@' + $i)
+    foreach ($line in $lines) { [Console]::WriteLine(' ' + $line) }
+    [Console]::WriteLine('@@')
+}
+]])
+		local paths = {}
+		for _, r in recs do
+			table.insert(paths, r.path)
+		end
+		opts.stdin = tern.json.encode(paths)
+	else
+		local script = [[
+i=0
+for f in "$@"; do
+	i=$((i + 1))
+	lines=$(/usr/bin/head -n 25 "$f") || continue
+	printf '@@%s\n' "$i"
+	printf '%s\n' "$lines" | /usr/bin/sed 's/^/ /'
+	printf '@@\n'
+done
+]]
+		argv = { "/bin/sh", "-c", script, "sh" }
+		for _, r in recs do
+			table.insert(argv, r.path)
+		end
 	end
-	local by_path: { [string]: SessionRec } = {}
-	for _, r in recs do
-		by_path[r.path] = r
-	end
-	tern.process.run(argv, { timeout_ms = 5000 }, function(res)
-		local cur: SessionRec? = nil
-		local line_no = 0
-		for line in string.gmatch(res.stdout, "([^\n]*)\n?") do
-			local path = string.match(line, "^@@(.+)$")
-			if path then
-				cur = by_path[path]
-				line_no = 0
-			elseif cur and line ~= "" then
-				line_no += 1
-				local ok, t = pcall(tern.json.decode, line)
-				if ok and type(t) == "table" then
-					if cur.agent == "pi" then
-						if t.type == "session" and type(t.cwd) == "string" then
-							cur.cwd = t.cwd
-						else
-							if t.type == "message" or t.type == "session_info" then cur.has_msg = true end
-							if cur.title == "" then
-								local pt = extract_pi_title(t)
-								if pt then cur.title = pt end
+	tern.process.run(argv, opts, function(res)
+		if res.status == 0 and not res.timed_out then
+			local cur: SessionRec? = nil
+			local line_no = 0
+			for line in string.gmatch(res.stdout, "[^\r\n]+") do
+				if line == "@@" then
+					if cur and cur.has_msg == nil then cur.has_msg = cur.title ~= "" end
+					cur = nil
+				elseif string.sub(line, 1, 1) == " " then
+					if cur and line_no < 25 then
+						line_no += 1
+						local ok, t = pcall(tern.json.decode, string.sub(line, 2))
+						if ok and type(t) == "table" then
+							if cur.agent == "pi" then
+								if t.type == "session" and type(t.cwd) == "string" then
+									cur.cwd = t.cwd
+								else
+									if t.type == "message" or t.type == "session_info" then cur.has_msg = true end
+									if cur.title == "" then cur.title = extract_pi_title(t) or "" end
+								end
+							elseif line_no == 1 and type(t.title) == "string" then
+								cur.title = t.title
+							elseif line_no == 2 and type(t.cwd) == "string" then
+								cur.cwd = t.cwd
+							elseif line_no >= 3 then
+								cur.has_msg = true
 							end
 						end
-					else
-						if line_no == 1 and type(t.title) == "string" then
-							cur.title = t.title
-						elseif line_no == 2 and type(t.cwd) == "string" then
-							cur.cwd = t.cwd
-						elseif line_no >= 3 then
-							cur.has_msg = true
-						end
 					end
+				else
+					local index = tonumber(string.match(line, "^@@(%d+)$"))
+					cur = if index then recs[index] else nil
+					line_no = 0
 				end
 			end
-		end
-		for _, r in recs do
-			if r.has_msg == nil then r.has_msg = r.title ~= "" end
 		end
 		done()
 	end)
 end
 
-function bots.delete_session(path: string): boolean
-	local ok, res = pcall(tern.fs.remove, path)
-	return ok and res ~= false
+function bots.load_session_heads(recs: { SessionRec }, done: () -> ())
+	if #recs == 0 then return end
+	-- Starting a missing executable can throw synchronously from panel.view.
+	if not pcall(read_session_heads, recs, done) then tern.timer(0, done) end
 end
+
+function bots.delete_session(path: string, done: (string?) -> ()) remove_files({ path }, done) end
 
 local function launch_file(dir: string, suffix: string): string
 	local path = tern.plugin.data .. "/" .. dir
@@ -912,10 +990,17 @@ function bots.build_command(
 	prompt: string?,
 	reply_file: string?,
 	tern_session_id: number?,
-	resume_agent: string?
+	resume_agent: string?,
+	cwd: string?
 ): (string, string?, string)
 	local json = bots.read_json(name)
-	local agent = if sid then (resume_agent or "omp") else agent_for(json)
+	local agent: string = if sid then (resume_agent or "omp") else agent_for(json)
+	local bash: string? = nil
+	if platform.windows then
+		if agent ~= "omp" then error("Windows 上的 Bot 会话只支持 OMP，不能启动 " .. agent, 0) end
+		bash = platform.git_program("bin/bash.exe")
+		if not bash then error("Windows 启动 OMP Bot 需要 Git for Windows 的 bash.exe", 0) end
+	end
 	local cmd = if agent == "omp" then "omp" else "tern acp " .. agent
 	local skill_dir = bots.skills_dir(name)
 	local tracked_sid: string? = nil
@@ -936,7 +1021,10 @@ function bots.build_command(
 				.. tern.json.encode(bots.RETAIN_MISSION)
 				.. "\n"
 		)
-		cmd = "TERN_BOT_HINDSIGHT_CONFIG=" .. bots.shq(overlay) .. " " .. bots.shq(tern.plugin.dir .. "/lib/omp-bot.sh")
+		cmd = "TERN_BOT_HINDSIGHT_CONFIG="
+			.. bots.shq(overlay)
+			.. (if bash then " exec /bin/bash " else " ")
+			.. bots.shq(tern.plugin.dir .. "/lib/omp-bot.sh")
 		cmd ..= " --append-system-prompt " .. bots.shq(prompt_file :: string)
 		local sessions = bots.sessions_dir(name, tern_session_id)
 		tern.fs.mkdir(sessions)
@@ -1003,6 +1091,23 @@ function bots.build_command(
 	end
 	if agent == "omp" and prompt and prompt ~= "" then
 		cmd ..= " -- " .. bots.shq(prompt)
+	end
+	if bash then
+		-- Keep POSIX quoting and arbitrary prompt text out of the PowerShell command line.
+		local script = launch_file("launch-prompts", ".sh")
+		tern.fs.write(script, "unset TERN_BOT_LAUNCH_SCRIPT\nexport MSYS2_ARG_CONV_EXCL='*'\n" .. cmd .. "\n")
+		local function ps(s: string): string return "'" .. string.gsub(s, "'", "''") .. "'" end
+		-- Pass the script path in the environment to avoid PowerShell/MSYS argument re-parsing.
+		-- The parent shell may change cwd when its startup path contains brackets.
+		cmd = platform.powershell_command(
+			"Set-Location -LiteralPath "
+				.. ps(platform.path(cwd or bots.dir(name)))
+				.. " -ErrorAction Stop; $env:TERN_BOT_LAUNCH_SCRIPT = "
+				.. ps(platform.path(script))
+				.. "; & "
+				.. ps(bash)
+				.. " -c 'set -f; IFS=; exec /bin/bash -- $TERN_BOT_LAUNCH_SCRIPT'; exit $LASTEXITCODE"
+		)
 	end
 	return cmd, tracked_sid, agent
 end

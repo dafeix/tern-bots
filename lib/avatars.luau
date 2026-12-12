@@ -1,7 +1,8 @@
 --!strict
--- Avatar helpers for Tern Bots: load image bytes into BlockCx blobs and pick macOS image files.
+-- Avatar helpers for Tern Bots: load image bytes into BlockCx blobs and pick local image files.
 
 local bots = require("./bots")
+local platform = require("./platform")
 local tern_types = require("./tern_types")
 local tern: tern_types.Api = tern
 
@@ -116,6 +117,36 @@ function avatars.pick_image_macos(on_done: (path: string?, err: string?) -> ())
 		end
 		on_done(path, nil)
 	end)
+end
+
+function avatars.pick_image(on_done: (path: string?, err: string?) -> ())
+	if not platform.windows then
+		avatars.pick_image_macos(on_done)
+		return
+	end
+	local script = [[
+Add-Type -AssemblyName System.Windows.Forms
+$picker = New-Object System.Windows.Forms.OpenFileDialog
+try {
+    $picker.Title = 'Choose bot avatar image'
+    $picker.Filter = 'Images|*.png;*.jpg;*.jpeg;*.webp;*.gif;*.svg'
+    if ($picker.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        [Console]::WriteLine($picker.FileName)
+    }
+} finally { $picker.Dispose() }
+]]
+	local started, problem = pcall(function()
+		tern.process.run(platform.powershell(script), { timeout_ms = 60000 }, function(res)
+			if res.status ~= 0 or res.timed_out then
+				local err = string.gsub(res.stderr, "%s+$", "")
+				on_done(nil, if err ~= "" then err else "打开头像选择器失败或超时")
+			else
+				local path = string.gsub(res.stdout, "[\r\n]+$", "")
+				on_done(if path ~= "" then path else nil, nil)
+			end
+		end)
+	end)
+	if not started then on_done(nil, tostring(problem)) end
 end
 
 return avatars

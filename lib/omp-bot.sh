@@ -4,11 +4,16 @@
 set -euo pipefail
 args=()
 overlay=${TERN_BOT_HINDSIGHT_CONFIG-}
-env_file=${TERN_BOT_HINDSIGHT_ENV:-$HOME/hindsight/hindsight.env}
+bot_home=$HOME
+if [[ ${OS-} == Windows_NT && -n ${USERPROFILE-} ]]; then
+  bot_home=${USERPROFILE//\\//}
+fi
+env_file=${TERN_BOT_HINDSIGHT_ENV:-$bot_home/hindsight/hindsight.env}
 if [[ -n $overlay ]]; then
   token=
   if [[ -r $env_file ]]; then
     token=$(sed -n 's/^HINDSIGHT_API_TENANT_API_KEY=//p' "$env_file" | head -n 1)
+    token=${token%$'\r'}
     token=${token#[\"\']}
     token=${token%[\"\']}
   fi

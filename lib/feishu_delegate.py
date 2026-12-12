@@ -17,7 +17,6 @@ Safety assumptions (see also the notes in the final report):
 """
 
 import argparse
-import fcntl
 import hashlib
 import importlib.util
 import json
@@ -119,7 +118,8 @@ class Store:
             raise Failure("缺少有效的插件数据目录。")
         self.root = Path(state_dir) / "feishu_delegate"
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(self.root, 0o700)
+        if not bridge.WINDOWS:
+            os.chmod(self.root, 0o700)
         self.path = self.root / "delegate.sqlite3"
         old = os.umask(0o077)
         try:
@@ -199,7 +199,7 @@ class Store:
 def locked(path):
     handle = open(path, "a+")
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        bridge.lock_file(handle)
     except OSError:
         handle.close()
         return None
@@ -950,24 +950,29 @@ class Run:
 
 
 def omp_executable():
-    return os.environ.get("TERN_FEISHU_DELEGATE_OMP") or shutil.which("omp") or ""
+    found = bridge.windows_path("omp.exe") if bridge.WINDOWS else shutil.which("omp")
+    return os.environ.get("TERN_FEISHU_DELEGATE_OMP") or found or ""
 
 
 def omp_drafter(model, label, context):
     """No-tool model call. Conversation text goes via stdin only."""
     exe = omp_executable()
-    if not exe or not os.access(exe, os.X_OK):
+    if (not exe or not os.access(exe, os.X_OK)
+            or (bridge.WINDOWS and Path(exe).suffix.lower() != ".exe")):
         raise Failure("找不到 omp。")
     lines = [f"[{c['author']}] {c['text']}" for c in context]
     prompt = "以下是聊天记录（最后一条需要回复）：\n" + "\n".join(lines) + "\n\n请起草回复。"
     argv = [exe, "-p", "--model", model, "--no-tools", "--no-session", "--no-skills", "--no-extensions",
             "--no-context-files", "--no-judge", "--no-spotlight", "--offline", "--no-rules", "--no-lsp", "--no-title",
             "--system-prompt", SYSTEM_PROMPT]
-    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
+    names = ("PATH", "HOME", "LANG", "TMPDIR")
+    if bridge.WINDOWS:
+        names += ("SYSTEMROOT", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP")
+    env = {k: os.environ[k] for k in names if k in os.environ}
     with tempfile.TemporaryDirectory(prefix="feishu-draft-") as cwd:
         try:
-            proc = subprocess.run(argv, input=prompt, capture_output=True, text=True, cwd=cwd, env=env,
-                                  timeout=MODEL_TIMEOUT, start_new_session=True)
+            proc = subprocess.run(argv, input=prompt, capture_output=True, encoding="utf-8", cwd=cwd, env=env,
+                                  timeout=MODEL_TIMEOUT, **bridge.PROCESS_OPTIONS)
         except (OSError, subprocess.TimeoutExpired):
             raise Failure("模型起草失败。") from None
     text = proc.stdout.strip()

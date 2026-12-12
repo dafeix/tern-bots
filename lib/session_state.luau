@@ -1,6 +1,7 @@
 --!strict
 -- The persistent KV contract shared by the window and sidebar block.
 local bots = require("./bots")
+local platform = require("./platform")
 local tern_types = require("./tern_types")
 local tern: tern_types.Api = tern
 
@@ -36,7 +37,7 @@ end
 
 function state.folder_tail(path: string?): string
 	if not path or path == "" then return "" end
-	return string.match(path, "([^/]+)/*$") or path
+	return string.match(platform.path(path), "([^/]+)/*$") or path
 end
 
 return state

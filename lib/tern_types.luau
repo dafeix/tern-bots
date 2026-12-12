@@ -17,12 +17,14 @@ export type EditorKey = {
 	ctrl: boolean?,
 }
 
-export type ProcessResult = { status: number, stdout: string, stderr: string }
+export type ProcessResult = { status: number, stdout: string, stderr: string, timed_out: boolean? }
 export type ProcessOptions = { timeout_ms: number?, stdin: string? }
 type SpawnOptions = { cwd: string?, stdout: ((data: string) -> ())?, exit: (() -> ())? }
 type ProcessWait = { next: (self: ProcessWait, callback: (ProcessResult?, string?, WindowCx?) -> ()) -> () }
 
 export type Api = {
+	runtime: { os: string },
+	base64: { encode: (bytes: string) -> string },
 	getenv: (name: string) -> string?,
 	plugin: { dir: string, data: string },
 	fs: {

@@ -7,6 +7,10 @@ Tern sidebar and manager for local persona Bots in `~/bots/<name>/` and Feishu a
 - Supports `omp`, `pi`, `claude`, and `codex` agents via `lib/bots.luau`.
 - CLI dispatch bridge (`botctl.sh list` / `botctl.sh dispatch`) and Carly exports (`list_bots`, `ask_bot`, `broadcast_bots`, `tidy_auto_bots`).
 
+## Windows（`win` 分支）
+
+本地 Bot 支持 OMP；已有 Pi 会话仍可在历史列表查看，但 Pi、Claude、Codex 的 Bot 启动和恢复不受此分支支持。安装 Git for Windows，并使 `omp.exe` 对 Tern 可见。用 Git Bash 运行 `botctl.sh` 时，还需要在 `PATH` 上安装 `jq`；插件不附带可执行文件。
+
 ## Development & Checks
 Requires `luau`, `lune`, `stylua`, `selene`, `shellcheck`, and Python 3.10+:
 
@@ -26,7 +30,23 @@ Requires `luau`, `lune`, `stylua`, `selene`, `shellcheck`, and Python 3.10+:
 
 ### 注册 Tern 自定义 agent
 
-需要本机 Tern、Python 3.10+ 和已授权用户身份的 lark-cli。适配器支持 macOS 和其他具备 `fcntl` 的 POSIX 环境，实测 Tern 版本为 0.9.51。CLI 优先使用 `~/.npm-global/bin/lark-cli`（已安装的 npm 包可直接调用内置二进制），其次查找 `PATH`。所需权限包括 `search:bot`、`im:chat:read`、`im:message:readonly`、`im:message.send_as_user` 和 `im:message`。生成一条 Tern 自定义 agent 的 JSON。
+需要本机 Tern、Python 3.10+ 和已授权用户身份的 lark-cli。所需权限包括 `search:bot`、`im:chat:read`、`im:message:readonly`、`im:message.send_as_user` 和 `im:message`。
+
+**Windows（`win` 分支）**：安装原生 Python 和 lark-cli（例如 `npm install -g @larksuite/cli`），用 lark-cli 完成用户授权后重启 Tern。插件直接运行已安装的 `python.exe` 和 `lark-cli.exe`，不会启动商店、自动安装或经 `.cmd` 转发。自定义安装可在启动 Tern 前设置指向原生可执行文件的绝对路径 `TERN_FEISHU_CLI` 和 `TERN_FEISHU_PYTHON`。把 Tern 的数据目录留在当前用户的私有目录下；Windows 依赖该目录的访问控制权限。
+
+如果用 Python Install Manager 安装，且 `PATH` 里只有 WindowsApps 的别名，在 Tern 启动环境中设置 `TERN_FEISHU_PYTHON` 为真实解释器路径，可用 `pymanager list --format=exe` 查看已安装解释器。仅配置 ACP 不会替侧栏和分身指定解释器。
+
+在 PowerShell 中生成 Tern 自定义 agent 的 JSON：
+
+```powershell
+$ternConfig = if ($env:TERN_CONFIG_DIR) { $env:TERN_CONFIG_DIR } else { Join-Path $env:APPDATA 'Tern' }
+$pluginDir = Join-Path $ternConfig 'plugins\tern-bots'
+$ternState = if ($env:TERN_CONFIG_DIR) { $env:TERN_CONFIG_DIR } else { Join-Path $env:LOCALAPPDATA 'Tern' }
+$stateDir = Join-Path $ternState 'plugin-data\tern-bots'
+py -3 -X utf8 -I "$pluginDir\lib\feishu_bridge.py" config --state-dir $stateDir
+```
+
+**macOS / Linux**：CLI 优先使用 `~/.npm-global/bin/lark-cli`，其次查找 `PATH`。生成配置：
 
 ```sh
 # 用 Tern 实际加载的 tern-bots 插件目录替换此路径。
@@ -36,7 +56,7 @@ python3 -I "$plugin_dir/lib/feishu_bridge.py" config \
   --state-dir "$tern_state/plugin-data/tern-bots"
 ```
 
-将生成的对象追加到 Tern `settings.json` 的 `agents.custom` 数组。保留现有项，确保 `id` 是 `tern-feishu`，然后让目标 Tern 实例重新读取设置。在 Linux 上分别按安装目录和 Tern 的数据目录填写路径，或用同一个 `TERN_CONFIG_DIR` 明确指定。命令和参数分字段录入，包含空格的路径各占一个参数。插件自身无需写入设置。
+将生成的对象追加到 Tern `settings.json` 的 `agents.custom` 数组。保留现有项，确保 `id` 是 `tern-feishu`，然后让目标 Tern 实例重新读取设置。在 Linux 上分别按安装目录和 Tern 的数据目录填写路径，或用同一个 `TERN_CONFIG_DIR` 明确指定。命令和参数分字段录入，包含空格的路径各占一个参数。插件自身无需写入设置。「大飞分身」的真实访问门禁默认关闭，平台调整不会替你启用监听或自动回复。
 
 ```json
 {
@@ -47,6 +67,8 @@ python3 -I "$plugin_dir/lib/feishu_bridge.py" config \
         "name": "飞书智能体",
         "command": "/absolute/path/to/python3",
         "args": [
+          "-X",
+          "utf8",
           "-I",
           "/absolute/path/to/tern-bots/lib/feishu_bridge.py",
           "acp",
@@ -65,10 +87,21 @@ python3 -I "$plugin_dir/lib/feishu_bridge.py" config \
 
 ### 隔离验证
 
+Windows（PowerShell）：
+
+```powershell
+py -3 -B tests/feishu_test.py
+py -3 -B tests/feishu_delegate_test.py
+py -3 -B tests/feishu_tern_smoke.py --tern (Get-Command tern).Source
+py -3 -B tests/feishu_tern_smoke.py --window --tern (Get-Command tern).Source
+```
+
+macOS / Linux：
+
 ```sh
 python3 -B tests/feishu_test.py
 python3 -B tests/feishu_tern_smoke.py --tern "$(command -v tern)"
 python3 -B tests/feishu_tern_smoke.py --offscreen --tern "$(command -v tern)"
 ```
 
-第一条验证侧栏数据协议和 ACP stdio，第二条用真实 Tern 隔离 daemon 验证自定义参数、初次打开、重开和 fixture 发送。第三条使用 `tern serve` 在可用的离屏 GPU 上验证真实侧栏、旧收藏、拖拽、资料、ACP 布局、历史和跨栏确认。macOS 若从终端进程取不到 GPU，可以为第三条追加 `--launch-services`，用独立的 Tern.app 实例运行。两种 Tern smoke 都使用临时 HOME、插件配置、显式套接字和通过 `TERN_FEISHU_CLI` 指定的合成 CLI；发送只进入临时 fixture 日志。
+Python 测试验证数据协议、ACP stdio 和分身收件逻辑。Tern daemon 测试验证 ACP 初次打开、重开和模拟发送；Windows 的 `--window` 打开一个隔离窗口，验证飞书侧栏、历史和分身收件箱。macOS / Linux 的 `--offscreen` 使用 `tern serve`；macOS 若从终端取不到 GPU，可追加 `--launch-services`，改用独立 Tern.app。Tern 测试都使用临时配置、独立端点和合成 CLI，不连接真实飞书。
