@@ -1075,6 +1075,7 @@ tern.route.open(function(req, cx)
 					else
 						sync_live_snapshot(lcx)
 						await_reply(
+							lcx,
 							pane,
 							if agent == "pi" then reply_file else nil,
 							timeout_ms,
