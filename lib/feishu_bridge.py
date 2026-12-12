@@ -136,8 +136,10 @@ class Lark:
             raise Failure("当前飞书用户缺少该操作的权限。", "rejected")
         raise Failure("飞书 CLI 请求失败。请检查账号、权限或网络后重试。")
 
-    def account(self, expected=None, **options):
-        current = self.call("whoami", **options)
+    def account(self, expected=None, profile=None, **options):
+        current = self.call("whoami", profile=profile, **options)
+        if profile is not None and current.get("profile") != profile:
+            raise Failure("飞书 CLI 返回了其他配置，已拒绝回退。", "account_changed")
         profile = nonempty(current.get("profile"))
         app = nonempty(current.get("appId"))
         brand = nonempty(current.get("brand"))
@@ -156,6 +158,7 @@ class Lark:
             raise Failure("飞书账号已切换。请重新选择智能体。", "account_changed")
         name = nonempty(data.get("name"))
         self.identity = " · ".join(part for part in (name, open_id, tenant) if part)
+        self.display_name = name or ""
         return key, profile, open_id
 
     def history_page(self, chat, profile, size=HISTORY_SIZE, start=None, cursor=None, **options):

@@ -5,6 +5,7 @@
 local bots = require("./lib/bots")
 local state = require("./lib/window-state")
 local session_state = require("./lib/session_state")
+local delegate = require("./blocks/delegate-window")
 local keys = session_state.keys
 local folder_tail = session_state.folder_tail
 
@@ -1463,7 +1464,9 @@ tern.chrome.widget("bots", {
 		local ok_f, raw_f = pcall(tern.kv.get, state.failure_key(window_key or "", tsid))
 		local fail: { [string]: any }? = if ok_f and bots.is_recent_failure(raw_f) then raw_f else nil
 		local watcher = if fail then find_watcher_bot() else nil
-		if #list == 0 and not watcher then
+		local card: { WidgetCardRow } = delegate.rows()
+		local has_replies = #card > 0
+		if #list == 0 and not watcher and not has_replies then
 			return {
 				text = "Bots",
 				tone = "muted",
@@ -1474,7 +1477,6 @@ tern.chrome.widget("bots", {
 
 		local working = 0
 		local waiting = 0
-		local card: { WidgetCardRow } = {}
 		for _, e in list do
 			local st_label = "空闲"
 			local tone = "muted"
@@ -1533,10 +1535,15 @@ tern.chrome.widget("bots", {
 			summary = tostring(#list) .. " 在线"
 		end
 
+		if has_replies then
+			summary = if #list == 0 and not watcher
+				then "大飞分身 · 待回复"
+				else summary .. " · 飞书待回复"
+		end
 		return {
 			text = summary,
-			tone = tone,
-			command = "plugin.tern-bots.sidebar",
+			tone = if has_replies and tone == "muted" then "accent" else tone,
+			command = if has_replies then "plugin.tern-bots.feishu-replies" else "plugin.tern-bots.sidebar",
 			card = card,
 		}
 	end,
@@ -1589,6 +1596,10 @@ end
 
 tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
 	if ev.widget ~= "bots" then return nil end
+	if ev.row == "feishu-inbox" and ev.act == "open-feishu-inbox" then
+		delegate.open(cx)
+		return true
+	end
 	local shown = string.match(ev.act, "^diagnose=(%x+)$")
 	if ev.row == "diagnose-last" and shown then
 		local tsid = current_session_id(cx)
@@ -1629,6 +1640,14 @@ tern.command({
 	keys = { if tern.runtime.os == "macos" then "ctrl+alt+cmd+b" else "ctrl+alt+shift+b" },
 	run = function(cx) toggle_sidebar(cx) end,
 })
+
+tern.command({
+	id = "feishu-replies",
+	title = "飞书 · 大飞分身回复建议",
+	icon = "user",
+	run = function(cx) delegate.open(cx) end,
+})
+delegate.start()
 
 tern.command({
 	id = "talk",
@@ -2149,6 +2168,8 @@ tern.route.link(function(link: any, cx: WindowCx)
 		else
 			cx:toast("info", "最近没有失败的终端命令")
 		end
+	elseif payload.op == "open_inbox" then
+		delegate.open(cx, if type(payload.id) == "string" and payload.id ~= "" then payload.id else nil)
 	elseif payload.op == "close_sidebar" and type(payload.pane) == "number" then
 		close_sidebar(cx, payload.pane)
 	elseif payload.op == "focus_pane" and type(payload.pane) == "number" then

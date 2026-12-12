@@ -7,6 +7,7 @@ local avatars = require("../lib/avatars")
 local templates = require("../lib/templates")
 local tf = require("../lib/textfield")
 local feishu = require("./feishu")
+local delegate = require("./delegate")
 local window_state = require("../lib/window-state")
 local session_state = require("../lib/session_state")
 local keys = session_state.keys
@@ -324,6 +325,7 @@ local function render_member(s: any, m: any, p: any): any
 	end
 	table.insert(kids, render_avatar_wrap(s, m, p.live, p.docked))
 	local top: { any } = { ui.el("span", { class = "tb-row-name", text = m.name }) }
+	if p.badge then table.insert(top, p.badge) end
 	for _, node in (p.tags or {}) :: { any } do
 		table.insert(top, node)
 	end
@@ -331,10 +333,11 @@ local function render_member(s: any, m: any, p: any): any
 		kids,
 		ui.el("div", { class = "tb-row-info" }, {
 			ui.el("div", { class = "tb-row-top" }, top),
-			ui.el("span", { class = p.sub_class or "tb-row-sub", text = p.sub }),
+			if p.sub then ui.el("span", { class = p.sub_class or "tb-row-sub", text = p.sub }) else nil,
 		})
 	)
 	if not s.multi_mode then
+		if p.switch then table.insert(kids, p.switch) end
 		table.insert(
 			kids,
 			ui.el("button", {
@@ -531,6 +534,7 @@ end
 local function feishu_row(s: any, member: any): any
 	local f = s.feishu
 	local key = member.key
+	local personal = delegate.member(s) == member
 	local live = if member.session then s.feishu_panes[member.session] else nil
 	local expanded = f.expanded == key and not s.multi_mode
 	local result = s.dispatch_result
@@ -546,11 +550,28 @@ local function feishu_row(s: any, member: any): any
 		else "未绑定单聊"
 	local tags: { any } = {}
 	if member.role ~= "" then table.insert(tags, ui.el("span", { class = "tb-row-age", text = member.role })) end
-	table.insert(tags, ui.el("span", { class = "tb-row-age", text = status }))
+	if not personal or live or waiting then
+		table.insert(tags, ui.el("span", { class = "tb-row-age", text = status }))
+	end
 	local menu = feishu_actions(member, live)
 	local available = member.chat_id ~= ""
-	local tree = if expanded
-		then ui.el("div", { key = "tree:" .. key, class = "tb-tree" }, {
+	local tree = if not expanded
+		then nil
+		elseif personal then ui.el("div", { key = "tree:" .. key, class = "tb-personal-tree" }, {
+			delegate.entry(s),
+			ui.el("div", { key = "p2p", class = "tb-personal-actions" }, {
+				btn(
+					if live and live.parked
+						then "恢复飞书单聊"
+						elseif live then "聚焦飞书单聊"
+						else "打开飞书单聊",
+					menu[1].id,
+					{ size = "sm", variant = "ghost", menu = menu }
+				),
+				if available then btn("分屏", "feishu-split=" .. key, { size = "sm", variant = "ghost" }) else nil,
+			}),
+		})
+		else ui.el("div", { key = "tree:" .. key, class = "tb-tree" }, {
 			session_row({
 				key = "p2p",
 				name = "飞书单聊",
@@ -584,7 +605,6 @@ local function feishu_row(s: any, member: any): any
 					else nil,
 			}),
 		})
-		else nil
 	return render_member(s, member, {
 		selected = f.sel == key,
 		expanded = expanded,
@@ -592,8 +612,10 @@ local function feishu_row(s: any, member: any): any
 		checked = f.selected[key] ~= nil,
 		live = if state then { state = state } else nil,
 		docked = true,
+		switch = if personal then delegate.switch(s) else nil,
+		badge = if personal then delegate.unread_badge(s) else nil,
 		tags = tags,
-		sub = member.about,
+		sub = if personal then nil else member.about,
 		fold = "feishu-select=" .. key,
 		click = (if s.multi_mode then "feishu-multi=" else "feishu-select=") .. key,
 		menu = menu,
@@ -2002,7 +2024,7 @@ local function build_layer(s: any): any?
 	end
 
 	local d = s.dialog
-	if not d then return nil end
+	if not d then return if s.delegate.notice then ui.col({ delegate.toast(s) }) else nil end
 	if string.sub(d.kind, 1, 7) == "feishu-" then return feishu_layer(s, d) end
 
 	if d.kind == "new" then
@@ -2625,6 +2647,7 @@ local panel: BlockDef<any> = {
 			query = tf.new(""),
 			page = if type(saved) == "table" and saved.source == "feishu" then "feishu" else "team",
 			feishu = feishu.new(),
+			delegate = delegate.init(),
 			ask = tf.new(""),
 			window = args[1] or "",
 			discover_after = 0,
@@ -2641,6 +2664,7 @@ local panel: BlockDef<any> = {
 					return
 				end
 				if not s.confirm then feishu.tick(s) end
+				delegate.tick(s)
 				if not s.dialog and not s.confirm then
 					local changed = refresh_window(s, nil)
 					if tern.now() >= s.bots_due then changed = reload_bots(s, true) or changed end
@@ -2691,6 +2715,16 @@ local panel: BlockDef<any> = {
 		end
 		if s.dispatch_result then
 			table.insert(more, { id = "feishu-results", label = "查看最近派单结果", icon = "doc" })
+		end
+		if cloud and not delegate.member(s) then
+			table.insert(more, { id = "delegate-open", label = "大飞分身 · 回复建议", icon = "user" })
+			table.insert(more, {
+				id = "delegate-toggle",
+				label = if s.delegate.summary.enabled
+					then "关闭大飞分身收件监听"
+					else "开启大飞分身收件监听",
+				icon = "user",
+			})
 		end
 
 		local header = ui.el("div", { key = "nav", class = "tb-nav" }, {
@@ -3334,6 +3368,17 @@ local panel: BlockDef<any> = {
 	end,
 
 	event = function(s, ev, cx)
+		if
+			ev.ev == "action"
+			and ev.act == "delegate-notice"
+			and type(ev.value) == "string"
+			and not s.confirm
+			and not s.dialog
+		then
+			delegate.notice(s, ev.value)
+			cx:render()
+			return
+		end
 		if ev.ev == "action" and ev.act == "feishu-panes-changed" then
 			if refresh_window(s, if type(ev.value) == "string" then ev.value else ev.window) then cx:render() end
 			return
@@ -3474,6 +3519,13 @@ local panel: BlockDef<any> = {
 		local cloud = s.page == "feishu"
 		local source = if cloud then s.feishu else s
 		local q = member_query(s)
+		if act == "delegate-open" then
+			dispatch_window(s, { op = "open_inbox", id = val }, ev.window or s.window)
+			return
+		elseif cloud and not s.dialog and act == "delegate-toggle" then
+			delegate.toggle(s)
+			return
+		end
 		if s.dialog and feishu_dialog_event(s, s.dialog, act, val) then
 			cx:render()
 			return

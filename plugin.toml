@@ -12,3 +12,8 @@ styles = ["styles.css"]
 id = "panel"
 title = "Bots"
 icon = "sparkle"
+
+[[blocks]]
+id = "inbox"
+title = "大飞分身 · 回复建议"
+icon = "user"
