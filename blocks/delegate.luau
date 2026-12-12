@@ -293,6 +293,7 @@ local function settings_view(s: any, d: any): any
 			{ "direct", "本人私聊" },
 			{ "group_at", "群里点名 @ 我" },
 			{ "muted", "静音提醒" },
+			{ "prefix", "回复前缀「" .. (p.prefix_text or "【AI 自动回复】") .. "」" },
 		}
 	do
 		local key, label = toggle[1], toggle[2]
@@ -327,6 +328,29 @@ local function settings_view(s: any, d: any): any
 			ui.node("input", { key = item[1], text = field.text, cursor = tf.utf16(field), placeholder = item[3] })
 		)
 	end
+	table.insert(
+		contents,
+		note(
+			"自动回复：限时内新收到的消息，「稳妥」草稿会直接发出（开头带标识）；重要、手改过的不会发。"
+		)
+	)
+	local left = (tonumber(p.auto_until) or 0) - os.time() * 1000
+	table.insert(
+		contents,
+		ui.el("div", { key = "auto", class = "tb-foot wrap" }, {
+			action(
+				if left > 0
+					then "自动回复中 · 剩 " .. tostring(math.ceil(left / 60000)) .. " 分钟"
+					else "自动回复：关",
+				nil,
+				{ key = "auto-state", primary = left > 0 }
+			),
+			if left > 0 then action("停止", "delegate-auto=0", { key = "auto-0" }) else nil,
+			action("30 分钟", "delegate-auto=30", { key = "auto-30" }),
+			action("1 小时", "delegate-auto=60", { key = "auto-60" }),
+			action("2 小时", "delegate-auto=120", { key = "auto-120" }),
+		})
+	)
 	table.insert(
 		contents,
 		note("手动关闭不补扫关闭期间的消息，保留已有建议。静音只关闭提醒。")
@@ -375,6 +399,10 @@ local function header(s: any, d: any): any
 	local p = s.delegate.summary
 	local low = low_count(d)
 	local summary = if p.enabled then "监听开" else "监听关"
+	local auto_left = (tonumber(p.auto_until) or 0) - os.time() * 1000
+	if auto_left > 0 then
+		summary ..= " · 自动回复剩 " .. tostring(math.ceil(auto_left / 60000)) .. " 分钟"
+	end
 	if p.muted then
 		summary ..= " · 静音"
 	end
@@ -794,6 +822,24 @@ function D.event(s: any, act: string, value: string?, confirm: any): boolean
 			"全部忽略",
 			function() write({ op = "ignore_low" }) end
 		)
+	elseif act == "delegate-auto" then
+		local minutes = tonumber(value) or 0
+		local run = function() write({ op = "auto", minutes = minutes }) end
+		if minutes <= 0 then
+			run()
+		else
+			confirm(
+				s,
+				"开启自动回复？",
+				"接下来 "
+					.. tostring(minutes)
+					.. " 分钟内收到的新消息，「稳妥」草稿会不经确认直接发出，开头带「"
+					.. (s.delegate.summary.prefix_text or "")
+					.. "」。重要消息、手改过的草稿不会自动发。",
+				"开启",
+				run
+			)
+		end
 	elseif act == "delegate-earlier" then
 		d.earlier = not d.earlier
 	elseif act == "delegate-settings" then
@@ -803,6 +849,7 @@ function D.event(s: any, act: string, value: string?, confirm: any): boolean
 			direct = settings.direct == true,
 			group_at = settings.group_at == true,
 			muted = p.muted == true,
+			prefix = p.prefix == true,
 			["delegate-chats"] = tf.new(table.concat(settings.direct_chats or {}, ", ")),
 			["delegate-groups"] = tf.new(table.concat(settings.group_chats or {}, ", ")),
 			["delegate-model"] = tf.new(settings.model or ""),
@@ -812,7 +859,7 @@ function D.event(s: any, act: string, value: string?, confirm: any): boolean
 	elseif
 		act == "delegate-setting"
 		and d.config
-		and (value == "direct" or value == "group_at" or value == "muted")
+		and (value == "direct" or value == "group_at" or value == "muted" or value == "prefix")
 	then
 		d.config[value] = not d.config[value]
 	elseif act == "delegate-configure" and d.config then
@@ -829,6 +876,7 @@ function D.event(s: any, act: string, value: string?, confirm: any): boolean
 			direct = c.direct,
 			group_at = c.group_at,
 			muted = c.muted,
+			prefix = c.prefix,
 			direct_chats = chat_ids("delegate-chats"),
 			group_chats = chat_ids("delegate-groups"),
 			model = string.match(c["delegate-model"].text, "^%s*(.-)%s*$"),
@@ -865,6 +913,9 @@ function D.event(s: any, act: string, value: string?, confirm: any): boolean
 				.. " → "
 				.. (row.target or row.label or "")
 				.. "\n将引用本轮最新消息。"
+				.. (if s.delegate.summary.prefix
+					then "\n发出时会在开头加一行「" .. (s.delegate.summary.prefix_text or "") .. "」。"
+					else "")
 				.. (if d.review or row.stale then "请确认你已看过新消息。" else "")
 				.. "\n\n"
 				.. text

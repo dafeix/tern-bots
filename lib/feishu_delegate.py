@@ -44,7 +44,10 @@ DEFAULT_APP = "cli_ab9152c634789d0b"  # the 大飞分身 app; --as user is alway
 HEALTH = {"off", "unverified", "ok", "partial", "gated", "unconfigured", "identity_mismatch", "signed_out",
           "rejected", "error"}
 UPDATE_SETTING = {k: f"UPDATE settings SET {k} = ?" for k in
-                  ("direct", "group_at", "muted", "direct_chats", "group_chats", "model")}
+                  ("direct", "group_at", "muted", "prefix", "direct_chats", "group_chats", "model")}
+AI_PREFIX = "【AI 自动回复】"  # prepended on its own line to sent replies while the prefix switch is on
+AUTO_MAX_MINUTES = 480
+AUTO_BATCH = 5
 OVERLAP_MS = 5 * 60 * 1000
 MAX_PAGES = 3
 DIRECT_AUTO = 20  # empty direct list = every private chat; scan the most recently active ones
@@ -150,6 +153,13 @@ class Store:
                 db.execute("ALTER TABLE items ADD COLUMN options TEXT NOT NULL DEFAULT '[]'")
             if "priority" not in {r[1] for r in db.execute("PRAGMA table_info(items)")}:
                 db.execute("ALTER TABLE items ADD COLUMN priority INTEGER NOT NULL DEFAULT 1")
+            if "prefix" not in {r[1] for r in db.execute("PRAGMA table_info(settings)")}:
+                db.execute("ALTER TABLE settings ADD COLUMN prefix INTEGER NOT NULL DEFAULT 0")
+            if "auto_until" not in {r[1] for r in db.execute("PRAGMA table_info(settings)")}:
+                db.execute("ALTER TABLE settings ADD COLUMN auto_until INTEGER NOT NULL DEFAULT 0")
+                db.execute("ALTER TABLE settings ADD COLUMN auto_since INTEGER NOT NULL DEFAULT 0")
+            if "auto" not in {r[1] for r in db.execute("PRAGMA table_info(items)")}:
+                db.execute("ALTER TABLE items ADD COLUMN auto INTEGER NOT NULL DEFAULT 0")
             if "alerted" not in {r[1] for r in db.execute("PRAGMA table_info(items)")}:
                 db.execute("ALTER TABLE items ADD COLUMN alerted INTEGER NOT NULL DEFAULT 0")
             if "first" not in {r[1] for r in db.execute("PRAGMA table_info(items)")}:
@@ -205,6 +215,8 @@ def view_status(store, db=None):
             COALESCE(SUM(priority = 2), 0) FROM items WHERE account = ? AND state = 'pending'""",
                                          (s["bound"],)).fetchone()
     return {"enabled": bool(s["enabled"]), "muted": bool(s["muted"]), "count": count, "unread": unread, "high": high,
+            "prefix": bool(s["prefix"]), "prefix_text": AI_PREFIX,
+            "auto_until": s["auto_until"] if s["enabled"] and s["auto_until"] > now() else 0,
             "health": s["health"] if s["enabled"] else "off", "identity": s["identity"],
             "settings": {"direct": bool(s["direct"]), "group_at": bool(s["group_at"]),
                          "direct_chats": s["direct_chats"],
@@ -239,7 +251,7 @@ def configure(store, request):
         db.execute("BEGIN IMMEDIATE")
         s = store.settings(db)
         update = {}
-        for key in ("direct", "group_at", "muted"):
+        for key in ("direct", "group_at", "muted", "prefix"):
             if key in request:
                 if not isinstance(request[key], bool):
                     raise Failure(f"{key} 必须是布尔值。")
@@ -256,7 +268,7 @@ def configure(store, request):
             if not isinstance(model, str) or (model and not MODEL.fullmatch(model)):
                 raise Failure("模型必须是精确的 provider/model，或留空。")
             update["model"] = model
-        if set(update) - {"muted"}:
+        if set(update) - {"muted", "prefix"}:  # presentation-only switches never invalidate scans or drafts
             db.execute("UPDATE settings SET ver = ver + 1")
             after = dict(s, **{k: (json.loads(v) if k.endswith("_chats") else v) for k, v in update.items()})
             # A chat entering or leaving coverage (list change or direct/group_at flag) gets a floor, so
@@ -275,6 +287,52 @@ def configure(store, request):
                 AND edited = 0 AND draft = ''""")
         db.execute("COMMIT")
     return view_status(store)
+
+
+def set_auto(store, request):
+    minutes = request.get("minutes")
+    if not isinstance(minutes, int) or isinstance(minutes, bool) or not 0 <= minutes <= AUTO_MAX_MINUTES:
+        raise Failure(f"自动回复时长必须是 0 到 {AUTO_MAX_MINUTES} 分钟。")
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        s = store.settings(db)
+        if minutes and not (s["enabled"] and s["bound"] and s["model"]):
+            db.execute("COMMIT")
+            raise Failure("需要先开启监听、绑定账号并选好起草模型。")
+        # The window only covers messages arriving after it opens; the existing backlog is never auto-sent.
+        db.execute("UPDATE settings SET auto_until = ?, auto_since = ?",
+                   (now() + minutes * 60000 if minutes else 0, now()))
+        db.execute("COMMIT")
+    return view_status(store)
+
+
+def auto_send(store, cli_factory=None):
+    """Sends ready default drafts inside an open window. Each item is tried at most once per message (items.auto),
+    and anything the model flagged important, the user touched, or that went stale is left for a human."""
+    sent = 0
+    for _ in range(AUTO_BATCH):
+        with store.connect() as db:
+            s = store.settings(db)
+            if not (s["enabled"] and s["bound"] and s["auto_until"] > now()):
+                return sent
+            db.row_factory = sqlite3.Row
+            rows = db.execute("""SELECT * FROM items WHERE account = ? AND state = 'pending' AND auto = 0 AND stale = 0
+                AND edited = 0 AND send_state = '' AND gen_state = 'done' AND draft != '' AND priority < 2
+                AND created >= ? ORDER BY created""", (s["bound"], s["auto_since"])).fetchall()
+            row = next((r for r in rows if in_scope(s, r["chat"], r["source"])), None)
+            if row is None:
+                return sent
+            claimed = db.execute("UPDATE items SET auto = 1 WHERE id = ? AND rev = ? AND auto = 0",
+                                 (row["id"], row["rev"])).rowcount
+        if not claimed:
+            continue
+        try:
+            send(store, {"id": row["id"], "rev": row["rev"], "text": row["draft"], "confirmed": True},
+                 cli_factory, auto=True)
+            sent += 1
+        except Failure:
+            continue  # stays pending for the user; not retried for this message
+    return sent
 
 
 def covered(s):
@@ -791,7 +849,7 @@ class Run:
         reset = "" if cur["edited"] else ", draft = '', options = '[]', gen_state = 'queued', priority = 1"
         # A hand-edited draft survives, flagged stale until the user reviews it against the new message.
         db.execute(f"""UPDATE items SET message_id = ?, created = ?, context = ?, target = ?, label = ?,
-            threaded = ?, stale = ?, unread = 1, alerted = 0, rev = rev + 1, gen = gen + 1{reset} WHERE id = ?""",
+            threaded = ?, stale = ?, unread = 1, alerted = 0, auto = 0, rev = rev + 1, gen = gen + 1{reset} WHERE id = ?""",
                    (m["message_id"], m["created_at"], json.dumps(merged, ensure_ascii=False), target, name,
                     threaded, 1 if cur["edited"] else 0, cur["id"]))
         return True
@@ -1002,7 +1060,8 @@ def run_drafts(store, cli_factory=None, drafter=omp_drafter):
             run.cli = resolve_factory(cli_factory, store)()
             health = run.verify()
             if health == "ok":
-                return {"drafted": run.draft()}
+                drafted = run.draft()
+                return {"drafted": drafted, "sent": auto_send(store, cli_factory)}
         except Failure as error:
             health = failure_health(error)
         return {"health": health}
@@ -1010,15 +1069,17 @@ def run_drafts(store, cli_factory=None, drafter=omp_drafter):
 
 # ---------- confirmed send ----------
 
-def send_gate(store, db, ver, account):
+def send_gate(store, db, ver, account, auto=False):
     """Fail-closed check (inside the claim transaction) of everything that races with toggle/configure."""
     s = store.settings(db)
     if not s["enabled"] or s["ver"] != ver or s["bound"] != account:
         raise Failure("个人分身已关闭或配置已变化，已阻止发送。")
+    if auto and s["auto_until"] <= now():
+        raise Failure("自动回复已结束，已阻止发送。")
     return s
 
 
-def send(store, request, cli_factory=None):
+def send(store, request, cli_factory=None, auto=False):
     if request.get("confirmed") is not True:
         raise Failure("发送需要明确确认。")
     text = bridge.validate_text(request.get("text"))
@@ -1054,7 +1115,7 @@ def send(store, request, cli_factory=None):
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         try:
-            current = send_gate(store, db, ver, key)
+            current = send_gate(store, db, ver, key, auto)
             if not in_scope(current, row["chat"], row["source"]):
                 raise Failure("该会话已不在监控范围，已阻止发送。")
             # The confirmed text is what gets sent; it is stored as the draft under the same rev guard.
@@ -1064,9 +1125,10 @@ def send(store, request, cli_factory=None):
             db.execute("COMMIT")
     if not claim:
         raise Failure("该项已变化，已阻止发送。请刷新后重试。")
-    digest = hashlib.sha256(f"{row['id']}:{row['rev']}:{text}".encode()).hexdigest()[:32]
+    body = f"{AI_PREFIX}\n{text}" if s["prefix"] or auto else text  # unattended replies are always labelled
+    digest = hashlib.sha256(f"{row['id']}:{row['rev']}:{body}".encode()).hexdigest()[:32]
     # lark-cli +messages-reply documents --idempotency-key (max 50 chars); verified via --help.
-    args = ["im", "+messages-reply", "--message-id", row["message_id"], "--text", text,
+    args = ["im", "+messages-reply", "--message-id", row["message_id"], "--text", body,
             "--idempotency-key", digest]
     if row["threaded"]:  # only when the Feishu message itself carries thread_id/root_id
         args.append("--reply-in-thread")
@@ -1105,6 +1167,8 @@ def handle(store, request, cli_factory=None):
         return regenerate(store, request)
     if op == "ignore_low":
         return ignore_low(store, request)
+    if op == "auto":
+        return set_auto(store, request)
     if op == "restore":
         return restore(store, request)
     if op == "notify":

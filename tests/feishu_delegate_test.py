@@ -602,6 +602,69 @@ class Rounds(Sending):
         self.assertEqual(len(self.send(merged)["rows"]), 1)
         self.assertEqual(self.world["sent"][0][3], "b")  # quotes the latest message
 
+    def test_prefix_switch_marks_sent_reply_as_ai_and_stays_off_by_default(self):
+        row = self.setup_item()
+        self.assertFalse(self.op(op="status")["prefix"])
+        ver = self.store.settings()["ver"]
+        self.assertTrue(self.op(op="configure", prefix=True)["prefix"])
+        self.assertEqual(self.store.settings()["ver"], ver)  # presentation only: scans and drafts stay valid
+        self.send(row, text="好的")
+        sent = self.world["sent"][0]
+        self.assertEqual(sent[sent.index("--text") + 1], d.AI_PREFIX + "\n好的")
+
+    def auto_world(self, minutes=30):
+        self.enable(direct=True, direct_chats=[DM], model="p/m")
+        self.scan(interval_ms=0)  # first scan binds the account
+        self.op(op="auto", minutes=minutes)
+
+    def test_auto_window_sends_new_message_reply_labelled_and_marks_done(self):
+        self.auto_world()
+        self.world["messages"][DM] = [raw("m1", "ou_a", self.ms(1), "问题")]
+        self.worker()
+        sent = self.world["sent"]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][sent[0].index("--text") + 1], d.AI_PREFIX + "\n草稿:问题")  # label even with prefix off
+        self.assertEqual(self.rows()[0]["state"], "done")
+
+    def test_auto_window_never_sends_backlog_or_after_expiry_or_when_off(self):
+        self.setup_item("旧")  # drafted before any window
+        self.op(op="auto", minutes=30)
+        with self.store.connect() as db:  # fixture timestamps are in the future; pin the window start after them
+            db.execute("UPDATE settings SET auto_since = ?", (self.ms(5),))
+        self.worker()
+        self.assertEqual(self.world["sent"], [])
+        with self.store.connect() as db:  # window expired
+            db.execute("UPDATE settings SET auto_until = ?", (d.now() - 1,))
+        self.world["messages"][DM].append(raw("m2", "ou_a", self.ms(6), "新"))
+        self.worker()
+        self.assertEqual(self.world["sent"], [])
+        self.assertEqual(self.op(op="status")["auto_until"], 0)
+        self.assertEqual(len([r for r in self.rows() if r["state"] == "pending"]), 1)
+
+    def test_auto_window_leaves_important_replies_for_the_human(self):
+        self.auto_world()
+        self.world["messages"][DM] = [raw("m1", "ou_a", self.ms(1), "急事")]
+        self.scan(interval_ms=0)
+        urgent = lambda m, label, ctx: {"priority": 2, "reply": True, "options": [{"tone": "稳妥", "text": "x"}]}
+        d.run_drafts(self.store, lambda: FakeLark(self.world), urgent)
+        self.assertEqual(self.world["sent"], [])
+        self.assertEqual(self.rows()[0]["state"], "pending")
+
+    def test_auto_requires_ready_setup_and_valid_minutes(self):
+        with self.assertRaises(d.Failure):
+            self.op(op="auto", minutes=30)  # monitoring off
+        self.enable(direct=True, direct_chats=[DM], model="p/m")
+        self.scan(interval_ms=0)
+        for bad in (-1, d.AUTO_MAX_MINUTES + 1, True, "30"):
+            with self.assertRaises(d.Failure):
+                self.op(op="auto", minutes=bad)
+
+    def test_no_prefix_when_switch_off(self):
+        row = self.setup_item()
+        self.send(row, text="好的")
+        sent = self.world["sent"][0]
+        self.assertEqual(sent[sent.index("--text") + 1], "好的")
+
     def test_confirmed_edited_text_is_sent(self):
         row = self.setup_item()
         self.send(row, text="确认时改过的正文")
