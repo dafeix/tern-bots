@@ -150,6 +150,8 @@ class Store:
                 db.execute("ALTER TABLE items ADD COLUMN options TEXT NOT NULL DEFAULT '[]'")
             if "priority" not in {r[1] for r in db.execute("PRAGMA table_info(items)")}:
                 db.execute("ALTER TABLE items ADD COLUMN priority INTEGER NOT NULL DEFAULT 1")
+            if "alerted" not in {r[1] for r in db.execute("PRAGMA table_info(items)")}:
+                db.execute("ALTER TABLE items ADD COLUMN alerted INTEGER NOT NULL DEFAULT 0")
             if "first" not in {r[1] for r in db.execute("PRAGMA table_info(items)")}:
                 db.execute("ALTER TABLE items ADD COLUMN first TEXT NOT NULL DEFAULT ''")
             db.execute("CREATE TABLE IF NOT EXISTS floors (chat TEXT PRIMARY KEY, floor INTEGER NOT NULL)")
@@ -199,9 +201,10 @@ def locked(path):
 def view_status(store, db=None):
     s = store.settings(db)
     with (store.connect() if db is None else _same(db)) as db:
-        count, unread = db.execute("""SELECT COUNT(*), COALESCE(SUM(unread), 0) FROM items
-            WHERE account = ? AND state = 'pending'""", (s["bound"],)).fetchone()
-    return {"enabled": bool(s["enabled"]), "muted": bool(s["muted"]), "count": count, "unread": unread,
+        count, unread, high = db.execute("""SELECT COUNT(*), COALESCE(SUM(unread), 0),
+            COALESCE(SUM(priority = 2), 0) FROM items WHERE account = ? AND state = 'pending'""",
+                                         (s["bound"],)).fetchone()
+    return {"enabled": bool(s["enabled"]), "muted": bool(s["muted"]), "count": count, "unread": unread, "high": high,
             "health": s["health"] if s["enabled"] else "off", "identity": s["identity"],
             "settings": {"direct": bool(s["direct"]), "group_at": bool(s["group_at"]),
                          "direct_chats": s["direct_chats"],
@@ -374,6 +377,18 @@ def restore(store, request):
     return list_items(store)
 
 
+def ignore_low(store, request):
+    """Bulk-ignore every pending round the model marked low priority. Hand-edited drafts and sends in flight are kept."""
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        account = store.settings(db)["bound"]
+        ignored = db.execute("""UPDATE items SET state = 'ignored', rev = rev + 1, gen = gen + 1, context = '[]',
+            draft = '', options = '[]' WHERE account = ? AND state = 'pending' AND priority = 0 AND edited = 0
+            AND send_state = ''""", (account,)).rowcount
+        db.execute("COMMIT")
+    return dict(list_items(store), ignored=ignored)
+
+
 def regenerate(store, request):
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -416,17 +431,21 @@ def notify(store):
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         s = store.settings(db)
-        ids = []
+        ids, urgent = [], []
         if s["enabled"] and not s["muted"]:
             ids = [r[0] for r in db.execute("""SELECT id FROM items WHERE account = ? AND state = 'pending'
                 AND notified = 0 ORDER BY created DESC""", (s["bound"],))]
             db.executemany("UPDATE items SET notified = 1 WHERE id = ?", [(i,) for i in ids])
+            # Priority is only known after drafting, so urgency is claimed separately from first sight.
+            urgent = [r[0] for r in db.execute("""SELECT id FROM items WHERE account = ? AND state = 'pending'
+                AND priority = 2 AND alerted = 0 ORDER BY created DESC""", (s["bound"],))]
+            db.executemany("UPDATE items SET alerted = 1 WHERE id = ?", [(i,) for i in urgent])
         db.execute("COMMIT")
-        pending = db.execute("SELECT COUNT(*) FROM items WHERE account = ? AND state = 'pending'",
-                             (s["bound"],)).fetchone()[0]
+        pending, high = db.execute("""SELECT COUNT(*), COALESCE(SUM(priority = 2), 0) FROM items
+            WHERE account = ? AND state = 'pending'""", (s["bound"],)).fetchone()
         needs_draft = drafts_ready(db, s)
-    return {"id": ids[0] if ids else None, "count": len(ids), "pending": pending,
-            "enabled": bool(s["enabled"]), "needs_draft": needs_draft}
+    return {"id": ids[0] if ids else None, "count": len(ids), "pending": pending, "high": high,
+            "urgent": len(urgent), "enabled": bool(s["enabled"]), "needs_draft": needs_draft}
 
 
 # ---------- Feishu message helpers ----------
@@ -772,7 +791,7 @@ class Run:
         reset = "" if cur["edited"] else ", draft = '', options = '[]', gen_state = 'queued', priority = 1"
         # A hand-edited draft survives, flagged stale until the user reviews it against the new message.
         db.execute(f"""UPDATE items SET message_id = ?, created = ?, context = ?, target = ?, label = ?,
-            threaded = ?, stale = ?, unread = 1, rev = rev + 1, gen = gen + 1{reset} WHERE id = ?""",
+            threaded = ?, stale = ?, unread = 1, alerted = 0, rev = rev + 1, gen = gen + 1{reset} WHERE id = ?""",
                    (m["message_id"], m["created_at"], json.dumps(merged, ensure_ascii=False), target, name,
                     threaded, 1 if cur["edited"] else 0, cur["id"]))
         return True
@@ -1084,6 +1103,8 @@ def handle(store, request, cli_factory=None):
         return ignore(store, request)
     if op == "regenerate":
         return regenerate(store, request)
+    if op == "ignore_low":
+        return ignore_low(store, request)
     if op == "restore":
         return restore(store, request)
     if op == "notify":

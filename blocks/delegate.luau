@@ -269,12 +269,14 @@ end
 
 function D.entry(s: any): any
 	local count = s.delegate.summary.count or 0
+	local high = s.delegate.summary.high or 0
 	return ui.el("button", {
 		key = "delegate-open",
 		class = "tb-btn tb-personal-entry",
 		actions = { click = "delegate-open" },
 	}, {
 		ui.el("span", { class = "tb-btn-label", text = "回复建议" }),
+		if high > 0 then ui.el("span", { class = "tb-personal-high", text = tostring(high) .. " 重要" }) else nil,
 		if count > 0
 			then ui.el("span", { class = "tb-personal-count", text = tostring(count) .. " 待处理" })
 			else nil,
@@ -359,8 +361,19 @@ local function status_of(row: any): string
 	return if row.state == "ignored" then "已忽略" else "已处理"
 end
 
+local function low_count(d: any): number
+	local n = 0
+	for _, row in d.rows do
+		if row.state == "pending" and row.priority == 0 and not row.edited and row.send_state == "" then
+			n += 1
+		end
+	end
+	return n
+end
+
 local function header(s: any, d: any): any
 	local p = s.delegate.summary
+	local low = low_count(d)
 	local summary = if p.enabled then "监听开" else "监听关"
 	if p.muted then
 		summary ..= " · 静音"
@@ -380,6 +393,9 @@ local function header(s: any, d: any): any
 			{ key = "t-group", primary = not d.done and d.src == "group" }
 		),
 		action("已处理", "delegate-tab=done", { key = "t-done", primary = d.done }),
+		if low > 0 and not d.done
+			then action("忽略可晚点 " .. tostring(low), "delegate-ignore-low", { key = "t-low" })
+			else nil,
 		ui.el("div", { class = "tb-grow" }),
 		note(summary, "health"),
 		action("收件设置", "delegate-settings", { key = "t-settings" }),
@@ -672,6 +688,36 @@ function D.view(s: any, _cols: number?): any
 	return inner
 end
 
+-- Keyboard: Ctrl+Enter sends (still behind the confirm dialog), Alt+1..4 picks a tone, Alt+Down/Up moves
+-- between visible rounds. Returns true when the key was taken.
+function D.shortcut(s: any, k: any, confirm: any): boolean
+	local d = s.dialog
+	if not D.is(d) or d.config or d.working or d.blocked or not d.row or d.row.state ~= "pending" then return false end
+	if k.ctrl and k.name == "enter" then return D.event(s, "delegate-send", nil, confirm) end
+	if not k.alt then return false end
+	local n = tonumber(k.name)
+	if n and n >= 1 and n <= 9 then
+		local option = if d.row.options then d.row.options[n] else nil
+		if not option then return true end
+		return D.event(s, "delegate-tone", option.tone, confirm)
+	end
+	if k.name == "down" or k.name == "up" then
+		local step = if k.name == "down" then 1 else -1
+		local list: { any } = {}
+		local at = 0
+		for _, row in d.rows do
+			if visible(d, row) then
+				table.insert(list, row)
+				if row.id == d.id then at = #list end
+			end
+		end
+		local target = list[at + step]
+		if not target then return true end
+		return D.event(s, "delegate-row", target.id, confirm)
+	end
+	return false
+end
+
 function D.event(s: any, act: string, value: string?, confirm: any): boolean
 	local d = s.dialog
 	if not D.is(d) then return false end
@@ -738,6 +784,16 @@ function D.event(s: any, act: string, value: string?, confirm: any): boolean
 				break
 			end
 		end
+	elseif act == "delegate-ignore-low" then
+		local n = low_count(d)
+		if n < 1 then return false end
+		confirm(
+			s,
+			"忽略全部「可晚点」？",
+			tostring(n) .. " 轮标为可晚点的待处理会被忽略。手改过的草稿不会动。",
+			"全部忽略",
+			function() write({ op = "ignore_low" }) end
+		)
 	elseif act == "delegate-earlier" then
 		d.earlier = not d.earlier
 	elseif act == "delegate-settings" then

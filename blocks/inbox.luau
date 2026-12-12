@@ -83,6 +83,10 @@ local inbox: BlockDef<any> = {
 			if k.name == "escape" then s.confirm = nil end
 			return true
 		end
+		if delegate.shortcut(s, k, confirm_action) then
+			s.cx:render()
+			return true
+		end
 		local field, multiline = delegate.field(s.dialog, s.focus)
 		if not field then return false end
 		if k.name == "enter" and multiline then return tf.insert(field, "\n") end

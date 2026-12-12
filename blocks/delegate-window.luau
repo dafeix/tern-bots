@@ -114,6 +114,15 @@ local function schedule()
 					)
 				end
 			end
+			local urgent = tonumber(output.urgent) or 0
+			if urgent > 0 and fresh and fresh.hosts:current().kind == "local" then
+				fresh:toast(
+					"error",
+					"飞书 · 重要消息",
+					(if urgent == 1 then "1 条重要待回复" else tostring(urgent) .. " 条重要待回复")
+						.. " · Bots → 查看建议"
+				)
+			end
 			state(tonumber(output.pending) or 0)
 			if not fresh or fresh.hosts:current().kind ~= "local" then return end
 			if not output.enabled then

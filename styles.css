@@ -304,6 +304,14 @@
 	.tb-personal-entry .tb-btn-label { margin-right: auto; }
 	.tb-personal-count, .tb-personal-arrow { flex: none; color: var(--accent-ink); }
 	.tb-personal-count { font-size: 11px; font-variant-numeric: tabular-nums; }
+	.tb-personal-high {
+		flex: none;
+		font-size: 11px;
+		padding: 0 6px;
+		border-radius: 8px;
+		color: #fff;
+		background: hsl(5 70% 52%);
+	}
 	.tb-personal-arrow { font-size: 16px; line-height: 1; }
 	.tb-personal-actions {
 		display: flex;

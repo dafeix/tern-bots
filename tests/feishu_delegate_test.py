@@ -454,6 +454,40 @@ class Lifecycle(Base):
         self.worker()
         self.assertEqual(self.rows()[0]["priority"], 2)
 
+    def test_urgent_alert_claims_once_rearms_on_new_message_and_respects_mute(self):
+        self.triage(True, "high", "麻烦今天下班前给我")
+        first = self.op(op="notify")
+        self.assertEqual((first["urgent"], first["high"]), (1, 1))
+        self.assertEqual(self.op(op="status")["high"], 1)
+        self.assertEqual(self.op(op="notify")["urgent"], 0)
+        self.world["messages"][DM].append(raw("m2", "ou_a", self.ms(2), "再补一句"))
+        self.scan(interval_ms=0)
+        self.assertEqual(self.op(op="notify")["urgent"], 0)  # draft pending, priority reset to normal
+        self.draft()
+        self.op(op="configure", muted=True)
+        self.assertEqual(self.op(op="notify")["urgent"], 0)  # muted never claims
+        self.op(op="configure", muted=False)
+        self.assertEqual(self.op(op="notify")["urgent"], 1)
+
+    def test_ignore_low_keeps_normal_edited_and_sending_rounds(self):
+        low = self.triage(True, "low", "随便聊聊")
+        self.assertEqual(low["priority"], 0)
+        self.op(op="edit", id=low["id"], rev=low["rev"], text="我自己写的")
+        self.assertEqual(self.op(op="ignore_low")["ignored"], 0)  # a hand-edited draft survives
+        self.world["messages"][DM].append(raw("m2", "ou_a", self.ms(2), "又一条"))
+        self.scan(interval_ms=0)
+        self.assertEqual(self.op(op="ignore_low")["ignored"], 0)  # unreviewed new text keeps the edit
+        self.assertEqual(self.rows()[0]["state"], "pending")
+
+    def test_ignore_low_ignores_only_low_priority(self):
+        low = self.triage(True, "low", "随便聊聊")
+        self.assertEqual(self.rows()[0]["priority"], 0)
+        out = self.op(op="ignore_low")
+        self.assertEqual(out["ignored"], 1)
+        self.assertEqual(out["rows"][0]["state"], "ignored")
+        self.assertEqual(out["rows"][0]["id"], low["id"])
+        self.assertEqual(self.op(op="status")["count"], 0)
+
     def test_restore_blocked_when_chat_has_newer_pending_round(self):
         row = self.triage(False)
         self.world["messages"][DM].append(raw("m2", "ou_a", self.ms(2), "这个怎么办？"))
