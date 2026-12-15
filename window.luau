@@ -652,8 +652,8 @@ local function start_bot(
 ): (number, string)
 	if not bots.is_bot(name) then error("no bot named " .. name) end
 	local tsid = current_session_id(cx)
-	local cmd, sid, agent = bots.build_command(name, session_id, prompt, reply_file, tsid, resume_agent)
 	local target_cwd = if type(cwd_override) == "string" and cwd_override ~= "" then cwd_override else bots.dir(name)
+	local cmd, sid, agent = bots.build_command(name, session_id, prompt, reply_file, tsid, resume_agent, target_cwd)
 	local pane: number? = nil
 	local anchor = split_anchor or anchor_pane(cx)
 	local reveal = if background then { focus = false } else nil
@@ -1004,7 +1004,18 @@ tern.route.open(function(req, cx)
 			local entries = {}
 			for _, name in bots.list_names() do
 				local meta = bots.get_meta(name)
-				table.insert(entries, { bot = name, about = meta.about, agent = meta.agent, model = meta.model })
+				table.insert(entries, {
+					bot = name,
+					about = meta.about,
+					agent = meta.agent,
+					model = meta.model,
+					read_only = meta.read_only,
+					skills = {
+						mode = meta.resolved_skills.mode,
+						names = tern.json.array(meta.resolved_skills.names),
+						missing = tern.json.array(meta.resolved_skills.missing),
+					},
+				})
 			end
 			respond({ bots = tern.json.array(entries) })
 			return
@@ -1059,15 +1070,21 @@ tern.route.open(function(req, cx)
 			for index, task in tasks do
 				-- The CLI gave up (request removed) mid-batch: start no further bots.
 				if not tern.fs.exists(path) then return end
+				local task_read_only = bots.read_json(task.bot).readOnly == true
 				local output_file = if is_async
 					then (JOBS_DIR .. "/" .. job_id .. "-" .. tostring(index) .. "-" .. task.bot .. ".md")
 					else nil
 				local effective_prompt = task.prompt
 				if output_file then
-					effective_prompt = effective_prompt
-						.. "\n\n---\n【异步产物约定】请将最终完整结论与交付内容写入 `"
-						.. output_file
-						.. "`（使用 write 工具落盘），并在最后回复中简明给出结论摘要与文件路径。"
+					if task_read_only then
+						effective_prompt = effective_prompt
+							.. "\n\n---\n【异步产物约定】你当前为只读模式，无需落盘文件，请直接在最终回复中给出完整结论与明细。"
+					else
+						effective_prompt = effective_prompt
+							.. "\n\n---\n【异步产物约定】请将最终完整结论与交付内容写入 `"
+							.. output_file
+							.. "`（使用 write 工具落盘），并在最后回复中简明给出结论摘要与文件路径。"
+					end
 				end
 				local result: { [string]: any } = { bot = task.bot }
 				if output_file then result.output_file = output_file end

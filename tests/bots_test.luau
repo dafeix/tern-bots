@@ -220,4 +220,121 @@ test("check_dispatch enforces self, cycle, depth, and dispatchAllow rules", func
 	assert(ok and why == nil)
 end)
 
+test("resolve_skills enforces precedence, packs, cycles, missing, and denylist", function()
+	local shared_bots = "/mock home/bots/.skills"
+	local shared_agents = "/mock home/.agents/skills"
+	local omp_plugin = "/mock home/.omp/plugins/node_modules/overseer-omp/skills"
+	local ws = "/mock work/repo"
+
+	mock.directories[shared_bots] = { "shared-a", "collide" }
+	mock.files[shared_bots .. "/shared-a/SKILL.md"] = "shared a"
+	mock.files[shared_bots .. "/collide/SKILL.md"] = "shared collide"
+
+	mock.directories[shared_agents] = { "ego-browser", "shared-a" }
+	mock.files[shared_agents .. "/ego-browser/SKILL.md"] = "ego"
+	mock.files[shared_agents .. "/shared-a/SKILL.md"] = "agents shared a"
+
+	mock.directories["/mock home/.omp/plugins/node_modules"] = { "overseer-omp" }
+	mock.directories[omp_plugin] = { "overseer-subworktree" }
+	mock.files[omp_plugin .. "/overseer-subworktree/SKILL.md"] = "worktree"
+
+	mock.directories[ws .. "/.agents/skills"] = { "ws-only", "collide" }
+	mock.files[ws .. "/.agents/skills/ws-only/SKILL.md"] = "ws only"
+	mock.files[ws .. "/.agents/skills/collide/SKILL.md"] = "ws collide"
+
+	mock.directories[HOME .. "/skills"] = { "demo.md", "collide" }
+	mock.files[HOME .. "/skills/collide/SKILL.md"] = "private collide"
+
+	mock.files["/mock home/bots/skill-packs.json"] = mock.encode({
+		qa = { "ego-browser", "@loopA" },
+		loopA = { "shared-a", "@loopB" },
+		loopB = { "@loopA", "overseer-subworktree" },
+	})
+
+	local shared = bots.discover_shared_skills()
+	local by_name: { [string]: string } = {}
+	for _, s in shared do
+		by_name[s.name] = s.path
+	end
+	assert(by_name["shared-a"] == shared_bots .. "/shared-a")
+	assert(by_name["ego-browser"] == shared_agents .. "/ego-browser")
+	assert(by_name["overseer-subworktree"] == omp_plugin .. "/overseer-subworktree")
+
+	local res = bots.resolve_skills("test", ws, {
+		skills = {
+			mode = "allowlist",
+			include = { "@qa", "missing-skill", "@missing-pack", "/no/such/skill" },
+			exclude = {},
+			includeWorkspace = true,
+		},
+	})
+	assert(res.no_skills == true and res.mode == "allowlist")
+	local path_by_name: { [string]: string } = {}
+	for i, n in res.names do
+		path_by_name[n] = res.paths[i]
+	end
+	assert(path_by_name["collide"] == HOME .. "/skills/collide")
+	assert(path_by_name["demo"] == HOME .. "/skills/demo.md")
+	assert(path_by_name["ws-only"] == ws .. "/.agents/skills/ws-only")
+	assert(path_by_name["ego-browser"] == shared_agents .. "/ego-browser")
+	assert(path_by_name["shared-a"] == shared_bots .. "/shared-a")
+	assert(path_by_name["overseer-subworktree"] == omp_plugin .. "/overseer-subworktree")
+	assert(#res.missing == 3)
+
+	local deny = bots.resolve_skills("test", ws, {
+		skills = {
+			mode = "denylist",
+			exclude = { "ego-browser", "ws-only" },
+			includeWorkspace = true,
+		},
+	})
+	assert(deny.no_skills == true and deny.mode == "denylist")
+	assert(not table.find(deny.names, "ego-browser"))
+	assert(not table.find(deny.names, "ws-only"))
+	assert(table.find(deny.names, "overseer-subworktree") ~= nil)
+	assert(table.find(deny.names, "collide") ~= nil)
+end)
+
+test("build_command wires allowlist skills, readOnly, and mcps for omp/pi/claude", function()
+	local shared_agents = "/mock home/.agents/skills"
+	mock.directories[shared_agents] = { "ego-browser" }
+	mock.files[shared_agents .. "/ego-browser/SKILL.md"] = "ego"
+
+	mock.files[HOME .. "/bot.json"] = mock.encode({
+		agent = "omp",
+		readOnly = true,
+		mcps = { "github", "context7" },
+		skills = { mode = "allowlist", include = { "ego-browser" }, includeWorkspace = false },
+	})
+	local omp_cmd = bots.build_command("test", nil, PROMPT, nil, 42, nil, "/mock work/repo")
+	contains(omp_cmd, " --no-skills ")
+	contains(omp_cmd, " --skill '" .. HOME .. "/skills/demo.md'")
+	contains(omp_cmd, " --skill '" .. shared_agents .. "/ego-browser'")
+	contains(omp_cmd, " --tools '" .. bots.OMP_READ_ONLY_TOOLS .. "'")
+	contains(omp_cmd, " --only-mcp 'github,context7'")
+
+	mock.files[HOME .. "/bot.json"] = mock.encode({
+		agent = "pi",
+		readOnly = true,
+		mcps = {},
+		skills = { mode = "allowlist", include = { "ego-browser" }, includeWorkspace = false },
+	})
+	local pi_cmd = bots.build_command("test", nil, PROMPT, nil, 42, nil, "/mock work/repo")
+	contains(pi_cmd, "TERN_BOT_NO_SKILLS=1 ")
+	contains(pi_cmd, "TERN_BOT_READ_ONLY=1 ")
+	contains(pi_cmd, "TERN_BOT_NO_MCP=1 ")
+	local list_file = assert(string.match(pi_cmd, "TERN_BOT_SKILL_LIST_FILE='([^']+)'"))
+	local list_text = assert(mock.files[list_file])
+	contains(list_text, HOME .. "/skills/demo.md")
+	contains(list_text, shared_agents .. "/ego-browser")
+
+	mock.files[HOME .. "/bot.json"] = mock.encode({
+		agent = "claude",
+		skills = { mode = "allowlist", include = { "ego-browser" }, includeWorkspace = false },
+	})
+	local claude_cmd = bots.build_command("test", nil, PROMPT, nil, 42, nil, "/mock work/repo")
+	contains(claude_cmd, "Allowed skills for this bot")
+	contains(claude_cmd, "ego-browser")
+end)
+
 print(string.format("%d tests passed", passed))

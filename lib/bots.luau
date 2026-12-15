@@ -14,6 +14,27 @@ local BOTS = HOME .. "/bots"
 local bots = {}
 bots.ROOT = BOTS
 
+export type SkillConfig = {
+	mode: string,
+	include: { string },
+	exclude: { string },
+	include_workspace: boolean,
+}
+
+export type SharedSkillEntry = {
+	name: string,
+	path: string,
+	source: string,
+}
+
+export type ResolvedSkills = {
+	mode: string,
+	no_skills: boolean,
+	paths: { string },
+	names: { string },
+	missing: { string },
+}
+
 export type BotMeta = {
 	name: string,
 	role: string?,
@@ -26,6 +47,8 @@ export type BotMeta = {
 	memory_count: number,
 	workspaces: { string },
 	skills: { string },
+	skill_config: SkillConfig,
+	resolved_skills: ResolvedSkills,
 	memory_topics: { string },
 	last_tidy: string?,
 	agent: string,
@@ -34,9 +57,14 @@ export type BotMeta = {
 	add_dirs: { string },
 	watch_failures: boolean,
 	auto_tidy: boolean,
+	read_only: boolean,
+	mcps: { string }?,
 }
 
 bots.THINKING_CHOICES = { "", "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto" }
+bots.SKILL_MODES = { "inherit", "allowlist", "denylist" }
+bots.SKILL_MODE_LABELS = { inherit = "继承全局", allowlist = "专属白名单", denylist = "全局排除" }
+bots.OMP_READ_ONLY_TOOLS = "read,grep,glob,find,lsp,web_search,todo,ask,recall,reflect"
 
 -- Hindsight extracts facts under this mission, so one-off task state and unverified findings stay out of the bank.
 bots.RETAIN_MISSION =
@@ -523,6 +551,244 @@ function bots.skills_dir(name: string): string?
 	return bots.dir(name) .. "/skills"
 end
 
+local function skill_entry_name(item: string): string
+	if string.sub(item, -3) == ".md" then return string.sub(item, 1, -4) end
+	return item
+end
+
+function bots.list_skill_entries(dir: string): { { name: string, path: string } }
+	if dir == "" or not tern.fs.exists(dir) then return {} end
+	local ok, entries = pcall(tern.fs.list, dir)
+	if not ok or type(entries) ~= "table" then return {} end
+	local out: { { name: string, path: string } } = {}
+	for _, item in entries do
+		if type(item) == "string" and string.sub(item, 1, 1) ~= "." then
+			local p = dir .. "/" .. item
+			if tern.fs.exists(p .. "/SKILL.md") or string.sub(item, -3) == ".md" then
+				table.insert(out, { name = skill_entry_name(item), path = p })
+			end
+		end
+	end
+	table.sort(
+		out,
+		function(a: { name: string, path: string }, b: { name: string, path: string }) return a.name < b.name end
+	)
+	return out
+end
+
+function bots.discover_shared_skills(extra_dirs: { string }?): { SharedSkillEntry }
+	local roots: { { dir: string, source: string } } = {}
+	if extra_dirs then
+		for _, d in extra_dirs do
+			if type(d) == "string" and d ~= "" then table.insert(roots, { dir = d, source = "custom" }) end
+		end
+	end
+	table.insert(roots, { dir = BOTS .. "/.skills", source = "bots" })
+	table.insert(roots, { dir = HOME .. "/.agents/skills", source = "agents" })
+	local omp_plugins = HOME .. "/.omp/plugins/node_modules"
+	if tern.fs.exists(omp_plugins) then
+		local ok, pkgs = pcall(tern.fs.list, omp_plugins)
+		if ok and type(pkgs) == "table" then
+			table.sort(pkgs)
+			for _, pkg in pkgs do
+				if type(pkg) == "string" and string.sub(pkg, 1, 1) ~= "." then
+					local sdir = omp_plugins .. "/" .. pkg .. "/skills"
+					if tern.fs.exists(sdir) then table.insert(roots, { dir = sdir, source = "omp-plugin" }) end
+				end
+			end
+		end
+	end
+	table.insert(roots, { dir = HOME .. "/.claude/skills", source = "claude" })
+
+	local seen: { [string]: boolean } = {}
+	local out: { SharedSkillEntry } = {}
+	for _, root in roots do
+		for _, entry in bots.list_skill_entries(root.dir) do
+			if not seen[entry.name] then
+				seen[entry.name] = true
+				table.insert(out, { name = entry.name, path = entry.path, source = root.source })
+			end
+		end
+	end
+	table.sort(out, function(a: SharedSkillEntry, b: SharedSkillEntry) return a.name < b.name end)
+	return out
+end
+
+function bots.load_skill_packs(): { [string]: { string } }
+	local data = decode_file(BOTS .. "/skill-packs.json")
+	local out: { [string]: { string } } = {}
+	if not data then return out end
+	for k, v in data do
+		if type(k) == "string" and k ~= "" and type(v) == "table" then
+			local list: { string } = {}
+			for _, item in v do
+				if type(item) == "string" and item ~= "" then table.insert(list, item) end
+			end
+			out[k] = list
+		end
+	end
+	return out
+end
+
+local function string_list(raw: any): { string }
+	local out: { string } = {}
+	if type(raw) ~= "table" then return out end
+	local seen: { [string]: boolean } = {}
+	for _, item in raw do
+		if type(item) == "string" then
+			local trimmed = string.gsub(item, "^%s*(.-)%s*$", "%1")
+			if trimmed ~= "" and not seen[trimmed] then
+				seen[trimmed] = true
+				table.insert(out, trimmed)
+			end
+		end
+	end
+	return out
+end
+
+function bots.read_skill_config(json: { [string]: any }): SkillConfig
+	local raw = json.skills
+	if type(raw) ~= "table" then return { mode = "inherit", include = {}, exclude = {}, include_workspace = true } end
+	local mode = if type(raw.mode) == "string" and bots.SKILL_MODE_LABELS[raw.mode] then raw.mode else "inherit"
+	local include_ws = if type(raw.includeWorkspace) == "boolean" then raw.includeWorkspace else true
+	return {
+		mode = mode,
+		include = string_list(raw.include),
+		exclude = string_list(raw.exclude),
+		include_workspace = include_ws,
+	}
+end
+
+local function expand_skill_refs(
+	refs: { string },
+	packs: { [string]: { string } },
+	missing_out: { string }?
+): { string }
+	local out: { string } = {}
+	local emitted: { [string]: boolean } = {}
+	local visited_packs: { [string]: boolean } = {}
+	local function visit(list: { string })
+		for _, item in list do
+			if string.sub(item, 1, 1) == "@" then
+				local pack_name = string.sub(item, 2)
+				local pack_items = packs[pack_name]
+				if pack_items then
+					if not visited_packs[pack_name] then
+						visited_packs[pack_name] = true
+						visit(pack_items :: { string })
+					end
+				elseif missing_out and not emitted[item] then
+					emitted[item] = true
+					table.insert(missing_out :: { string }, item)
+				end
+			elseif not emitted[item] then
+				emitted[item] = true
+				table.insert(out, item)
+			end
+		end
+	end
+	visit(refs)
+	return out
+end
+
+function bots.resolve_skills(
+	name: string,
+	cwd: string?,
+	json_opt: { [string]: any }?,
+	shared_opt: { SharedSkillEntry }?,
+	packs_opt: { [string]: { string } }?
+): ResolvedSkills
+	local json = json_opt or bots.read_json(name)
+	local cfg = bots.read_skill_config(json)
+	local priv_entries = bots.list_skill_entries(bots.dir(name) .. "/skills")
+	if cfg.mode == "inherit" then
+		local priv_names: { string } = {}
+		for _, e in priv_entries do
+			table.insert(priv_names, e.name)
+		end
+		local paths: { string } = {}
+		if #priv_entries > 0 then table.insert(paths, bots.dir(name) .. "/skills") end
+		return { mode = "inherit", no_skills = false, paths = paths, names = priv_names, missing = {} }
+	end
+
+	local ws_entries: { { name: string, path: string } } = {}
+	if cfg.include_workspace and type(cwd) == "string" and cwd ~= "" and cwd ~= bots.dir(name) then
+		ws_entries = bots.list_skill_entries(cwd .. "/.agents/skills")
+	end
+	local shared = shared_opt or bots.discover_shared_skills()
+	local packs = packs_opt or bots.load_skill_packs()
+
+	local by_name: { [string]: string } = {}
+	for _, s in shared do
+		by_name[s.name] = s.path
+	end
+	for _, w in ws_entries do
+		by_name[w.name] = w.path
+	end
+	for _, p in priv_entries do
+		by_name[p.name] = p.path
+	end
+
+	local excluded: { [string]: boolean } = {}
+	for _, item in expand_skill_refs(cfg.exclude, packs, nil) do
+		excluded[item] = true
+	end
+
+	local paths: { string } = {}
+	local names: { string } = {}
+	local missing: { string } = {}
+	local added: { [string]: boolean } = {}
+	local function add_resolved(skill_name: string, skill_path: string)
+		if excluded[skill_name] or added[skill_name] then return end
+		added[skill_name] = true
+		table.insert(names, skill_name)
+		table.insert(paths, skill_path)
+	end
+
+	if cfg.mode == "allowlist" then
+		for _, p in priv_entries do
+			add_resolved(p.name, p.path)
+		end
+		for _, w in ws_entries do
+			add_resolved(w.name, w.path)
+		end
+		for _, item in expand_skill_refs(cfg.include, packs, missing) do
+			if string.sub(item, 1, 1) == "/" then
+				if tern.fs.exists(item) then
+					local label = skill_entry_name(string.match(item, "([^/]+)$") or item)
+					add_resolved(label, item)
+				else
+					table.insert(missing, item)
+				end
+			else
+				local found = by_name[item]
+				if found then
+					add_resolved(item, found)
+				else
+					table.insert(missing, item)
+				end
+			end
+		end
+	else
+		-- denylist: deterministic union of private > workspace > shared minus excluded
+		local all_names: { string } = {}
+		for k in by_name do
+			table.insert(all_names, k)
+		end
+		table.sort(all_names)
+		for _, k in all_names do
+			add_resolved(k, by_name[k])
+		end
+	end
+
+	return { mode = cfg.mode, no_skills = true, paths = paths, names = names, missing = missing }
+end
+
+function bots.read_mcps(json: { [string]: any }): { string }?
+	if type(json.mcps) ~= "table" then return nil end
+	return string_list(json.mcps)
+end
+
 function bots.get_workspaces(name: string, json_opt: { [string]: any }?): { string }
 	local json = json_opt or bots.read_json(name)
 	local out: { string } = {}
@@ -598,6 +864,8 @@ function bots.get_meta(name: string): BotMeta
 			if type(d) == "string" and d ~= "" then table.insert(add_dirs, d) end
 		end
 	end
+	local skill_config = bots.read_skill_config(json)
+	local resolved_skills = bots.resolve_skills(name, nil, json)
 	return {
 		name = name,
 		role = if type(json.role) == "string" and json.role ~= "" then json.role else nil,
@@ -610,6 +878,8 @@ function bots.get_meta(name: string): BotMeta
 		memory_count = bots.count_memories(name),
 		workspaces = bots.get_workspaces(name, json),
 		skills = bots.list_skills(name),
+		skill_config = skill_config,
+		resolved_skills = resolved_skills,
 		memory_topics = bots.list_memory_topics(name),
 		last_tidy = if type(json.lastTidy) == "string" and json.lastTidy ~= "" then json.lastTidy else nil,
 		agent = agent_for(json),
@@ -618,6 +888,8 @@ function bots.get_meta(name: string): BotMeta
 		add_dirs = add_dirs,
 		watch_failures = json.watchFailures == true,
 		auto_tidy = json.autoTidy == true,
+		read_only = json.readOnly == true,
+		mcps = bots.read_mcps(json),
 	}
 end
 
@@ -729,10 +1001,20 @@ function bots.set_icon(name: string, icon: string)
 	bots.clear_avatar_files(name)
 end
 
-local function prompt_text(name: string, skill_dir: string?): string
+local function prompt_text(name: string, skill_dir: string?, resolved_skills: ResolvedSkills?): string
 	local dir = bots.dir(name)
 	local prompt = bots.read_soul(name) .. "\n" .. string.format(RULES, dir, dir, dir) .. "\n" .. bots.read_memory(name)
-	if skill_dir then
+	if resolved_skills and resolved_skills.no_skills then
+		if #resolved_skills.paths > 0 then
+			local lines = { "\n\nAllowed skills for this bot (read SKILL.md before using):" }
+			for i, p in resolved_skills.paths do
+				table.insert(lines, "- " .. (resolved_skills.names[i] or p) .. ": `" .. p .. "`")
+			end
+			prompt ..= table.concat(lines, "\n")
+		else
+			prompt ..= "\n\nNo external skills are enabled for this bot."
+		end
+	elseif skill_dir then
 		prompt ..= "\n\nBot skills are in `" .. skill_dir .. "`. Read the relevant SKILL.md before using a skill."
 	end
 	return prompt
@@ -957,15 +1239,19 @@ function bots.build_command(
 	prompt: string?,
 	reply_file: string?,
 	tern_session_id: number?,
-	resume_agent: string?
+	resume_agent: string?,
+	cwd: string?
 ): (string, string?, string)
 	local json = bots.read_json(name)
 	local agent = if sid then (resume_agent or "omp") else agent_for(json)
 	local cmd = if agent == "omp" then "omp" else "tern acp " .. agent
 	local skill_dir = bots.skills_dir(name)
+	local resolved_skills = bots.resolve_skills(name, cwd, json)
 	local tracked_sid: string? = nil
 	local prompt_file = if agent == "omp" or agent == "pi" then launch_file("launch-prompts", ".md") else nil
-	if prompt_file then tern.fs.write(prompt_file, prompt_text(name, nil)) end
+	if prompt_file then tern.fs.write(prompt_file, prompt_text(name, nil, nil)) end
+	local settings_match = agent == agent_for(json)
+	local mcps = bots.read_mcps(json)
 	if agent == "omp" then
 		-- Each Bot keeps its own Hindsight bank (hindsightBank overrides the feige-<name> default).
 		-- The overlay only names the bank; omp-bot.sh adds the tenant key from hindsight.env.
@@ -987,8 +1273,19 @@ function bots.build_command(
 		tern.fs.mkdir(sessions)
 		tracked_sid = sid or bots.new_session_id()
 		cmd ..= " --session-dir " .. bots.shq(sessions) .. " --session-id " .. bots.shq(tracked_sid :: string)
-		if skill_dir then
+		if resolved_skills.no_skills then
+			cmd ..= " --no-skills"
+			for _, sp in resolved_skills.paths do
+				cmd ..= " --skill " .. bots.shq(sp)
+			end
+		elseif skill_dir then
 			cmd ..= " --skill " .. bots.shq(skill_dir)
+		end
+		if settings_match and json.readOnly == true then
+			cmd ..= " --tools " .. bots.shq(bots.OMP_READ_ONLY_TOOLS)
+		end
+		if settings_match and mcps and #mcps > 0 then
+			cmd ..= " --only-mcp " .. bots.shq(table.concat(mcps, ","))
 		end
 	elseif agent == "pi" then
 		-- pi-acp spawns Pi through this wrapper, which installs the Bot's system prompt and session dir.
@@ -1010,18 +1307,28 @@ function bots.build_command(
 		else
 			cmd = "TERN_BOT_SESSION_ID=" .. bots.shq(tracked_sid :: string) .. " " .. cmd
 		end
-		if skill_dir then cmd = "TERN_BOT_SKILL_DIR=" .. bots.shq(skill_dir) .. " " .. cmd end
+		if resolved_skills.no_skills then
+			cmd = "TERN_BOT_NO_SKILLS=1 " .. cmd
+			if #resolved_skills.paths > 0 then
+				local skill_list_file = launch_file("launch-prompts", ".skills")
+				tern.fs.write(skill_list_file, table.concat(resolved_skills.paths, "\n") .. "\n")
+				cmd = "TERN_BOT_SKILL_LIST_FILE=" .. bots.shq(skill_list_file) .. " " .. cmd
+			end
+		elseif skill_dir then
+			cmd = "TERN_BOT_SKILL_DIR=" .. bots.shq(skill_dir) .. " " .. cmd
+		end
+		if settings_match and json.readOnly == true then cmd = "TERN_BOT_READ_ONLY=1 " .. cmd end
+		if settings_match and mcps and #mcps == 0 then cmd = "TERN_BOT_NO_MCP=1 " .. cmd end
 		if reply_file then cmd = "TERN_BOT_REPLY_FILE=" .. bots.shq(reply_file) .. " " .. cmd end
 		if prompt and prompt ~= "" then
 			cmd ..= " --prompt " .. bots.shq(prompt)
 		end
 	else
 		if prompt and prompt ~= "" then
-			local context = prompt_text(name, skill_dir)
+			local context = prompt_text(name, skill_dir, resolved_skills)
 			cmd ..= " --prompt " .. bots.shq(context .. "\n\n本轮用户消息：\n" .. prompt)
 		end
 	end
-	local settings_match = agent == agent_for(json)
 	if settings_match and type(json.model) == "string" and json.model ~= "" then
 		if agent == "pi" then
 			cmd = "PI_ACP_MODEL=" .. bots.shq(json.model) .. " " .. cmd

@@ -8,8 +8,23 @@ fi
 if [[ -n ${TERN_BOT_SESSION_ID-} ]]; then
   args+=(--session-id "$TERN_BOT_SESSION_ID")
 fi
-if [[ -n ${TERN_BOT_SKILL_DIR-} ]]; then
+if [[ ${TERN_BOT_NO_SKILLS-} == 1 ]]; then
+  args+=(--no-skills)
+fi
+if [[ -n ${TERN_BOT_SKILL_LIST_FILE-} && -r ${TERN_BOT_SKILL_LIST_FILE-} ]]; then
+  while IFS= read -r skill_path || [[ -n $skill_path ]]; do
+    if [[ -n $skill_path ]]; then
+      args+=(--skill "$skill_path")
+    fi
+  done < "$TERN_BOT_SKILL_LIST_FILE"
+elif [[ -n ${TERN_BOT_SKILL_DIR-} ]]; then
   args+=(--skill "$TERN_BOT_SKILL_DIR")
+fi
+if [[ ${TERN_BOT_READ_ONLY-} == 1 ]]; then
+  args+=(--tools "read,grep,find,ls")
+fi
+if [[ ${TERN_BOT_NO_MCP-} == 1 ]]; then
+  args+=(--no-mcp)
 fi
 if [[ -n ${TERN_BOT_REPLY_FILE-} ]]; then
   args+=(--extension "$(dirname "$0")/pi-dispatch.ts")

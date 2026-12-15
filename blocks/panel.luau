@@ -23,6 +23,7 @@ local NEW_TOPIC_FIELD = "newtopic"
 local MODEL_FIELD = "model"
 local MODEL_PAGE_SIZE = 6
 local ADD_DIR_FIELD = "adddir"
+local MCPS_FIELD = "mcps"
 local SKILL_NAME_FIELD = "skillname"
 local SKILL_BODY_FIELD = "skillbody"
 -- No `name:`: Pi then names the skill after its folder, so two new skills never collide.
@@ -1024,12 +1025,15 @@ local function has_unsaved_changes(d: any): boolean
 		return d.body ~= nil and (d.body.text ~= d.original or (not d.active and d.new_name.text ~= ""))
 	elseif d.kind == "settings" then
 		local original = d.original
+		local orig_mcps = if original.mcps then table.concat(original.mcps, ", ") else ""
 		if
 			d.agent ~= original.agent
 			or d.model.text ~= (original.model or "")
 			or d.thinking ~= (original.thinking or "")
 			or d.watch_failures ~= original.watch_failures
 			or d.auto_tidy ~= original.auto_tidy
+			or d.read_only ~= original.read_only
+			or d.mcps.text ~= orig_mcps
 			or d.new_dir.text ~= ""
 			or #d.add_dirs ~= #original.add_dirs
 		then
@@ -1128,11 +1132,49 @@ local function open_memory_dialog(s: any, bot_name: string, topic: string?)
 	}, "mem", EDIT_MEM_FIELD)
 end
 
+local function save_skill_policy(s: any, d: any)
+	local cfg = d.skill_cfg
+	local ok = write_document(s, function()
+		if cfg.mode == "inherit" and #cfg.include == 0 and #cfg.exclude == 0 and cfg.include_workspace then
+			bots.write_json(d.bot, { skills = tern.json.null })
+		else
+			bots.write_json(d.bot, {
+				skills = {
+					mode = cfg.mode,
+					include = tern.json.array(cfg.include),
+					exclude = tern.json.array(cfg.exclude),
+					includeWorkspace = cfg.include_workspace == true,
+				},
+			})
+		end
+	end)
+	if not ok then return end
+	d.resolved = bots.resolve_skills(d.bot, nil, nil, d.shared_skills, d.skill_packs)
+	reload_bots(s)
+end
+
 -- nil selects the first existing skill; "" explicitly opens a new draft.
 local function open_skills_dialog(s: any, bot_name: string, skill_name: string?)
+	local meta = bots.get_meta(bot_name)
 	local skills = bots.list_skills(bot_name)
+	local shared = bots.discover_shared_skills()
+	local packs = bots.load_skill_packs()
+	local cfg = {
+		mode = meta.skill_config.mode,
+		include = table.clone(meta.skill_config.include),
+		exclude = table.clone(meta.skill_config.exclude),
+		include_workspace = meta.skill_config.include_workspace,
+	}
 	local active = skill_name or skills[1]
-	local d: any = { kind = "skills", bot = bot_name, skills = skills }
+	local d: any = {
+		kind = "skills",
+		bot = bot_name,
+		skills = skills,
+		shared_skills = shared,
+		skill_packs = packs,
+		skill_cfg = cfg,
+		resolved = bots.resolve_skills(bot_name, nil, nil, shared, packs),
+	}
 	if active and active ~= "" then
 		d.active = active
 		d.path = bots.skill_path(bot_name, active)
@@ -1209,6 +1251,8 @@ local function open_settings_dialog(s: any, bot_name: string)
 		new_dir = tf.new(""),
 		watch_failures = meta.watch_failures,
 		auto_tidy = meta.auto_tidy,
+		read_only = meta.read_only,
+		mcps = tf.new(if meta.mcps then table.concat(meta.mcps, ", ") else ""),
 		err = nil,
 	}
 	set_focus(s, MODEL_FIELD)
@@ -1297,6 +1341,7 @@ local function submit_skill_dialog(s: any)
 		d.skills = bots.list_skills(d.bot)
 	end
 	d.original, d.missing, d.conflict, d.err = d.body.text, false, nil, nil
+	d.resolved = bots.resolve_skills(d.bot, nil, nil, d.shared_skills, d.skill_packs)
 	set_focus(s, SKILL_BODY_FIELD)
 	reload_bots(s)
 	s.cx:toast("info", "已保存技能", d.path)
@@ -1329,6 +1374,20 @@ local function submit_settings_dialog(s: any)
 	local d = s.dialog
 	if not d or d.kind ~= "settings" then return end
 	local model = string.gsub(d.model.text, "^%s*(.-)%s*$", "%1")
+	local raw_mcps = string.gsub(d.mcps.text, "^%s*(.-)%s*$", "%1")
+	local mcps_patch: any = tern.json.null
+	if raw_mcps ~= "" then
+		local list: { string } = {}
+		local seen: { [string]: boolean } = {}
+		for part in string.gmatch(raw_mcps, "[^,]+") do
+			local clean = string.gsub(part, "^%s*(.-)%s*$", "%1")
+			if clean ~= "" and not seen[clean] then
+				seen[clean] = true
+				table.insert(list, clean)
+			end
+		end
+		if #list > 0 then mcps_patch = tern.json.array(list) end
+	end
 	local saved = write_document(
 		s,
 		function()
@@ -1339,6 +1398,8 @@ local function submit_settings_dialog(s: any)
 				addDirs = tern.json.array(d.add_dirs),
 				watchFailures = d.watch_failures == true,
 				autoTidy = d.auto_tidy == true,
+				readOnly = d.read_only == true,
+				mcps = mcps_patch,
 			})
 		end
 	)
@@ -2332,6 +2393,74 @@ local function build_layer(s: any): any?
 			}, body),
 		})
 	elseif d.kind == "skills" then
+		local mode_chips: { any } = {}
+		for _, mode in bots.SKILL_MODES do
+			table.insert(
+				mode_chips,
+				ui.el("button", {
+					key = "skmode:" .. mode,
+					class = "tb-tpl-chip" .. (if d.skill_cfg.mode == mode then " on" else ""),
+					actions = { click = "skill-mode=" .. mode },
+				}, { ui.el("span", { text = bots.SKILL_MODE_LABELS[mode] }) })
+			)
+		end
+		if d.skill_cfg.mode ~= "inherit" then
+			table.insert(
+				mode_chips,
+				ui.el("button", {
+					key = "sk-ws",
+					class = "tb-tpl-chip" .. (if d.skill_cfg.include_workspace then " on" else ""),
+					actions = { click = "skill-tog-ws" },
+				}, {
+					ui.el("span", {
+						text = if d.skill_cfg.include_workspace then "含项目技能" else "不含项目技能",
+					}),
+				})
+			)
+		end
+
+		local pool_chips: { any } = {}
+		if d.skill_cfg.mode ~= "inherit" then
+			local list_key = if d.skill_cfg.mode == "allowlist" then d.skill_cfg.include else d.skill_cfg.exclude
+			local active_set: { [string]: boolean } = {}
+			for _, item in list_key do
+				active_set[item] = true
+			end
+			local pack_names: { string } = {}
+			for pk in d.skill_packs do
+				table.insert(pack_names, pk)
+			end
+			table.sort(pack_names)
+			for _, pk in pack_names do
+				local ref = "@" .. pk
+				local selected = if d.skill_cfg.mode == "allowlist"
+					then active_set[ref] == true
+					else not active_set[ref]
+				table.insert(
+					pool_chips,
+					ui.el("button", {
+						key = "skpool:" .. ref,
+						class = "tb-tpl-chip" .. (if selected then " on" else ""),
+						actions = { click = "skill-tog-pool=" .. ref },
+					}, { ui.el("span", { text = ref }) })
+				)
+			end
+			for _, sh in d.shared_skills do
+				local selected = if d.skill_cfg.mode == "allowlist"
+					then active_set[sh.name] == true
+					else not active_set[sh.name]
+				table.insert(
+					pool_chips,
+					ui.el("button", {
+						key = "skpool:" .. sh.name,
+						class = "tb-tpl-chip" .. (if selected then " on" else ""),
+						title = sh.path,
+						actions = { click = "skill-tog-pool=" .. sh.name },
+					}, { ui.el("span", { text = sh.name .. " · " .. sh.source }) })
+				)
+			end
+		end
+
 		local tabs: { any } = {}
 		for _, sk in d.skills do
 			table.insert(
@@ -2357,7 +2486,48 @@ local function build_layer(s: any): any?
 
 		local body: { any } = {}
 		if d.err then table.insert(body, ui.el("div", { class = "tb-err", text = d.err })) end
-		table.insert(body, ui.el("div", { class = "tb-mem-tabs" }, tabs))
+		if d.resolved and #d.resolved.missing > 0 then
+			table.insert(
+				body,
+				ui.el("div", {
+					class = "tb-err",
+					text = "缺失技能：" .. table.concat(d.resolved.missing, ", "),
+				})
+			)
+		end
+		table.insert(
+			body,
+			ui.el("div", { key = "skpol", class = "tb-field" }, {
+				ui.el(
+					"span",
+					{ class = "tb-label", text = "技能加载策略（仅影响新会话，点击即保存）" }
+				),
+				ui.el("div", { class = "tb-mem-tabs" }, mode_chips),
+			})
+		)
+		if d.skill_cfg.mode ~= "inherit" then
+			table.insert(
+				body,
+				ui.el("div", { key = "skpoolf", class = "tb-field" }, {
+					ui.el("span", {
+						class = "tb-label",
+						text = if d.skill_cfg.mode == "allowlist"
+							then "共享技能池（勾选启用；私有技能始终加载）"
+							else "共享技能池（取消勾选以排除）",
+					}),
+					if #pool_chips > 0
+						then ui.el("div", { class = "tb-mem-tabs" }, pool_chips)
+						else ui.el("span", { class = "tb-label", text = "未发现共享技能" }),
+				})
+			)
+		end
+		table.insert(
+			body,
+			ui.el("div", { key = "skpriv", class = "tb-field" }, {
+				ui.el("span", { class = "tb-label", text = "Bot 私有技能（~/bots/" .. d.bot .. "/skills/）" }),
+				ui.el("div", { class = "tb-mem-tabs" }, tabs),
+			})
+		)
 		if d.body and not d.active then
 			table.insert(
 				body,
@@ -2390,22 +2560,15 @@ local function build_layer(s: any): any?
 				})
 			)
 		end
-		table.insert(
-			body,
-			ui.el("div", { key = "foot", class = "tb-foot" }, {
-				if d.active
-					then btn("删除技能", "skill-del=" .. d.active, { variant = "danger", icon = "trash" })
-					else nil,
-				if d.conflict then btn("重新载入", "dlg-reload", { icon = "revert" }) else nil,
-				ui.el("div", { class = "tb-grow" }),
-				btn("取消", "dlg-close"),
-				if d.body then btn("保存", "dlg-save-skill", { variant = "primary", icon = "check" }) else nil,
-			})
-		)
-		table.insert(
-			body,
-			btn("", "dlg-close", { key = "end", variant = "ghost", size = "sm", icon = "x", title = "关闭" })
-		)
+		local foot = ui.el("div", { key = "foot", class = "tb-foot" }, {
+			if d.active
+				then btn("删除技能", "skill-del=" .. d.active, { variant = "danger", icon = "trash" })
+				else nil,
+			if d.conflict then btn("重新载入", "dlg-reload", { icon = "revert" }) else nil,
+			ui.el("div", { class = "tb-grow" }),
+			btn("取消", "dlg-close"),
+			if d.body then btn("保存", "dlg-save-skill", { variant = "primary", icon = "check" }) else nil,
+		})
 		return ui.col({
 			ui.node("overlay", {
 				key = "dlg",
@@ -2415,7 +2578,11 @@ local function build_layer(s: any): any?
 				modal = true,
 				["end"] = "layer.dlg.end",
 				foot = "layer.dlg.foot",
-			}, body),
+			}, {
+				ui.node("scroll", { key = "sform", role = "tern-bots.skills-form" }, body),
+				foot,
+				btn("", "dlg-close", { key = "end", variant = "ghost", size = "sm", icon = "x", title = "关闭" }),
+			}),
 		})
 	elseif d.kind == "settings" then
 		local agent_chips: { any } = {}
@@ -2553,9 +2720,33 @@ local function build_layer(s: any): any?
 				}),
 				if #dir_chips > 0 then ui.el("div", { class = "tb-ws-row" }, dir_chips) else nil,
 			}),
+			ui.el("div", { key = "mcpf", class = "tb-field" }, {
+				ui.el(
+					"span",
+					{ class = "tb-label", text = "MCP 白名单（OMP --only-mcp，逗号分隔，留空默认）" }
+				),
+				ui.node("input", {
+					key = "mcps",
+					text = d.mcps.text,
+					cursor = tf.utf16(d.mcps),
+					placeholder = "例如：github, context7",
+				}),
+			}),
 			ui.el("div", { key = "af", class = "tb-field" }, {
-				ui.el("span", { class = "tb-label", text = "Tern 联动" }),
+				ui.el("span", { class = "tb-label", text = "安全与联动" }),
 				ui.el("div", { class = "tb-mem-tabs" }, {
+					ui.el("button", {
+						key = "tog-ro",
+						class = "tb-tpl-chip" .. (if d.read_only then " on" else ""),
+						actions = { click = "set-tog-ro" },
+					}, {
+						ui.node("icon", { name = "lock" }),
+						ui.el("span", {
+							text = if d.read_only
+								then "已开启：物理只读模式"
+								else "开启：物理只读模式",
+						}),
+					}),
 					ui.el("button", {
 						key = "tog-watch",
 						class = "tb-tpl-chip" .. (if d.watch_failures then " on" else ""),
@@ -3174,10 +3365,12 @@ local panel: BlockDef<any> = {
 				target = "layer.dlg.form.mf.model"
 			elseif req == ADD_DIR_FIELD then
 				target = "layer.dlg.form.df.adrow.adddir"
+			elseif req == MCPS_FIELD then
+				target = "layer.dlg.form.mcpf.mcps"
 			elseif req == SKILL_NAME_FIELD then
-				target = "layer.dlg.snf.skillname"
+				target = "layer.dlg.sform.snf.skillname"
 			elseif req == SKILL_BODY_FIELD then
-				target = "layer.dlg.sbf.skillbody"
+				target = "layer.dlg.sform.sbf.skillbody"
 			elseif req == "feishu-find" then
 				target = "layer.dlg.find.feishu-find"
 			elseif req == "feishu-alias" then
@@ -3301,6 +3494,12 @@ local panel: BlockDef<any> = {
 						return true
 					end
 					return tf.key(d.new_dir, k, false)
+				elseif s.focus == MCPS_FIELD then
+					if k.name == "enter" and (k.meta or k.ctrl) then
+						submit_settings_dialog(s)
+						return true
+					end
+					return tf.key(d.mcps, k, false)
 				end
 				return true
 			end
@@ -3487,6 +3686,8 @@ local panel: BlockDef<any> = {
 				target_field = s.dialog.model
 			elseif s.dialog and s.dialog.kind == "settings" and is_field(ev.id, ADD_DIR_FIELD) then
 				target_field = s.dialog.new_dir
+			elseif s.dialog and s.dialog.kind == "settings" and is_field(ev.id, MCPS_FIELD) then
+				target_field = s.dialog.mcps
 			end
 			if target_field and type(ev.text) == "string" then
 				local from_u = tonumber(ev.from) or 0
@@ -3779,6 +3980,33 @@ local panel: BlockDef<any> = {
 		elseif act == "skills" and val and not s.dialog then
 			s.sel = val
 			open_skills_dialog(s, val, nil)
+		elseif
+			act == "skill-mode"
+			and val
+			and bots.SKILL_MODE_LABELS[val]
+			and s.dialog
+			and s.dialog.kind == "skills"
+		then
+			local d = s.dialog
+			if d.skill_cfg.mode ~= val then
+				d.skill_cfg.mode = val
+				save_skill_policy(s, d)
+			end
+		elseif act == "skill-tog-ws" and s.dialog and s.dialog.kind == "skills" then
+			local d = s.dialog
+			d.skill_cfg.include_workspace = not d.skill_cfg.include_workspace
+			save_skill_policy(s, d)
+		elseif act == "skill-tog-pool" and val and val ~= "" and s.dialog and s.dialog.kind == "skills" then
+			local d = s.dialog
+			local list = if d.skill_cfg.mode == "allowlist" then d.skill_cfg.include else d.skill_cfg.exclude
+			local idx = table.find(list, val)
+			if idx then
+				table.remove(list, idx)
+			else
+				table.insert(list, val)
+				table.sort(list)
+			end
+			save_skill_policy(s, d)
 		elseif act == "skill-tab" and s.dialog and s.dialog.kind == "skills" then
 			local d = s.dialog
 			local sk = val or ""
@@ -3844,6 +4072,8 @@ local panel: BlockDef<any> = {
 		elseif act == "set-rm-dir" and s.dialog and s.dialog.kind == "settings" and val then
 			local idx = tonumber(val)
 			if idx and s.dialog.add_dirs[idx] then table.remove(s.dialog.add_dirs, idx) end
+		elseif act == "set-tog-ro" and s.dialog and s.dialog.kind == "settings" then
+			s.dialog.read_only = not s.dialog.read_only
 		elseif act == "set-tog-watch" and s.dialog and s.dialog.kind == "settings" then
 			s.dialog.watch_failures = not s.dialog.watch_failures
 		elseif act == "set-tog-tidy" and s.dialog and s.dialog.kind == "settings" then
