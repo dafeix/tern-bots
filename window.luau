@@ -811,6 +811,23 @@ local function bot_of_pane(cx: WindowCx, pane: number): string?
 	return nil
 end
 
+local function dispatch_ancestors(cx: WindowCx, pane: number?): ({ string }, number)
+	if pane == nil then return {}, 0 end
+	local pmap = read_parent_map()
+	local seen: { [number]: boolean } = { [pane] = true }
+	local out: { string } = {}
+	local depth = 0
+	local cur: number? = pmap[tostring(pane)]
+	while cur ~= nil and not seen[cur] and depth < 16 do
+		seen[cur] = true
+		depth += 1
+		local b = bot_of_pane(cx, cur)
+		if b then table.insert(out, b) end
+		cur = pmap[tostring(cur)]
+	end
+	return out, depth
+end
+
 -- Fixed-length tag for a bot name (FNV-1a 32-bit), for widget action ids capped at 64 chars.
 local function name_tag(name: string): string
 	local h = 2166136261
@@ -1042,7 +1059,9 @@ tern.route.open(function(req, cx)
 			for index, task in tasks do
 				-- The CLI gave up (request removed) mid-batch: start no further bots.
 				if not tern.fs.exists(path) then return end
-				local output_file = if is_async then (JOBS_DIR .. "/" .. job_id .. "-" .. task.bot .. ".md") else nil
+				local output_file = if is_async
+					then (JOBS_DIR .. "/" .. job_id .. "-" .. tostring(index) .. "-" .. task.bot .. ".md")
+					else nil
 				local effective_prompt = task.prompt
 				if output_file then
 					effective_prompt = effective_prompt
@@ -1127,7 +1146,19 @@ tern.route.open(function(req, cx)
 		for _, n in names do
 			table.insert(paths, bots.dir(n))
 		end
+		local raw_ancestors, dispatch_depth = dispatch_ancestors(cx, anchor)
 		if dispatcher then table.insert(paths, bots.dir(dispatcher)) end
+		for _, anc in raw_ancestors do
+			if bots.is_bot(anc) then table.insert(paths, bots.dir(anc)) end
+		end
+		local dispatcher_json = if dispatcher then bots.read_json(dispatcher) else nil
+		if dispatcher_json and type(dispatcher_json.dispatchAllow) == "table" then
+			for _, allowed_name in dispatcher_json.dispatchAllow do
+				if type(allowed_name) == "string" and bots.is_bot(allowed_name) then
+					table.insert(paths, bots.dir(allowed_name))
+				end
+			end
+		end
 		for _, task in tasks do
 			table.insert(paths, bots.dir(task.bot))
 		end
@@ -1147,16 +1178,33 @@ tern.route.open(function(req, cx)
 					local id = ids[bots.dir(n)]
 					if by_id[id] == nil then by_id[id] = n end
 				end
+				local function resolve_optional(name: string): string?
+					local id = ids[bots.dir(name)]
+					return if id then by_id[id] else nil
+				end
 				local function listed(name: string): string
-					local n = by_id[ids[bots.dir(name)]]
+					local n = resolve_optional(name)
 					if not n then error("无法确认 Bot 目录身份，已拒绝派单：" .. name, 0) end
 					return n
 				end
 				local self_name = if dispatcher then listed(dispatcher) else nil
+				local canonical_ancestors: { string } = {}
+				for _, anc in raw_ancestors do
+					table.insert(canonical_ancestors, resolve_optional(anc) or anc)
+				end
+				local self_json = if self_name then bots.read_json(self_name) else nil
 				for _, task in tasks do
 					task.bot = listed(task.bot)
-					if task.bot == self_name then
-						error("不能把任务派给发起派单的 Bot 自己：" .. task.bot, 0)
+					if self_name then
+						local allowed, why = bots.check_dispatch(
+							self_name,
+							task.bot,
+							canonical_ancestors,
+							dispatch_depth,
+							self_json,
+							resolve_optional
+						)
+						if not allowed then error(why or ("禁止派单给 " .. task.bot), 0) end
 					end
 				end
 				launch_all(now_cx :: WindowCx)

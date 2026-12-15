@@ -44,6 +44,7 @@ bots.RETAIN_MISSION =
 
 bots.AGENTS = { "omp", "pi", "claude", "codex" }
 bots.AGENT_LABELS = { omp = "OMP", pi = "PI", claude = "Claude", codex = "Codex" }
+bots.MAX_DISPATCH_DEPTH = 2
 
 local function agent_for(json: { [string]: any }): string
 	return if bots.AGENT_LABELS[json.agent] then json.agent else "omp"
@@ -252,6 +253,50 @@ end
 function bots.read_json(name: string): { [string]: any }
 	local dir = bots.dir(name)
 	return decode_file(dir .. "/bot.json") or decode_file(dir .. JOURNAL) or {}
+end
+
+-- Enforces dispatch boundaries for a bot-originated dispatch:
+--   1. Cannot dispatch to itself or an ancestor bot in the active chain (prevents cycles).
+--   2. Cannot exceed bots.MAX_DISPATCH_DEPTH hops.
+--   3. Respects optional `dispatchAllow` in the dispatcher's bot.json:
+--      - omitted / nil or "*": any target (subject to 1 and 2)
+--      - string[]: only listed targets are allowed; empty array denies all dispatches.
+function bots.check_dispatch(
+	dispatcher: string,
+	target: string,
+	ancestors: { string }?,
+	depth: number?,
+	json_opt: { [string]: any }?,
+	resolve_name: ((string) -> string?)?
+): (boolean, string?)
+	if target == dispatcher then return false, "不能把任务派给发起派单的 Bot 自己：" .. target end
+	local hops = depth or 0
+	if hops >= bots.MAX_DISPATCH_DEPTH then
+		return false,
+			dispatcher
+				.. " 已达到最大转派层级（"
+				.. tostring(bots.MAX_DISPATCH_DEPTH)
+				.. "），不能继续转派"
+	end
+	if ancestors then
+		for _, anc in ancestors do
+			if anc == target then return false, dispatcher .. " 不能把任务回派给上游 Bot：" .. target end
+		end
+	end
+	local json = json_opt or bots.read_json(dispatcher)
+	local allow = json.dispatchAllow
+	if allow == nil or allow == "*" then return true, nil end
+	if type(allow) == "table" then
+		if #allow == 0 then return false, dispatcher .. " 不允许转派任务" end
+		for _, entry in allow do
+			if type(entry) == "string" and entry ~= "" then
+				local resolved = if resolve_name then resolve_name(entry) else entry
+				if resolved == target or entry == target then return true, nil end
+			end
+		end
+		return false, dispatcher .. " 不允许将任务转派给 " .. target
+	end
+	return false, dispatcher .. " 的 dispatchAllow 配置无效"
 end
 
 -- Returns false (nothing written) when the metadata cannot be encoded; raises when a write fails.

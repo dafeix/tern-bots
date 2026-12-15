@@ -182,4 +182,42 @@ test("list_sessions isolates Tern ids, merges OMP/Pi newest-first and reports to
 	assert(#missing == 0 and missing_total == 0)
 end)
 
+test("check_dispatch enforces self, cycle, depth, and dispatchAllow rules", function()
+	local ok, why = bots.check_dispatch("coord", "coord", {}, 0, { dispatchAllow = "*" })
+	assert(not ok and string.find(why :: string, "自己", 1, true))
+
+	ok, why = bots.check_dispatch("coord", "worker", {}, 0, { dispatchAllow = "*" })
+	assert(ok and why == nil)
+
+	ok, why = bots.check_dispatch("coord", "worker", {}, 0, {})
+	assert(ok and why == nil)
+
+	ok, why = bots.check_dispatch("worker", "reviewer", { "coord" }, 1, { dispatchAllow = { "reviewer" } })
+	assert(ok and why == nil)
+
+	ok, why = bots.check_dispatch("worker", "other", { "coord" }, 1, { dispatchAllow = { "reviewer" } })
+	assert(not ok and string.find(why :: string, "不允许将任务转派给 other", 1, true))
+
+	ok, why = bots.check_dispatch("reviewer", "worker", { "worker", "coord" }, 1, { dispatchAllow = {} })
+	assert(not ok and string.find(why :: string, "回派给上游", 1, true))
+
+	ok, why = bots.check_dispatch("leaf", "other", {}, 0, { dispatchAllow = {} })
+	assert(not ok and string.find(why :: string, "不允许转派任务", 1, true))
+
+	ok, why = bots.check_dispatch("reviewer", "other", { "worker", "coord" }, bots.MAX_DISPATCH_DEPTH, {
+		dispatchAllow = "*",
+	})
+	assert(not ok and string.find(why :: string, "最大转派层级", 1, true))
+
+	ok, why = bots.check_dispatch(
+		"worker",
+		"reviewer",
+		{},
+		0,
+		{ dispatchAllow = { "REVIEWER" } },
+		function(n) return if n == "REVIEWER" then "reviewer" else nil end
+	)
+	assert(ok and why == nil)
+end)
+
 print(string.format("%d tests passed", passed))
