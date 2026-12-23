@@ -35,6 +35,8 @@ export type ResolvedSkills = {
 	missing: { string },
 }
 
+export type SkillCatalog = { shared: { SharedSkillEntry }, packs: { [string]: { string } } }
+
 export type BotMeta = {
 	name: string,
 	role: string?,
@@ -59,20 +61,34 @@ export type BotMeta = {
 	auto_tidy: boolean,
 	read_only: boolean,
 	mcps: { string }?,
+	config_error: string?,
 }
 
 bots.THINKING_CHOICES = { "", "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto" }
 bots.SKILL_MODES = { "inherit", "allowlist", "denylist" }
 bots.SKILL_MODE_LABELS = { inherit = "继承全局", allowlist = "专属白名单", denylist = "全局排除" }
-bots.OMP_READ_ONLY_TOOLS = "read,grep,glob,find,lsp,web_search,todo,ask,recall,reflect"
+-- OMP rejects the entire launch if `find` is requested without a native judge model.
+bots.OMP_READ_ONLY_TOOLS = "read,grep,glob,lsp,web_search,todo,ask,recall,reflect"
 
 -- Hindsight extracts facts under this mission, so one-off task state and unverified findings stay out of the bank.
 bots.RETAIN_MISSION =
 	"只保留这个 Bot 本行可复用的长期经验：有效做法、踩坑及已查明的根因、约定、用户对本行工作的偏好。不要记录项目细节、一次性任务状态、排查过程流水、临时配置、未验证的结论和任何密钥。"
 
 bots.AGENTS = { "omp", "pi", "claude", "codex" }
-bots.AGENT_LABELS = { omp = "OMP", pi = "PI", claude = "Claude", codex = "Codex" }
+bots.AGENT_LABELS = { omp = "OMP", pi = "PI", claude = "Claude", codex = "Codex" } :: { [string]: string }
 bots.MAX_DISPATCH_DEPTH = 2
+
+export type Capabilities = { read_only: boolean, mcps: boolean, skills: boolean, add_dirs: boolean }
+
+function bots.capabilities(agent: string): Capabilities
+	local native_policy = agent == "omp" or agent == "pi"
+	return {
+		read_only = native_policy,
+		mcps = native_policy,
+		skills = native_policy,
+		add_dirs = agent == "omp" or agent == "claude" or agent == "codex",
+	}
+end
 
 local function agent_for(json: { [string]: any }): string
 	return if bots.AGENT_LABELS[json.agent] then json.agent else "omp"
@@ -261,26 +277,54 @@ end
 
 -- tern.fs.write truncates before writing and has no rename, so bot.json is journaled: the full
 -- new text lands in JOURNAL first, and a bot.json cut short (disk full) reads from the journal.
-local JOURNAL = "/.bot.json.next"
+local JOURNAL = ".bot.json.next"
+local MAX_CONFIG_BYTES = 64 * 1024
+type Config = { [string]: any }
+local config_errors: { [Config]: string } = setmetatable({}, { __mode = "k" })
 
-local function decode_file(path: string): { [string]: any }?
-	if not tern.fs.exists(path) then return nil end
-	local ok, raw = pcall(tern.fs.read, path, 65536)
-	if not ok or type(raw) ~= "string" then return nil end
-	local ok2, data = pcall(tern.json.decode, raw)
-	if not ok2 or type(data) ~= "table" then return nil end
-	-- Copy into a plain object: decoded arrays may carry a host JSON tag.
-	-- selene: allow(manual_table_clone)
-	local out: { [string]: any } = {}
-	for k, v in data do
-		out[k] = v
+local function decode_file(dir: string, file: string): (Config?, string?, string?)
+	local path = dir .. "/" .. file
+	local read, raw = pcall(tern.fs.read, path, MAX_CONFIG_BYTES + 1)
+	if not read or type(raw) ~= "string" then
+		-- exists() alone can report false for unreadable paths or dangling links.
+		local checked, exists = pcall(tern.fs.exists, path)
+		if checked and not exists then
+			local listed, entries = pcall(tern.fs.list, dir)
+			if listed and type(entries) == "table" then
+				local present = false
+				for _, entry in entries do
+					if string.lower(entry) == string.lower(file) then
+						present = true
+						break
+					end
+				end
+				if not present then return nil, nil, nil end
+			end
+		end
+		return nil, file .. " 读取失败（检查权限或 64 KiB 上限）", nil
 	end
-	return out
+	if #raw > MAX_CONFIG_BYTES then return nil, file .. " 超过 64 KiB", nil end
+	local decoded, data = pcall(tern.json.decode, raw)
+	if not decoded or type(data) ~= "table" or not string.match(raw, "^%s*{") then
+		return nil, file .. " 不是有效的 JSON 对象", nil
+	end
+	return data, nil, raw
 end
 
-function bots.read_json(name: string): { [string]: any }
-	local dir = bots.dir(name)
-	return decode_file(dir .. "/bot.json") or decode_file(dir .. JOURNAL) or {}
+local function read_config(dir: string): (Config, string?, string?)
+	local main, main_err = decode_file(dir, "bot.json")
+	if main then return main, nil, nil end
+	local journal, journal_err, recovery = decode_file(dir, JOURNAL)
+	if journal then return journal, nil, recovery end
+	local out: Config = {}
+	local err = main_err or journal_err
+	if err then config_errors[out] = err end
+	return out, err, nil
+end
+
+function bots.read_json(name: string): (Config, string?)
+	local config, err = read_config(bots.dir(name))
+	return config, err
 end
 
 -- Enforces dispatch boundaries for a bot-originated dispatch:
@@ -312,6 +356,9 @@ function bots.check_dispatch(
 		end
 	end
 	local json = json_opt or bots.read_json(dispatcher)
+	-- Older callers may forward just the first return of read_json.
+	local config_err = config_errors[json]
+	if config_err then return false, dispatcher .. " 的配置不可用：" .. config_err end
 	local allow = json.dispatchAllow
 	if allow == nil or allow == "*" then return true, nil end
 	if type(allow) == "table" then
@@ -327,17 +374,16 @@ function bots.check_dispatch(
 	return false, dispatcher .. " 的 dispatchAllow 配置无效"
 end
 
--- Returns false (nothing written) when the metadata cannot be encoded; raises when a write fails.
+local function write_config_copy(path: string, text: string)
+	tern.fs.write(path, text)
+	if tern.fs.read(path, MAX_CONFIG_BYTES + 1) ~= text then error("配置写入校验失败：" .. path, 0) end
+end
+
 function bots.write_json(name: string, patch: { [string]: any }): boolean
 	local dir = bots.dir(name)
-	local main, journal = dir .. "/bot.json", dir .. JOURNAL
-	-- The journal may be the only readable copy (last bot.json write cut short): put it back as
-	-- bot.json before the journal is reused, so one more failure cannot lose both.
-	if tern.fs.exists(journal) and not decode_file(main) and decode_file(journal) then
-		tern.fs.write(main, tern.fs.read(journal, 65536))
-		if not decode_file(main) then error("bot.json 恢复失败", 0) end
-	end
-	local cur = bots.read_json(name)
+	local main, journal = dir .. "/bot.json", dir .. "/" .. JOURNAL
+	local cur, read_err, recovery = read_config(dir)
+	if read_err then error("保存配置失败：" .. read_err, 0) end
 	for k, v in patch do
 		if v == tern.json.null then
 			cur[k] = nil
@@ -347,9 +393,13 @@ function bots.write_json(name: string, patch: { [string]: any }): boolean
 	end
 	cur.name = name
 	local ok, encoded = pcall(tern.json.encode, cur)
-	if not ok or type(encoded) ~= "string" then return false end
-	tern.fs.write(journal, encoded .. "\n")
-	tern.fs.write(main, encoded .. "\n")
+	if not ok or type(encoded) ~= "string" then error("保存配置失败：bot.json 无法编码", 0) end
+	local text = encoded .. "\n"
+	if #text > MAX_CONFIG_BYTES then error("保存配置失败：bot.json 超过 64 KiB", 0) end
+	-- Restore the only valid copy before touching the journal again.
+	if recovery then write_config_copy(main, recovery) end
+	write_config_copy(journal, text)
+	write_config_copy(main, text)
 	pcall(tern.fs.remove, journal)
 	return true
 end
@@ -615,7 +665,7 @@ function bots.discover_shared_skills(extra_dirs: { string }?): { SharedSkillEntr
 end
 
 function bots.load_skill_packs(): { [string]: { string } }
-	local data = decode_file(BOTS .. "/skill-packs.json")
+	local data = decode_file(BOTS, "skill-packs.json")
 	local out: { [string]: { string } } = {}
 	if not data then return out end
 	for k, v in data do
@@ -628,6 +678,10 @@ function bots.load_skill_packs(): { [string]: { string } }
 		end
 	end
 	return out
+end
+
+function bots.scan_skill_catalog(): SkillCatalog
+	return { shared = bots.discover_shared_skills(), packs = bots.load_skill_packs() }
 end
 
 local function string_list(raw: any): { string }
@@ -789,6 +843,38 @@ function bots.read_mcps(json: { [string]: any }): { string }?
 	return string_list(json.mcps)
 end
 
+-- OMP accepts a named allowlist. Pi implements only a full disable or inherited defaults.
+function bots.mcp_policy(agent: string, mcps: { string }?): string
+	if mcps then
+		if agent == "omp" and #mcps > 0 then return "allowlist" end
+		if agent == "pi" and #mcps == 0 then return "disabled" end
+	end
+	return "inherit"
+end
+
+function bots.agent_policy_error(json: Config, target: string): string?
+	local source = agent_for(json)
+	if source == target then return nil end
+	local caps = bots.capabilities(target)
+	local source_caps = bots.capabilities(source)
+	local unsupported: { string } = {}
+	if source_caps.read_only and json.readOnly == true and not caps.read_only then
+		table.insert(unsupported, "只读工具限制")
+	end
+	local mcps = bots.read_mcps(json)
+	local mcp = bots.mcp_policy(source, mcps)
+	if mcp ~= "inherit" and bots.mcp_policy(target, mcps) ~= mcp then
+		table.insert(unsupported, if mcp == "disabled" then "禁用全部 MCP" else "MCP 白名单")
+	end
+	if source_caps.skills and bots.read_skill_config(json).mode ~= "inherit" and not caps.skills then
+		table.insert(unsupported, "技能加载限制")
+	end
+	if #unsupported == 0 then return nil end
+	return (bots.AGENT_LABELS[target] or target)
+		.. " 无法保留已生效的限制："
+		.. table.concat(unsupported, "、")
+end
+
 function bots.get_workspaces(name: string, json_opt: { [string]: any }?): { string }
 	local json = json_opt or bots.read_json(name)
 	local out: { string } = {}
@@ -802,7 +888,9 @@ end
 
 function bots.add_workspace(name: string, path: string): boolean
 	if not bots.is_bot(name) or type(path) ~= "string" or path == "" then return false end
-	local list = bots.get_workspaces(name, nil)
+	local config, err = bots.read_json(name)
+	if err then error("保存工作区失败：" .. err, 0) end
+	local list = bots.get_workspaces(name, config)
 	for _, w in list do
 		if w == path then return true end
 	end
@@ -814,7 +902,9 @@ end
 
 function bots.remove_workspace(name: string, path: string)
 	if not bots.is_bot(name) then return end
-	local list = bots.get_workspaces(name, nil)
+	local config, err = bots.read_json(name)
+	if err then error("保存工作区失败：" .. err, 0) end
+	local list = bots.get_workspaces(name, config)
 	local next_list: { string } = {}
 	for _, w in list do
 		if w ~= path then table.insert(next_list, w) end
@@ -840,9 +930,9 @@ function bots.ext_for_mime(mime: string): string
 	return "png"
 end
 
-function bots.find_avatar_file(name: string): (string?, string?)
+function bots.find_avatar_file(name: string, json_opt: Config?): (string?, string?)
 	local dir = bots.dir(name)
-	local meta = bots.read_json(name)
+	local meta = json_opt or bots.read_json(name)
 	if type(meta.avatarFile) == "string" and meta.avatarFile ~= "" then
 		local p = dir .. "/" .. meta.avatarFile
 		local mime = bots.mime_for_ext(meta.avatarFile)
@@ -855,9 +945,8 @@ function bots.find_avatar_file(name: string): (string?, string?)
 	return nil, nil
 end
 
-function bots.get_meta(name: string): BotMeta
-	local json = bots.read_json(name)
-	local av_file, av_mime = bots.find_avatar_file(name)
+local function bot_meta(name: string, json: Config, config_err: string?, catalog: SkillCatalog?): BotMeta
+	local av_file, av_mime = bots.find_avatar_file(name, json)
 	local add_dirs: { string } = {}
 	if type(json.addDirs) == "table" then
 		for _, d in json.addDirs do
@@ -865,7 +954,14 @@ function bots.get_meta(name: string): BotMeta
 		end
 	end
 	local skill_config = bots.read_skill_config(json)
-	local resolved_skills = bots.resolve_skills(name, nil, json)
+	local resolved_skills = bots.resolve_skills(
+		name,
+		nil,
+		json,
+		if catalog then catalog.shared else nil,
+		if catalog then catalog.packs else nil
+	)
+	local agent = agent_for(json)
 	return {
 		name = name,
 		role = if type(json.role) == "string" and json.role ~= "" then json.role else nil,
@@ -882,21 +978,31 @@ function bots.get_meta(name: string): BotMeta
 		resolved_skills = resolved_skills,
 		memory_topics = bots.list_memory_topics(name),
 		last_tidy = if type(json.lastTidy) == "string" and json.lastTidy ~= "" then json.lastTidy else nil,
-		agent = agent_for(json),
+		agent = agent,
 		model = if type(json.model) == "string" and json.model ~= "" then json.model else nil,
 		thinking = if type(json.thinking) == "string" and json.thinking ~= "" then json.thinking else nil,
 		add_dirs = add_dirs,
 		watch_failures = json.watchFailures == true,
 		auto_tidy = json.autoTidy == true,
-		read_only = json.readOnly == true,
+		read_only = bots.capabilities(agent).read_only and json.readOnly == true,
 		mcps = bots.read_mcps(json),
+		config_error = config_err,
 	}
 end
 
-function bots.list(): { BotMeta }
+function bots.get_meta(name: string, catalog: SkillCatalog?, json_opt: Config?): BotMeta
+	if json_opt then return bot_meta(name, json_opt, config_errors[json_opt], catalog) end
+	local json, err = bots.read_json(name)
+	return bot_meta(name, json, err, catalog)
+end
+
+function bots.list(catalog_opt: SkillCatalog?): { BotMeta }
 	local out: { BotMeta } = {}
+	local catalog = catalog_opt
 	for _, name in bots.list_names() do
-		table.insert(out, bots.get_meta(name))
+		local json, err = bots.read_json(name)
+		if not catalog and bots.read_skill_config(json).mode ~= "inherit" then catalog = bots.scan_skill_catalog() end
+		table.insert(out, bot_meta(name, json, err, catalog))
 	end
 	return out
 end
@@ -1006,13 +1112,13 @@ local function prompt_text(name: string, skill_dir: string?, resolved_skills: Re
 	local prompt = bots.read_soul(name) .. "\n" .. string.format(RULES, dir, dir, dir) .. "\n" .. bots.read_memory(name)
 	if resolved_skills and resolved_skills.no_skills then
 		if #resolved_skills.paths > 0 then
-			local lines = { "\n\nAllowed skills for this bot (read SKILL.md before using):" }
+			local lines = { "\n\nSkills selected for this bot (read SKILL.md before using):" }
 			for i, p in resolved_skills.paths do
 				table.insert(lines, "- " .. (resolved_skills.names[i] or p) .. ": `" .. p .. "`")
 			end
 			prompt ..= table.concat(lines, "\n")
 		else
-			prompt ..= "\n\nNo external skills are enabled for this bot."
+			prompt ..= "\n\nNo additional skills are listed for this bot."
 		end
 	elseif skill_dir then
 		prompt ..= "\n\nBot skills are in `" .. skill_dir .. "`. Read the relevant SKILL.md before using a skill."
@@ -1240,21 +1346,36 @@ function bots.build_command(
 	reply_file: string?,
 	tern_session_id: number?,
 	resume_agent: string?,
-	cwd: string?
+	cwd: string?,
+	model_override: string?
 ): (string, string?, string)
-	local json = bots.read_json(name)
-	local agent = if sid then (resume_agent or "omp") else agent_for(json)
+	local json, config_err = bots.read_json(name)
+	if config_err then error(name .. " 的配置不可用：" .. config_err, 0) end
+	local configured_agent = agent_for(json)
+	local agent = if sid then (resume_agent or "omp") else configured_agent
+	if not bots.AGENT_LABELS[agent] then error("未知的历史 Agent：" .. agent, 0) end
+	local policy_err = bots.agent_policy_error(json, agent)
+	if policy_err then error("无法恢复历史会话：" .. policy_err, 0) end
+	if model_override ~= nil and not string.find(model_override, "%S") then error("单次模型不能为空", 0) end
+	local settings_match = agent == configured_agent
+	local caps = bots.capabilities(agent)
+	local read_only = bots.capabilities(configured_agent).read_only and json.readOnly == true
+	local mcps = bots.read_mcps(json)
+	local mcp = bots.mcp_policy(configured_agent, mcps)
 	local cmd = if agent == "omp" then "omp" else "tern acp " .. agent
-	local skill_dir = bots.skills_dir(name)
 	local resolved_skills = bots.resolve_skills(name, cwd, json)
+	local skill_dir = if resolved_skills.mode == "inherit" then resolved_skills.paths[1] else nil
+	if agent == "pi" and resolved_skills.no_skills then
+		for _, path in resolved_skills.paths do
+			if string.find(path, "[\r\n]") then error("Pi 无法使用含换行的技能路径", 0) end
+		end
+	end
 	local tracked_sid: string? = nil
 	local prompt_file = if agent == "omp" or agent == "pi" then launch_file("launch-prompts", ".md") else nil
 	if prompt_file then tern.fs.write(prompt_file, prompt_text(name, nil, nil)) end
-	local settings_match = agent == agent_for(json)
-	local mcps = bots.read_mcps(json)
 	if agent == "omp" then
 		-- Each Bot keeps its own Hindsight bank (hindsightBank overrides the feige-<name> default).
-		-- The overlay only names the bank; omp-bot.sh adds the tenant key from hindsight.env.
+		-- Credentials and endpoint normally come from OMP's global configuration.
 		local bank = if type(json.hindsightBank) == "string" and json.hindsightBank ~= ""
 			then json.hindsightBank
 			else "feige-" .. name
@@ -1281,10 +1402,10 @@ function bots.build_command(
 		elseif skill_dir then
 			cmd ..= " --skill " .. bots.shq(skill_dir)
 		end
-		if settings_match and json.readOnly == true then
+		if read_only then
 			cmd ..= " --tools " .. bots.shq(bots.OMP_READ_ONLY_TOOLS)
 		end
-		if settings_match and mcps and #mcps > 0 then
+		if mcp == "allowlist" and mcps then
 			cmd ..= " --only-mcp " .. bots.shq(table.concat(mcps, ","))
 		end
 	elseif agent == "pi" then
@@ -1317,23 +1438,28 @@ function bots.build_command(
 		elseif skill_dir then
 			cmd = "TERN_BOT_SKILL_DIR=" .. bots.shq(skill_dir) .. " " .. cmd
 		end
-		if settings_match and json.readOnly == true then cmd = "TERN_BOT_READ_ONLY=1 " .. cmd end
-		if settings_match and mcps and #mcps == 0 then cmd = "TERN_BOT_NO_MCP=1 " .. cmd end
+		if read_only then cmd = "TERN_BOT_READ_ONLY=1 " .. cmd end
+		if mcp == "disabled" then cmd = "TERN_BOT_NO_MCP=1 " .. cmd end
 		if reply_file then cmd = "TERN_BOT_REPLY_FILE=" .. bots.shq(reply_file) .. " " .. cmd end
 		if prompt and prompt ~= "" then
 			cmd ..= " --prompt " .. bots.shq(prompt)
 		end
 	else
+		if sid then
+			cmd ..= " --resume " .. bots.shq(sid)
+			tracked_sid = sid
+		end
 		if prompt and prompt ~= "" then
 			local context = prompt_text(name, skill_dir, resolved_skills)
 			cmd ..= " --prompt " .. bots.shq(context .. "\n\n本轮用户消息：\n" .. prompt)
 		end
 	end
-	if settings_match and type(json.model) == "string" and json.model ~= "" then
+	local model = model_override or (if settings_match and type(json.model) == "string" then json.model else nil)
+	if model and model ~= "" then
 		if agent == "pi" then
-			cmd = "PI_ACP_MODEL=" .. bots.shq(json.model) .. " " .. cmd
+			cmd = "PI_ACP_MODEL=" .. bots.shq(model) .. " " .. cmd
 		else
-			cmd ..= " --model " .. bots.shq(json.model)
+			cmd ..= " --model " .. bots.shq(model)
 		end
 	end
 	local thinking = json.thinking
@@ -1346,7 +1472,7 @@ function bots.build_command(
 	then
 		cmd ..= " --thinking " .. bots.shq(thinking)
 	end
-	if (agent == "omp" or agent == "claude" or agent == "codex") and type(json.addDirs) == "table" then
+	if caps.add_dirs and bots.capabilities(configured_agent).add_dirs and type(json.addDirs) == "table" then
 		for _, dir in json.addDirs do
 			if type(dir) == "string" and dir ~= "" then
 				cmd ..= " --add-dir " .. bots.shq(dir)

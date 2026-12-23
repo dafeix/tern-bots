@@ -7,6 +7,23 @@ Tern sidebar and manager for local persona Bots in `~/bots/<name>/` and Feishu a
 - Supports `omp`, `pi`, `claude`, and `codex` agents via `lib/bots.luau`.
 - CLI dispatch bridge (`botctl.sh list` / `botctl.sh dispatch`) and Carly exports (`list_bots`, `ask_bot`, `broadcast_bots`, `tidy_auto_bots`).
 
+## 本地团队与任务
+
+- 快捷提问、带队、群发和 Carly 仅复用同项目、同窗口会话下可确认归属的空闲分块。发送失败保留输入；回执超时先核对原会话。会话菜单可固定、停靠或恢复。批量中断、清理成功的后台派单、保留所选 Bot 关闭其他空闲 Bot 应先核对名单；历史分块归属不明时跳过。
+- 「任务」读取 `~/bots/.jobs`，按完整项目路径、派单人、Bot、时间、状态筛选。默认只显示未归档项，已完成超过 30 天隐藏，归档设置填 0 关闭；不删除记录或交付物。可查看回复、交付物及项目当前 Git Diff（不是任务独占差异）。原窗口可跳转、中断；OMP/Pi 有本地历史时可恢复。仅明确失败且可重试的项可确认后输入新指令，生成关联的新 ID。失联和超时先核对分块，不自动重派。
+- 「归档已完成」处理当前筛选结果的所有页，仅归档成功、失败的任务。已结束但结果不明的超时、失联记录可手动选择。点「多选」逐条勾选或「跨页全选」，再确认「归档所选」。切换筛选条件会清空勾选。恢复时选「记录 → 已归档 → 多选 → 取消归档」。手动选择优先于自动归档，恢复的记录会保持可见，直至再次手动归档；不关闭分块，不改写派单记录和交付物。
+- 「设置」按 Agent 显示能力和派单名单。OMP/Pi 的只读是工具限制，不是系统沙箱。Claude/Codex 不提供相同限制。Pi 的 MCP 空列表表示全禁用，区别于继承。手动刷新诊断只读本地 Hindsight 健康端点和 OMP 默认库的积压统计，不使用凭据，不探测自定义库或付费服务。库可读不代表当前会话已连接。
+
+```sh
+bash botctl.sh dispatch --async <<'JSON'
+{"tasks":[{"bot":"铁柱","cwd":"/绝对项目路径","prompt":"任务说明","keep_pane":true}]}
+JSON
+bash botctl.sh status <job_id>
+bash botctl.sh wait <job_id> 600
+```
+
+任务项可选 `model` 仅本次使用；异步的 `fallback_model` 只在手动重试时可选，不改默认值。`status` 返回 0 表示读到记录；`wait` 返回 0 全成功、3 已结束但含非成功项、124 本次等待超时，1 表示记录不存在或不可读。异步不填 `timeout` 不设执行截止时间，显式指定为 10–3600 秒；等待超时不终止任务。成功且结果保存后才尝试关闭停靠的后台分块；`keep_pane`、手动恢复、固定、待确认或无法核实结果时保留。不要在任务或回复中提供密钥。
+
 ## Development & Checks
 Requires `luau`, `lune`, `stylua`, `selene`, `shellcheck`, and Python 3.10+:
 
@@ -60,6 +77,8 @@ python3 -I "$plugin_dir/lib/feishu_bridge.py" config \
 ```
 
 侧栏以 `tern acp tern-feishu --resume <opaque-session-id>` 打开会话。Tern 重开形式是 `tern acp --resume tern-feishu:<opaque-session-id>`，两者都把裸会话 ID 交给 ACP `session/load`。直接用 Tern 选择通用自定义 agent 会得到没有目标的 `session/new`，需从侧栏选择成员完成绑定。插件数据目录中的 `feishu/state.sqlite3` 继续使用原有 `favorites` 和 `sessions`。v1 的显式收藏直接读取为名册，首轮按旧收藏顺序显示；资料与顺序保存到新增的 `member_details` 表。各账号按应用、租户和用户标识隔离。
+
+要让 Tern 飞书栏和原生单聊使用独立的 lark-cli 配置档，可在该插件数据目录的 `feishu/profile` 写入一行配置档名称。先授权此配置档；设定只影响 Tern 飞书栏和原生单聊，不改变 lark-cli 默认配置。切换应用不会迁移旧收藏或会话绑定；移除该文件会恢复使用 lark-cli 当前默认配置。
 
 每轮串行读取当前单聊的最新消息，默认最多等待 180 秒。前 30 秒每次查询间隔 2 秒，之后间隔 5 秒。命中要求发送者为所选智能体，且 CLI 的 `reply_to` 或兼容的父、根消息字段指向本轮发送 ID。仅发送无关联消息的智能体会显示等待超时。正文支持文本、富文本及卡片中的可读文本。首次加载回放最多 30 条历史中的可识别文本消息。
 

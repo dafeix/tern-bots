@@ -1,2 +1,4 @@
 .DS_Store
 tern.d.luau
+__pycache__/
+.tern-origin.json

@@ -18,7 +18,8 @@ profile = "fixture"
 argv = sys.argv[1:]
 explicit_profile = argv[:1] == ["--profile"]
 if explicit_profile:
-    assert argv[1] == profile
+    assert argv[1] in {profile, "fixture-alt"}
+    profile = argv[1] if mode != "profile_fallback" else "fixture"
     argv = argv[2:]
 assert argv[-2:] == ["--as", "user"]
 argv = argv[:-2]
@@ -48,7 +49,8 @@ if argv == ["whoami"]:
               file=sys.stderr)
         sys.exit(5)
     print(json.dumps({"identity": "user", "available": mode != "signed_out", "profile": profile,
-                      "appId": "fixture_app", "brand": "feishu", "onBehalfOf": {"openId": "ou_user_" + user}}))
+                      "appId": "fixture_app" if profile == "fixture" else "fixture_alt_app",
+                      "brand": "feishu", "onBehalfOf": {"openId": "ou_user_" + user}}))
 elif argv == ["api", "GET", "/open-apis/authen/v1/user_info"]:
     assert explicit_profile
     tenant = (root / "tenant").read_text().strip() if (root / "tenant").exists() else "tenant_" + user

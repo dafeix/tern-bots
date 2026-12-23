@@ -57,7 +57,7 @@ class FakeLark(d.Lark):
             if w.get("send_error"):
                 raise d.Failure("x", "cli_error")
             w["sent"].append(args)
-            return {"message_id": "om_reply"}
+            return w.get("reply_receipt", {"message_id": "om_reply"})
         raise AssertionError(args)
 
 
@@ -567,6 +567,17 @@ class Sending(Lifecycle):
             self.send(row)
         self.assertEqual(self.world["sent"], [])
 
+    def test_missing_reply_receipt_is_unknown_and_never_resends(self):
+        row = self.setup_item()
+        self.world["reply_receipt"] = {}
+        with self.assertRaisesRegex(d.Failure, "发送结果未知"):
+            self.send(row)
+        current = self.rows()[0]
+        self.assertEqual((current["state"], current["send_state"]), ("pending", "unknown"))
+        with self.assertRaises(d.Failure):
+            self.send(current)
+        self.assertEqual(len(self.world["sent"]), 1)
+
     def test_disabled_blocks_send(self):
         row = self.setup_item()
         self.op(op="toggle", enabled=False)
@@ -812,17 +823,44 @@ class Review(Base):
                                              [at("@_user_1", ME)])]
         self.worker()
         row = self.rows()[0]
+        self.world["messages"][GROUP].extend([
+            raw("picture", ME, self.ms(2), "", GROUP, msg_type="image"),
+            raw("unrelated", "ou_b", self.ms(3), "另一个话题", GROUP),
+        ])
         self.assertNotIn("话题内", row["target"])
-        self.op(op="send", id=row["id"], rev=row["rev"], text=row["draft"], confirmed=True)
-        # (plain group send uses the fake CLI: no --reply-in-thread)
+        result = self.op(op="send", id=row["id"], rev=row["rev"], text=row["draft"], confirmed=True)
+        self.assertEqual(result["rows"][0]["send_state"], "sent")
         self.assertNotIn("--reply-in-thread", self.world["sent"][0])
         self.world["messages"][GROUP] = [raw("t1", "ou_a", self.ms(5), "@_user_1 话题", GROUP,
                                              [at("@_user_1", ME)], thread_id="omt_9", root_id="r9")]
         self.worker()
         row = [r for r in self.rows() if r["state"] == "pending"][0]
         self.assertIn("话题内", row["target"])
+        self.world["messages"][GROUP].append(raw("other_topic", ME, self.ms(6), "另一话题的回复", GROUP,
+                                                thread_id="omt_other", root_id="r_other"))
         self.op(op="send", id=row["id"], rev=row["rev"], text=row["draft"], confirmed=True)
         self.assertIn("--reply-in-thread", self.world["sent"][1])
+
+    def test_same_group_round_blocks_send_before_scan_catches_up(self):
+        self.enable(group_at=True, group_chats=[GROUP], model="p/m")
+        self.world["messages"][GROUP] = [
+            raw("g1", "ou_a", self.ms(1), "@_user_1 原消息", GROUP, [at("@_user_1", ME)],
+                thread_id="omt_9", root_id="r9"),
+            raw("g2", "ou_a", self.ms(2), "补充", GROUP, thread_id="omt_9", root_id="r9"),
+        ]
+        self.worker()
+        row = self.rows()[0]
+        for fields, sender, error in (
+            ({"thread_id": "omt_9"}, "ou_a", "本轮已有新消息"),
+            ({"parent_id": "g2"}, ME, "你已回复本轮"),
+            ({"reply_to": "g1"}, ME, "你已回复本轮"),
+        ):
+            with self.subTest(fields=fields):
+                self.world["messages"][GROUP].append(raw("g3", sender, self.ms(3), "回复", GROUP, **fields))
+                with self.assertRaisesRegex(d.Failure, error):
+                    self.op(op="send", id=row["id"], rev=row["rev"], text=row["draft"], confirmed=True)
+                self.world["messages"][GROUP].pop()
+        self.assertEqual(self.world["sent"], [])
 
     def test_reply_chain_without_thread_id_is_not_threaded(self):
         self.enable(group_at=True, group_chats=[GROUP], model="p/m")

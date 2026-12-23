@@ -33,6 +33,8 @@ for test_file in tests/*_test.luau; do
     lune run "$test_file"
 done
 
+printf '\n==> Team job store and CLI\n'
+python3 -B tests/job_store_test.py
 printf '\n==> Feishu ACP fixture tests\n'
 python3 -B tests/feishu_test.py
 

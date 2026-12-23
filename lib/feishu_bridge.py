@@ -80,7 +80,8 @@ def executable():
 
 
 class Lark:
-    def __init__(self):
+    def __init__(self, default_profile=None):
+        self.default_profile = default_profile
         self.executable = executable()
         self.env = dict(os.environ, LARKSUITE_CLI_NO_UPDATE_NOTIFIER="1", LARKSUITE_CLI_NO_SKILLS_NOTIFIER="1")
 
@@ -137,6 +138,8 @@ class Lark:
         raise Failure("飞书 CLI 请求失败。请检查账号、权限或网络后重试。")
 
     def account(self, expected=None, profile=None, **options):
+        if profile is None:
+            profile = self.default_profile
         current = self.call("whoami", profile=profile, **options)
         if profile is not None and current.get("profile") != profile:
             raise Failure("飞书 CLI 返回了其他配置，已拒绝回退。", "account_changed")
@@ -189,6 +192,15 @@ class Store:
         self.root = Path(state_dir) / "feishu"
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = self.root / "state.sqlite3"
+
+    def cli(self):
+        try:
+            profile = (self.root / "profile").read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            return Lark()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", profile):
+            raise Failure("Tern 飞书栏的 lark-cli 配置档无效，请检查 feishu/profile。")
+        return Lark(profile)
 
     @contextmanager
     def connect(self):
@@ -580,7 +592,7 @@ def validate_text(text):
 def deliver(store, sid, binding, text, cancel, validate=None):
     account, chat, bot = binding
     with store.turn(sid):
-        cli = Lark()
+        cli = store.cli()
         _, profile, _ = cli.account(account, cancel=cancel)
         if validate:
             validate()
@@ -654,7 +666,7 @@ class Agent:
         if not binding:
             raise Failure("找不到此飞书会话。请从 Bots 的飞书智能体页打开。")
         account, chat, bot = binding
-        cli = Lark()
+        cli = self.store.cli()
         _, profile, owner = cli.account(account)
         history = cli.history(chat, profile)
         cli.account(account)
@@ -783,7 +795,7 @@ def main():
         if args.mode == "acp":
             Agent(store).serve()
         else:
-            result = panel(store, Lark(), read_object(sys.stdin.read()))
+            result = panel(store, store.cli(), read_object(sys.stdin.read()))
             print(json.dumps(result, ensure_ascii=False))
     except (Failure, OSError, sqlite3.Error, ValueError) as error:
         message = str(error) if isinstance(error, Failure) else "飞书智能体本地处理失败。"

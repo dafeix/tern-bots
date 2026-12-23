@@ -18,17 +18,26 @@ local git_cache: { [string]: { at: number, pending: boolean?, data: { branch: st
 	{}
 local GIT_CACHE_TTL = 8
 local pending_git_sync: ((WindowCx) -> ())? = nil
-local update_async_job_task: ((cx: WindowCx?, pane: number, new_state: string, reply_override: string?, err_override: string?) -> ())? =
-	nil
-local JOBS_DIR = bots.ROOT .. "/.jobs"
-local ASYNC_JOBS_KV = "async_pane_jobs"
-local function read_async_pane_jobs(): {
-	[string]: { job_id: string, bot: string, output_file: string, reply_file: string?, agent: string },
-}
-	local ok, raw = pcall(tern.kv.get, ASYNC_JOBS_KV)
-	return if ok and type(raw) == "table" then raw else {}
+local policy = require("./lib/team_policy")
+local jobs = require("./blocks/team-jobs")
+local team_actions = require("./blocks/team-actions")
+local dispatch_close: { [number]: any } = {}
+local owners: { [number]: any } = {}
+local reserved: { [number]: boolean } = {}
+local function owner(pane: number): any
+	if owners[pane] then return owners[pane] end
+	local ok, raw = pcall(tern.kv.get, "team-pane:" .. pane)
+	if ok and type(raw) == "table" then
+		owners[pane] = raw
+		return raw
+	end
+	return nil
 end
-local function write_async_pane_jobs(map: { [string]: any }) pcall(tern.kv.set, ASYNC_JOBS_KV, map) end
+local function save_owner(pane: number, item: any): boolean
+	local ok = pcall(tern.kv.set, "team-pane:" .. pane, item)
+	if ok then owners[pane] = item end
+	return ok
+end
 local function sum_git_stat(stat: { number }?): (number, number)
 	if type(stat) ~= "table" then return 0, 0 end
 	return tonumber(stat[1]) or 0, tonumber(stat[2]) or 0
@@ -217,6 +226,9 @@ local function unregister_live_pane(pane: number)
 end
 
 local function forget_pane(pane: number)
+	if owner(pane) then save_owner(pane, nil) end
+	reserved[pane] = nil
+	dispatch_close[pane] = nil
 	pane_state_cache[pane] = nil
 	unregister_live_pane(pane)
 	local k = tostring(pane)
@@ -252,7 +264,7 @@ local function focused_cwd(cx: WindowCx): string?
 	local pf = prev_focus[f]
 	if pf then
 		local pp = find_pane(cx, pf)
-		if pp and type(pp.cwd) == "string" and pp.cwd ~= "" then return pp.cwd end
+		if p and pp and p.tab == pp.tab and type(pp.cwd) == "string" and pp.cwd ~= "" then return pp.cwd end
 	end
 	local tab = if p then p.tab else nil
 	if tab then
@@ -282,16 +294,17 @@ local function collect_live_bots(
 	local parked = parked_sessions()
 	local pane_tab: { [number]: number } = {}
 	local session_panes: { [number]: boolean } = {}
+	local is_parked = {}
 	for _, p in (panes or cx.session:panes()) do
 		local psid = if p.tab then tab_session[p.tab] else parked[tostring(p.pane)]
-		if (p.tab or p.parked) and (tsid == nil or psid == nil or psid == tsid) then
+		if (p.tab or p.parked) and tsid ~= nil and psid == tsid then
+			is_parked[p.pane] = p.parked == true
 			session_panes[p.pane] = true
 			if p.tab then pane_tab[p.pane] = p.tab end
 		end
 	end
 	local out: { LiveBotEntry } = {}
 	local sids = read_live_sids()
-	local jobs_map = read_async_pane_jobs()
 	for _, a in agents do
 		local k = tostring(a.pane)
 		if session_panes[a.pane] then
@@ -301,20 +314,19 @@ local function collect_live_bots(
 				bot_name = string.match(a.cwd, "^(.+)/[^/]+$") == bots.ROOT and folder_tail(a.cwd) or nil
 			end
 			if bot_name and bots.is_bot(bot_name) then
+				local meta = owner(a.pane)
+				local owned = meta
+					and meta.window == cx:window_key()
+					and meta.session == tsid
+					and meta.bot == bot_name
+					and meta.cwd == a.cwd
+					and meta.sid == sids[k]
+				local entry = dispatch_close[a.pane]
 				local st_rec = pane_state_cache[a.pane]
 				local now_ts = os.time()
 				if not st_rec or st_rec.state ~= a.state then
 					st_rec = { state = a.state, ts = now_ts }
 					pane_state_cache[a.pane] = st_rec
-				end
-				local track = jobs_map[k]
-				if track and update_async_job_task then
-					local pi_done = track.agent == "pi" and track.reply_file and tern.fs.exists(track.reply_file)
-					if a.state == "idle" or a.state == "waiting_input" or a.state == "exited" then
-						update_async_job_task(cx, a.pane, a.state, a.last_message, nil)
-					elseif tern.fs.exists(track.output_file) or pi_done then
-						update_async_job_task(cx, a.pane, "idle", a.last_message, nil)
-					end
 				end
 				local preview = if type(a.last_message) == "string" and a.last_message ~= ""
 					then string.gsub(string.sub(a.last_message, 1, 140), "%s+", " ")
@@ -329,6 +341,17 @@ local function collect_live_bots(
 					git = read_git_info(cx, a.cwd),
 					last_message = preview,
 					sid = sids[k],
+					identity = owned and meta.identity,
+					owned = owned == true,
+					parked = is_parked[a.pane],
+					pinned = meta and meta.pinned == true,
+					dispatch = meta and meta.dispatch == true,
+					busy = reserved[a.pane] == true,
+					reusable = owned and not meta.dispatch and not meta.resumed and not a.delivery_error,
+					saved = entry and entry.saved and entry.finished and (not entry.keep_file or not tern.fs.exists(
+						entry.keep_file
+					)) and (not entry.deadline or tern.now() < entry.deadline),
+					model = a.model,
 				})
 			end
 		end
@@ -336,6 +359,71 @@ local function collect_live_bots(
 
 	table.sort(out, function(a, b) return a.pane < b.pane end)
 	return out
+end
+
+local function live_entry(cx: WindowCx, pane: number): any
+	for _, e in collect_live_bots(cx) do
+		if e.pane == pane then return e end
+	end
+	return nil
+end
+
+local function close_dispatch_when_ready(pane: number)
+	local entry = dispatch_close[pane]
+	if not entry or not entry.finished or not entry.saved or entry.queued then return end
+	entry.queued = true
+	tern.timer(350, function(cx)
+		if dispatch_close[pane] ~= entry or not cx then return end
+		entry.queued = false
+		local live = live_entry(cx, pane)
+		local kept = entry.keep_file and tern.fs.exists(entry.keep_file)
+		if not policy.can_close(entry, live, tern.now(), cx.session:focused(), kept == true) then return end
+		entry.queued = true
+		local ok = pcall(function() cx.layout:close(pane) end)
+		if not ok then
+			entry.queued = false
+			entry.failures = (entry.failures or 0) + 1
+			if entry.failures >= 3 then dispatch_close[pane] = nil end
+			if entry.failures == 1 then cx:toast("error", "自动关闭失败，仍保留分块", tostring(pane)) end
+		end
+	end)
+end
+
+local function dispatch_result_saved(pane: number, saved: boolean)
+	local entry = dispatch_close[pane]
+	if not entry then return end
+	if not saved then
+		dispatch_close[pane] = nil
+		return
+	end
+	entry.saved = true
+	close_dispatch_when_ready(pane)
+end
+
+local function reusable(cx: WindowCx, name: string, cwd: string?): any
+	local e = policy.reusable(collect_live_bots(cx), name, cwd or bots.dir(name), reserved)
+	if not e then return nil end
+	local config, err = bots.read_json(name)
+	if err then error(err) end
+	local meta = owner(e.pane)
+	if
+		not state.equal(meta.policy, {
+			agent = config.agent or "omp",
+			readOnly = config.readOnly,
+			mcps = config.mcps,
+			skills = config.skills,
+			addDirs = config.addDirs,
+			model = config.model,
+		})
+	then
+		return nil
+	end
+	return e
+end
+
+local function submit(cx: WindowCx, pane: number, text: string)
+	cx.agents:ask(pane, text)
+	reserved[pane] = true
 end
 
 local function collect_window_nav(
@@ -374,10 +462,10 @@ local function collect_window_nav(
 	local parked_panes: { any } = {}
 	for _, p in panes do
 		local tid = p.tab
-		local owner = parked[tostring(p.pane)]
+		local parked_session = parked[tostring(p.pane)]
 		local bucket = if tid
 			then by_tab[tid]
-			elseif p.parked and (not owner or not tsid or owner == tsid) then parked_panes
+			elseif p.parked and (not parked_session or not tsid or parked_session == tsid) then parked_panes
 			else nil
 		if bucket and p.block ~= KIND and not feishu_by_pane[p.pane] then
 			local ag = agent_by_pane[p.pane]
@@ -483,6 +571,9 @@ local function sync_live_snapshot(cx: WindowCx, verify: boolean?)
 	window_key = window
 	local panes, tabs, agents = cx.session:panes(), cx.session:tabs(), cx.agents:list()
 	local focused = cx.session:focused()
+	for _, pane in panes do
+		if not pane.parked then dispatch_close[pane.pane] = nil end
+	end
 	local feishu = feishu_panes(panes, agents, tracked_feishu_panes())
 	local feishu_by_pane: { [number]: boolean } = {}
 	for _, info in feishu do
@@ -648,33 +739,75 @@ local function start_bot(
 	split_anchor: number?,
 	reply_file: string?,
 	resume_agent: string?,
-	background: boolean?
-): (number, string)
+	background: boolean?,
+	launch: any?,
+	tracker: any?
+): (number, string, string?)
 	if not bots.is_bot(name) then error("no bot named " .. name) end
 	local tsid = current_session_id(cx)
 	local target_cwd = if type(cwd_override) == "string" and cwd_override ~= "" then cwd_override else bots.dir(name)
-	local cmd, sid, agent = bots.build_command(name, session_id, prompt, reply_file, tsid, resume_agent, target_cwd)
+	local config, err = bots.read_json(name)
+	if err then error(err) end
+	local cmd, sid, agent = bots.build_command(
+		name,
+		session_id,
+		prompt,
+		reply_file,
+		tsid,
+		resume_agent,
+		target_cwd,
+		launch and launch.model
+	)
 	local pane: number? = nil
 	local anchor = split_anchor or anchor_pane(cx)
 	local reveal = if background then { focus = false } else nil
-	if anchor then
+	-- A layout call can launch the command even if later bookkeeping throws.
+	if tracker then tracker.attempted = true end
+	if anchor and not (launch and launch.new_tab) then
 		local target, direction = bot_split(cx, anchor)
 		if target and direction then
 			pane = cx.layout:split(target, direction, { cwd = target_cwd, command = cmd }, reveal)
 		end
 	end
-	if pane == nil then
+	local new_tab = pane == nil
+	if new_tab then
 		spawning_background_tab = background == true
 		local ok, result = pcall(function() return cx.layout:new_tab({ cwd = target_cwd, command = cmd }, reveal) end)
 		spawning_background_tab = false
 		if not ok then error(result) end
 		pane = result
-		local tab = if background and pane then cx.session:tab_of(pane) else nil
-		if tab then background_tabs[tab] = true end
 	end
 	if pane == nil then pane = cx.layout:new_tab({ cwd = target_cwd, command = cmd }) end
 	if pane == nil then error("无法打开新会话") end
+	if tracker then tracker.pane = pane end
+	if new_tab and background then
+		local tab = cx.session:tab_of(pane)
+		if tab then background_tabs[tab] = true end
+	end
 	register_live_pane(pane, name)
+	local meta = {
+		identity = if launch and launch.identity then launch.identity else bots.new_session_id(),
+		window = cx:window_key(),
+		session = tsid,
+		bot = name,
+		cwd = target_cwd,
+		sid = sid,
+		dispatch = background == true,
+		resumed = session_id ~= nil,
+		job_id = launch and launch.job_id,
+		ancestors = tracker and tracker.ancestors,
+		depth = tracker and tracker.depth,
+		policy = {
+			agent = agent,
+			readOnly = config.readOnly,
+			mcps = config.mcps,
+			skills = config.skills,
+			addDirs = config.addDirs,
+			model = config.model,
+		},
+	}
+	if not save_owner(pane, meta) then cx:toast("error", "无法持久记录分块归属", name) end
+	if prompt ~= "" then reserved[pane] = true end
 	if sid then
 		local sids = read_live_sids()
 		sids[tostring(pane)] = sid
@@ -689,7 +822,7 @@ local function start_bot(
 	else
 		sync_live_snapshot(cx)
 	end
-	return pane, agent
+	return pane, agent, sid
 end
 
 -- Calls done(reply, err) once with the bot's reply. Launch-time prompts can arrive after the
@@ -817,6 +950,8 @@ local function dispatch_ancestors(cx: WindowCx, pane: number?): ({ string }, num
 	local seen: { [number]: boolean } = { [pane] = true }
 	local out: { string } = {}
 	local depth = 0
+	local prior = owner(pane)
+	if prior and prior.depth then return prior.ancestors or {}, prior.depth end
 	local cur: number? = pmap[tostring(pane)]
 	while cur ~= nil and not seen[cur] and depth < 16 do
 		seen[cur] = true
@@ -837,145 +972,61 @@ local function name_tag(name: string): string
 	end
 	return string.format("%08x", h)
 end
-local function safe_write_json(path: string, value: any): boolean
-	local ok_enc, encoded = pcall(tern.json.encode, value)
-	if not ok_enc or type(encoded) ~= "string" then return false end
-	local tmp = path .. ".tmp"
-	local ok_w = pcall(tern.fs.write, tmp, encoded)
-	if not ok_w then return false end
-	-- Atomic write via overwrite if rename isn't exposed; tern.fs only exposes write.
-	local ok_f = pcall(tern.fs.write, path, encoded)
-	pcall(tern.fs.remove, tmp)
-	return ok_f
-end
-
-local function job_file_path(job_id: string): string return JOBS_DIR .. "/" .. job_id .. ".json" end
-
-local function read_job_record(job_id: string): { [string]: any }?
-	local p = job_file_path(job_id)
-	if not tern.fs.exists(p) then return nil end
-	local ok, raw = pcall(tern.fs.read, p, 2097152)
-	if not ok or type(raw) ~= "string" then return nil end
-	local ok2, dec = pcall(tern.json.decode, raw)
-	if not ok2 or type(dec) ~= "table" then return nil end
-	return dec
-end
-
-local function apply_task_update(
-	cx: WindowCx?,
-	t: { [string]: any },
-	track: {
-		job_id: string,
-		bot: string,
-		output_file: string,
-		reply_file: string?,
-		agent: string,
-	},
-	new_state: string,
-	reply_override: string?,
-	err_override: string?
-): boolean
-	local pane = t.pane
-	local reply_text = reply_override
-	local err_text = err_override
-	if
-		not reply_text
-		and not err_text
-		and track.agent == "pi"
-		and track.reply_file
-		and tern.fs.exists(track.reply_file)
-	then
-		local ok, raw = pcall(tern.fs.read, track.reply_file, 1048576)
-		if ok and type(raw) == "string" then
-			local ok2, dec = pcall(tern.json.decode, raw)
-			if ok2 and type(dec) == "table" then
-				if type(dec.reply) == "string" and dec.reply ~= "" then reply_text = dec.reply end
-				if type(dec.error) == "string" and dec.error ~= "" then err_text = dec.error end
-			end
-		end
-	end
-	if not reply_text and cx and type(pane) == "number" then
-		local ok, msgs = pcall(function() return cx.agents:transcript(pane, { last = 1 }) end)
-		if ok and type(msgs) == "table" and #msgs > 0 then
-			local txt = msgs[#msgs].text
-			if type(txt) == "string" and txt ~= "" then reply_text = txt end
-		end
-	end
-
-	local artifact_exists = tern.fs.exists(track.output_file)
-	local terminal_state = (new_state == "exited" or new_state == "closed")
-		or (
-			(new_state == "idle" or new_state == "waiting_input")
-			and (reply_text ~= nil or err_text ~= nil or artifact_exists)
-		)
-	if (new_state == "idle" or new_state == "waiting_input") and not terminal_state then return false end
-
-	t.state = new_state
-	t.updated_at = os.time()
-	t.artifact_exists = artifact_exists
-	if reply_text then t.reply = reply_text end
-	if err_text then t.error = err_text end
-	if terminal_state then t.done = true end
-	return terminal_state
-end
-
-update_async_job_task = function(
-	cx: WindowCx?,
+local function park_dispatch(
+	cx: WindowCx,
 	pane: number,
-	new_state: string,
-	reply_override: string?,
-	err_override: string?
+	anchor: number?,
+	keep: boolean?,
+	deadline: number?,
+	id: string?
 )
-	local jobs_map = read_async_pane_jobs()
-	local track = jobs_map[tostring(pane)]
-	if not track then return end
-	local job = read_job_record(track.job_id)
-	if not job or type(job.tasks) ~= "table" then
-		jobs_map[tostring(pane)] = nil
-		write_async_pane_jobs(jobs_map)
-		return
+	if anchor then register_parent_pane(pane, anchor) end
+	local meta = owner(pane)
+	if not meta then return end
+	local ok, parked = pcall(function() return cx.layout:park(pane) end)
+	if ok and parked and not keep then
+		local entry = table.clone(meta)
+		entry.pane, entry.finished, entry.saved = pane, false, false
+		entry.deadline = deadline
+		entry.keep_file = if id then bots.ROOT .. "/.jobs/" .. id .. ".keep-panes" else nil
+		dispatch_close[pane] = entry
 	end
-
-	local finished_now = false
-	local all_done = true
-	for _, t in job.tasks do
-		if type(t) == "table" then
-			if t.pane == pane then
-				finished_now = apply_task_update(cx, t, track, new_state, reply_override, err_override)
-			end
-			if not t.done then all_done = false end
-		end
-	end
-	if not finished_now then return end
-
-	-- Also sweep sibling tasks of the same job whose artifacts or reply files are already ready.
-	all_done = true
-	for _, t in job.tasks do
-		if type(t) == "table" then
-			if not t.done and type(t.pane) == "number" then
-				local sib_track = jobs_map[tostring(t.pane)]
-				if sib_track then
-					local pi_ok = sib_track.agent == "pi"
-						and sib_track.reply_file
-						and tern.fs.exists(sib_track.reply_file)
-					if tern.fs.exists(sib_track.output_file) or pi_ok then
-						if apply_task_update(cx, t, sib_track, "idle", nil, nil) then
-							jobs_map[tostring(t.pane)] = nil
-						end
-					end
-				end
-			end
-			if not t.done then all_done = false end
-		end
-	end
-
-	job.updated_at = os.time()
-	job.done = all_done
-	safe_write_json(job_file_path(track.job_id), job)
-	if all_done then pcall(tern.fs.write, JOBS_DIR .. "/" .. track.job_id .. ".done", tostring(os.time())) end
-	jobs_map[tostring(pane)] = nil
-	write_async_pane_jobs(jobs_map)
 end
+
+jobs.init({
+	session = current_session_id,
+	sync = sync_live_snapshot,
+	anchor = function(cx, anchor) return not anchor or find_pane(cx, anchor) ~= nil end,
+	matches = function(tr)
+		local meta = owner(tr.pane)
+		return meta and meta.identity == tr.identity and meta.bot == tr.bot and meta.job_id == tr.id
+	end,
+	saved = dispatch_result_saved,
+	start = function(cx, t, prompt, anchor, tr)
+		local pane, _, sid = start_bot(
+			cx,
+			t.bot,
+			prompt,
+			t.cwd,
+			nil,
+			anchor,
+			t.reply_file,
+			nil,
+			true,
+			{ identity = t.identity, model = t.model, job_id = tr.id },
+			tr
+		)
+		park_dispatch(
+			cx,
+			pane,
+			anchor,
+			t.keep_pane,
+			if tr.deadline then tern.now() + 1000 * (tr.deadline - os.time()) else nil,
+			tr.id
+		)
+		return sid
+	end,
+})
 
 -- Local CLI bridge. Only claim explicit opens of private dispatch request files.
 tern.route.open(function(req, cx)
@@ -993,23 +1044,26 @@ tern.route.open(function(req, cx)
 		return { handled = true }
 	end
 	if not pcall(tern.fs.write, claim_path, cx:window_key()) then return { handled = true } end
-	local function respond(value)
+	local function respond(value): boolean
 		-- The CLI may have given up and removed its directory meanwhile.
-		if tern.fs.exists(path) then pcall(tern.fs.write, result_path, tern.json.encode(value)) end
+		if not tern.fs.exists(path) then return false end
+		local written = pcall(tern.fs.write, result_path, tern.json.encode(value))
+		return written
 	end
 	local ok, problem = pcall(function()
 		local request = tern.json.decode(tern.fs.read(path, 1048576))
 		if type(request) ~= "table" then error("请求必须是 JSON 对象", 0) end
 		if request.op == "list" then
 			local entries = {}
-			for _, name in bots.list_names() do
-				local meta = bots.get_meta(name)
+			for _, meta in bots.list() do
+				local name = meta.name
 				table.insert(entries, {
 					bot = name,
 					about = meta.about,
 					agent = meta.agent,
 					model = meta.model,
-					read_only = meta.read_only,
+					read_only = meta.read_only and bots.capabilities(meta.agent).read_only,
+					capabilities = bots.capabilities(meta.agent),
 					skills = {
 						mode = meta.resolved_skills.mode,
 						names = tern.json.array(meta.resolved_skills.names),
@@ -1041,6 +1095,9 @@ tern.route.open(function(req, cx)
 			if type(task.prompt) ~= "string" or not string.find(task.prompt, "%S") then
 				error("任务 prompt 不能为空：" .. task.bot, 0)
 			end
+			if task.keep_pane ~= nil and type(task.keep_pane) ~= "boolean" then
+				error("任务 keep_pane 须为布尔值：" .. task.bot, 0)
+			end
 			if
 				task.cwd ~= nil
 				and (
@@ -1052,109 +1109,61 @@ tern.route.open(function(req, cx)
 				error("cwd 须为存在的绝对目录：" .. tostring(task.cwd), 0)
 			end
 		end
-		local is_async = request.async == true
-		local job_id = if type(request.job_id) == "string" and string.match(request.job_id, "^[A-Za-z0-9_-]+$")
-			then request.job_id
-			else token
 		local function launch_all(lcx: WindowCx)
-			if is_async then pcall(tern.fs.mkdir, JOBS_DIR) end
+			local function alive() return tern.fs.exists(path) end
+			if request.async == true then
+				request.retry_of = nil
+				jobs.launch(lcx, request, dispatcher, token, alive, respond)
+				return
+			end
 			local results = {}
 			local remaining = #tasks
-			local origin_anchor = anchor
-			local batch_tracks: { [string]: any } = {}
-			local function finish(index, result)
-				results[index] = result
+			local deadline = tern.now() + timeout_ms
+			local function finish(i, result)
+				if results[i] then return end
+				results[i] = result
 				remaining -= 1
-				if remaining == 0 and not is_async then respond({ results = results }) end
-			end
-			for index, task in tasks do
-				-- The CLI gave up (request removed) mid-batch: start no further bots.
-				if not tern.fs.exists(path) then return end
-				local task_read_only = bots.read_json(task.bot).readOnly == true
-				local output_file = if is_async
-					then (JOBS_DIR .. "/" .. job_id .. "-" .. tostring(index) .. "-" .. task.bot .. ".md")
-					else nil
-				local effective_prompt = task.prompt
-				if output_file then
-					if task_read_only then
-						effective_prompt = effective_prompt
-							.. "\n\n---\n【异步产物约定】你当前为只读模式，无需落盘文件，请直接在最终回复中给出完整结论与明细。"
-					else
-						effective_prompt = effective_prompt
-							.. "\n\n---\n【异步产物约定】请将最终完整结论与交付内容写入 `"
-							.. output_file
-							.. "`（使用 write 工具落盘），并在最后回复中简明给出结论摘要与文件路径。"
-					end
-				end
-				local result: { [string]: any } = { bot = task.bot }
-				if output_file then result.output_file = output_file end
-				local launched, failure = pcall(function()
-					local reply_file = if is_async
-						then (JOBS_DIR .. "/" .. job_id .. "-pi-" .. tostring(index) .. ".json")
-						else (prefix .. token .. "/pi-" .. tostring(index) .. ".json")
-					local pane, agent =
-						start_bot(lcx, task.bot, effective_prompt, task.cwd, nil, anchor, reply_file, nil, true)
-					if origin_anchor ~= nil then register_parent_pane(pane, origin_anchor) end
-					pcall(function() lcx.layout:park(pane) end)
-					result.pane = pane
-					if is_async then
-						result.state = "working"
-						result.done = false
-						batch_tracks[tostring(pane)] = {
-							job_id = job_id,
-							bot = task.bot,
-							output_file = output_file :: string,
-							reply_file = if agent == "pi" then reply_file else nil,
-							agent = agent,
-						}
-						finish(index, result)
-					else
-						sync_live_snapshot(lcx)
-						await_reply(
-							lcx,
-							pane,
-							if agent == "pi" then reply_file else nil,
-							timeout_ms,
-							function() return tern.fs.exists(path) end,
-							function(reply, err)
-								result.reply = reply
-								result.error = err
-								finish(index, result)
-							end
+				if remaining > 0 then return end
+				local written = respond({ results = results })
+				for _, r in results do
+					if r.pane then
+						dispatch_result_saved(
+							r.pane,
+							written and not r.error and type(r.reply) == "string" and r.reply:find("%S") ~= nil
 						)
 					end
-				end)
-				if not launched then
-					result.error = tostring(failure)
-					if is_async then result.done = true end
-					finish(index, result)
 				end
 			end
-			if is_async then
-				local all_done = true
-				for _, r in results do
-					if not r.done then
-						all_done = false
-						break
+			for i, task in tasks do
+				if not alive() then return end
+				local result: any = { bot = task.bot }
+				local started, err = pcall(function()
+					if not policy.model(task.model) or task.fallback_model then
+						error("同步任务仅支持单次 model；备用模型请用异步派单")
 					end
+					local file = prefix .. token .. "/pi-" .. i .. ".json"
+					local pane, agent =
+						start_bot(lcx, task.bot, task.prompt, task.cwd, nil, anchor, file, nil, true, task)
+					result.pane = pane
+					park_dispatch(lcx, pane, anchor, task.keep_pane, deadline, nil)
+					await_reply(
+						lcx,
+						pane,
+						if agent == "pi" then file else nil,
+						timeout_ms,
+						alive,
+						function(reply, problem2)
+							result.reply, result.error = reply, problem2
+							finish(i, result)
+						end
+					)
+				end)
+				if not started then
+					result.error = tostring(err)
+					finish(i, result)
 				end
-				local job_rec = {
-					job_id = job_id,
-					created_at = os.time(),
-					updated_at = os.time(),
-					done = all_done,
-					tasks = results,
-				}
-				safe_write_json(job_file_path(job_id), job_rec)
-				local jobs_map = read_async_pane_jobs()
-				for pk, tv in batch_tracks do
-					jobs_map[pk] = tv
-				end
-				write_async_pane_jobs(jobs_map)
-				sync_live_snapshot(lcx)
-				if all_done then pcall(tern.fs.write, JOBS_DIR .. "/" .. job_id .. ".done", tostring(os.time())) end
-				respond({ job_id = job_id, async = true, results = results })
 			end
+			sync_live_snapshot(lcx)
 		end
 		-- Resolve every name to its listed folder by device:inode (macOS folds case and NFC/NFD),
 		-- so a bot cannot dispatch to itself (endless recursion) under an alias spelling.
@@ -1168,7 +1177,12 @@ tern.route.open(function(req, cx)
 		for _, anc in raw_ancestors do
 			if bots.is_bot(anc) then table.insert(paths, bots.dir(anc)) end
 		end
-		local dispatcher_json = if dispatcher then bots.read_json(dispatcher) else nil
+		local dispatcher_json = nil
+		if dispatcher then
+			local config, err = bots.read_json(dispatcher)
+			if err then error(err) end
+			dispatcher_json = config
+		end
 		if dispatcher_json and type(dispatcher_json.dispatchAllow) == "table" then
 			for _, allowed_name in dispatcher_json.dispatchAllow do
 				if type(allowed_name) == "string" and bots.is_bot(allowed_name) then
@@ -1209,7 +1223,12 @@ tern.route.open(function(req, cx)
 				for _, anc in raw_ancestors do
 					table.insert(canonical_ancestors, resolve_optional(anc) or anc)
 				end
-				local self_json = if self_name then bots.read_json(self_name) else nil
+				local self_json = nil
+				if self_name then
+					local cfg, err = bots.read_json(self_name)
+					if err then error(err) end
+					self_json = cfg
+				end
 				for _, task in tasks do
 					task.bot = listed(task.bot)
 					if self_name then
@@ -1224,6 +1243,7 @@ tern.route.open(function(req, cx)
 						if not allowed then error(why or ("禁止派单给 " .. task.bot), 0) end
 					end
 				end
+				request.depth, request.ancestors = dispatch_depth, tern.json.array(canonical_ancestors)
 				launch_all(now_cx :: WindowCx)
 			end)
 			if not launched_ok then respond({ error = tostring(launch_problem) }) end
@@ -1236,6 +1256,12 @@ end)
 local function focus_bot_pane(cx: WindowCx, pane: number): boolean
 	for _, p in cx.session:panes() do
 		if p.pane == pane then
+			dispatch_close[pane] = nil
+			if p.parked then
+				if parked_sessions()[tostring(pane)] ~= current_session_id(cx) then return false end
+				local ok = cx.layout:unpark(pane)
+				if not ok then return false end
+			end
 			cx.layout:focus(pane)
 			return true
 		end
@@ -1257,12 +1283,12 @@ local function open_feishu(cx: WindowCx, sid: string, name: string, action: stri
 		if action == "close" then
 			cx.layout:close(current.pane)
 		elseif not current.parked then
-			local owner = current_session_id(cx)
+			local active_session = current_session_id(cx)
 			local ok, problem = cx.layout:park(current.pane)
 			if not ok then error(problem or "无法停靠分块") end
-			if owner then
+			if active_session then
 				local parked = parked_sessions()
-				parked[tostring(current.pane)] = owner
+				parked[tostring(current.pane)] = active_session
 				kv_set(PARKED_SESSIONS_KV, parked)
 			end
 		end
@@ -1315,7 +1341,6 @@ end
 local function send_mixed_team(cx: WindowCx, payload: any)
 	local panel = find_pane(cx, payload.panel)
 	if not panel or panel.block ~= KIND then return end
-	local live = collect_live_bots(cx)
 	local cwd = focused_cwd(cx)
 	local window = cx:window_key()
 	for _, name in payload.bots do
@@ -1339,12 +1364,11 @@ local function send_mixed_team(cx: WindowCx, payload: any)
 		end
 		local started, problem = pcall(function()
 			if not bots.is_bot(name) then error("所选团队成员已不可用。") end
-			for _, entry in live do
-				if entry.bot == name and (entry.state == "idle" or entry.state == "waiting_input") then
-					cx.agents:ask(entry.pane, payload.prompt)
-					await_reply(cx, entry.pane, nil, 120000, nil, received)
-					return true
-				end
+			local entry = reusable(cx, name, cwd)
+			if entry then
+				submit(cx, entry.pane, payload.prompt)
+				await_reply(cx, entry.pane, nil, 120000, nil, received)
+				return true
 			end
 			start_and_await(
 				cx,
@@ -1668,8 +1692,7 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
 	end
 	local shown = string.match(ev.act, "^diagnose=(%x+)$")
 	if ev.row == "diagnose-last" and shown then
-		local tsid = current_session_id(cx)
-		local fail = read_last_failure(current_session_id(cx))
+		local fail = read_last_failure(cx)
 		local target = find_watcher_bot()
 		if fail and (target == nil or name_tag(target) ~= shown) then
 			cx:toast("info", "诊断 Bot 已变更，请重新点击")
@@ -1678,7 +1701,7 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
 		end
 		if fail and target then
 			if diagnose_failure(cx, target, fail) then
-				kv_set(state.failure_key(cx:window_key(), tsid), nil)
+				kv_set(state.failure_key(cx:window_key(), current_session_id(cx)), nil)
 				tern.chrome.refresh()
 			end
 			return true
@@ -1856,45 +1879,16 @@ tern.on("window_start", function(cx: WindowCx)
 	ensure_auto_tidy_schedule()
 end)
 
--- Reconcile a snapshot lost to the KV file's cross-VM last-rename-wins race.
-local function reconcile_async_jobs(cx: WindowCx)
-	local jobs_map = read_async_pane_jobs()
-	if next(jobs_map) == nil then return end
-	local ok, agents = pcall(function() return cx.agents:list() end)
-	local by_pane: { [number]: AgentBlock } = {}
-	if ok and type(agents) == "table" then
-		for _, a in agents do
-			by_pane[a.pane] = a
-		end
-	end
-	local pending_panes: { number } = {}
-	for pane_str in jobs_map do
-		local pnum = tonumber(pane_str)
-		if pnum then table.insert(pending_panes, pnum) end
-	end
-	for _, pane in pending_panes do
-		local track = jobs_map[tostring(pane)]
-		if track and update_async_job_task then
-			local a = by_pane[pane]
-			local pi_done = track.agent == "pi" and track.reply_file and tern.fs.exists(track.reply_file)
-			local art_done = tern.fs.exists(track.output_file)
-			if a then
-				if a.state == "idle" or a.state == "waiting_input" or a.state == "exited" then
-					update_async_job_task(cx, pane, a.state, a.last_message, nil)
-				elseif art_done or pi_done then
-					update_async_job_task(cx, pane, "idle", a.last_message, nil)
-				end
-			elseif art_done or pi_done then
-				update_async_job_task(cx, pane, "idle", nil, nil)
-			end
-		end
-	end
-end
-
+tern.timer(0, function(cx)
+	if cx then jobs.recover(cx) end
+end)
 local function refresh_snapshot()
 	tern.timer(2500, function(cx)
 		if cx then
-			reconcile_async_jobs(cx)
+			jobs.reconcile(cx)
+			for pane in dispatch_close do
+				close_dispatch_when_ready(pane)
+			end
 			sync_live_snapshot(cx, true)
 		end
 		refresh_snapshot()
@@ -1916,6 +1910,7 @@ tern.on("unload", function(cx: WindowCx?)
 end)
 
 tern.on("focus", function(ev: { pane: number, tab: number }, cx: WindowCx)
+	dispatch_close[ev.pane] = nil
 	-- Daemon-created tabs, including a new session's first tab, may not emit tab_created.
 	if tabs_seeded and not known_tabs[ev.tab] and not background_tabs[ev.tab] and not spawning_background_tab then
 		init_tab_sidebar(cx, ev.tab, ev.pane)
@@ -2000,9 +1995,12 @@ local function last_message_preview(cx: WindowCx, pane: number, fallback: string
 end
 
 tern.on("agent_state", function(ev: AgentStateEvent, cx: WindowCx)
-	if ev.new == "idle" or ev.new == "waiting_input" or ev.new == "exited" then
-		update_async_job_task(cx, ev.pane, ev.new, nil, nil)
+	local entry = dispatch_close[ev.pane]
+	if entry and (ev.new == "waiting_input" or ev.new == "exited" or (ev.new == "working" and entry.finished)) then
+		dispatch_close[ev.pane] = nil
 	end
+	jobs.event(cx, ev.pane, ev.new)
+	if ev.new == "idle" then close_dispatch_when_ready(ev.pane) end
 	if ev.new == "waiting_input" and ev.old ~= "waiting_input" and cx.session:focused() ~= ev.pane then
 		local bot = read_live_map()[tostring(ev.pane)]
 		if bot then
@@ -2016,14 +2014,16 @@ end)
 tern.on("agent_finished", function(ev: AgentFinishedEvent, cx: WindowCx)
 	local map = read_live_map()
 	local bot = map[tostring(ev.pane)]
-	if ev.result == "exited" or ev.result == "closed" then
-		update_async_job_task(cx, ev.pane, ev.result, nil, "Bot 会话已退出：" .. ev.result)
-	elseif ev.result == "done" then
-		update_async_job_task(cx, ev.pane, "idle", nil, nil)
+	reserved[ev.pane] = nil
+	local managed = jobs.event(cx, ev.pane, ev.result)
+	local entry = dispatch_close[ev.pane]
+	if ev.result == "done" and entry then
+		entry.finished = true
+		close_dispatch_when_ready(ev.pane)
+	elseif ev.result ~= "done" then
+		dispatch_close[ev.pane] = nil
 	end
-	if bot and (ev.result == "exited" or ev.result == "closed") then
-		unregister_live_pane(ev.pane)
-	elseif bot and ev.result == "done" then
+	if bot and ev.result == "done" and not managed then
 		if cx.session:focused() ~= ev.pane then
 			local preview = last_message_preview(cx, ev.pane, "点状态栏或侧栏查看")
 			pcall(function() cx:toast("info", bot .. " 已完成回复", preview) end)
@@ -2033,7 +2033,7 @@ tern.on("agent_finished", function(ev: AgentFinishedEvent, cx: WindowCx)
 end)
 
 tern.on("pane_closed", function(ev: any, cx: WindowCx)
-	update_async_job_task(cx, ev.pane, "closed", nil, "分块已关闭")
+	jobs.event(cx, ev.pane, "closed")
 	prev_focus[ev.pane] = nil
 	forget_pane(ev.pane)
 	local feishu = tracked_feishu_panes()
@@ -2051,6 +2051,38 @@ tern.on("session_ended", function(ev: SessionEndedEvent, cx: WindowCx)
 	kv_set(state.failure_key(cx:window_key(), ended_id), nil)
 	sync_live_snapshot(cx)
 end)
+team_actions.init({
+	owner = owner,
+	save = save_owner,
+	live = live_entry,
+	session = current_session_id,
+	cwd = focused_cwd,
+	start = start_bot,
+	focus = focus_bot_pane,
+	sync = sync_live_snapshot,
+	entries = collect_live_bots,
+	disarm = function(pane) dispatch_close[pane] = nil end,
+	mark = function(pane, session)
+		local parked = parked_sessions()
+		parked[tostring(pane)] = session
+		if not kv_set(PARKED_SESSIONS_KV, parked) and parked_sessions()[tostring(pane)] ~= session then
+			error("无法登记停靠会话")
+		end
+	end,
+})
+
+local function send_ack(cx: WindowCx, p: any, ok: boolean)
+	if not p.receipt or not p.panel then return end
+	pcall(
+		function()
+			cx.session:event(
+				p.panel,
+				{ ev = "action", id = "main", act = "team-sent", value = tern.json.encode({ id = p.receipt, ok = ok }) }
+			)
+		end
+	)
+end
+
 tern.route.link(function(link: any, cx: WindowCx)
 	local q = string.match(link.url, "^tern%-bots://action%?n=([^&]+)$")
 	if not q then return nil end
@@ -2070,7 +2102,14 @@ tern.route.link(function(link: any, cx: WindowCx)
 	if payload.window ~= nil and payload.window ~= cx:window_key() then return { handled = true } end
 	if not kv_set(key, nil) then return { handled = true } end
 
-	if payload.op == "feishu_open" and type(payload.session) == "string" and type(payload.name) == "string" then
+	if payload.receipt and (payload.session ~= current_session_id(cx) or payload.cwd ~= focused_cwd(cx)) then
+		send_ack(cx, payload, false)
+		cx:toast("error", "项目已变化，未发送")
+		return { handled = true }
+	end
+	if payload.op == "task_action" or payload.op == "team_batch" or payload.op == "team_pane" then
+		team_actions.run(cx, payload)
+	elseif payload.op == "feishu_open" and type(payload.session) == "string" and type(payload.name) == "string" then
 		local action = if type(payload.action) == "string" then payload.action else "open"
 		local live_pane = if type(payload.live_pane) == "number" then payload.live_pane else nil
 		local opened, problem = pcall(function()
@@ -2102,20 +2141,15 @@ tern.route.link(function(link: any, cx: WindowCx)
 		if not ok3 then cx:toast("error", "启动失败", tostring(err3)) end
 	elseif payload.op == "quick_ask" and type(payload.bot) == "string" and type(payload.text) == "string" then
 		local ok3, err3 = pcall(function()
-			local target: LiveBotEntry? = nil
-			for _, entry in collect_live_bots(cx) do
-				if entry.bot == payload.bot and entry.state ~= "exited" then
-					target = entry
-					if entry.state == "idle" or entry.state == "waiting_input" then break end
-				end
-			end
+			local cwd = focused_cwd(cx)
+			local target = reusable(cx, payload.bot, cwd)
 			if target then
-				cx.agents:ask(target.pane, payload.text)
-				cx:toast("info", "已发送给 " .. payload.bot, string.sub(payload.text, 1, 60))
+				submit(cx, target.pane, payload.text)
 			else
-				start_bot(cx, payload.bot, payload.text, focused_cwd(cx))
+				start_bot(cx, payload.bot, payload.text, cwd)
 			end
 		end)
+		send_ack(cx, payload, ok3)
 		if not ok3 then cx:toast("error", "发送失败", tostring(err3)) end
 	elseif payload.op == "chat_here" and type(payload.bot) == "string" then
 		local ok3, err3 = pcall(function()
@@ -2152,15 +2186,9 @@ tern.route.link(function(link: any, cx: WindowCx)
 			table.insert(lines, payload.prompt)
 			local full_prompt = table.concat(lines, "\n")
 
-			local target: LiveBotEntry? = nil
-			for _, entry in collect_live_bots(cx) do
-				if entry.bot == payload.lead and entry.state ~= "exited" then
-					target = entry
-					if entry.state == "idle" or entry.state == "waiting_input" then break end
-				end
-			end
+			local target = reusable(cx, payload.lead, cwd)
 			if target then
-				cx.agents:ask(target.pane, full_prompt)
+				submit(cx, target.pane, full_prompt)
 				focus_bot_pane(cx, target.pane)
 				cx:toast("info", "已派发小队任务给 " .. payload.lead, string.sub(payload.prompt, 1, 60))
 			else
@@ -2169,6 +2197,7 @@ tern.route.link(function(link: any, cx: WindowCx)
 				cx:toast("info", "已启动 " .. payload.lead .. " 带队执行", string.sub(payload.prompt, 1, 60))
 			end
 		end)
+		send_ack(cx, payload, ok3)
 		if not ok3 then cx:toast("error", "小队派发失败", tostring(err3)) end
 	elseif payload.op == "broadcast" and type(payload.bots) == "table" and type(payload.prompt) == "string" then
 		local cwd = if type(payload.cwd) == "string" and payload.cwd ~= "" then payload.cwd else focused_cwd(cx)
@@ -2176,36 +2205,29 @@ tern.route.link(function(link: any, cx: WindowCx)
 		for _, b in payload.bots do
 			if type(b) == "string" and bots.is_bot(b) then table.insert(valid_bots, b) end
 		end
-		local live = collect_live_bots(cx)
 		local sent, failed = 0, {}
 		local group_anchor: number? = nil
 		local use_new_tab = #valid_bots > 2
 		for _, b in valid_bots do
 			local ok3, err3 = pcall(function()
-				for _, e in live do
-					if e.bot == b and (e.state == "idle" or e.state == "waiting_input") then
-						cx.agents:ask(e.pane, payload.prompt)
-						return
-					end
+				local target = reusable(cx, b, cwd)
+				if target then
+					submit(cx, target.pane, payload.prompt)
+					return
 				end
-				if use_new_tab and group_anchor == nil then
-					local tsid = current_session_id(cx)
-					local cmd, sid, _agent = bots.build_command(b, nil, payload.prompt, nil, tsid, nil)
-					local target_cwd = if type(cwd) == "string" and cwd ~= "" then cwd else bots.dir(b)
-					local pane = cx.layout:new_tab({ cwd = target_cwd, command = cmd })
-					if pane == nil then error("无法打开新标签页") end
-					register_live_pane(pane, b)
-					if sid then
-						local sids = read_live_sids()
-						sids[tostring(pane)] = sid
-						kv_set(keys.LIVE_SIDS, sids)
-					end
-					sync_live_snapshot(cx)
-					group_anchor = pane
-				else
-					local pane = start_bot(cx, b, payload.prompt, cwd, nil, group_anchor)
-					if use_new_tab and group_anchor == nil then group_anchor = pane end
-				end
+				local pane = start_bot(
+					cx,
+					b,
+					payload.prompt,
+					cwd,
+					nil,
+					group_anchor,
+					nil,
+					nil,
+					false,
+					{ new_tab = use_new_tab and not group_anchor }
+				)
+				if use_new_tab and not group_anchor then group_anchor = pane end
 			end)
 			if ok3 then
 				sent += 1
@@ -2213,6 +2235,7 @@ tern.route.link(function(link: any, cx: WindowCx)
 				table.insert(failed, b .. "：" .. tostring(err3))
 			end
 		end
+		send_ack(cx, payload, sent == #payload.bots and sent > 0)
 		if sent > 0 then
 			cx:toast("info", "已群发给 " .. tostring(sent) .. " 个 Bot", string.sub(payload.prompt, 1, 60))
 		end
@@ -2249,30 +2272,13 @@ tern.route.link(function(link: any, cx: WindowCx)
 	elseif payload.op == "interrupt_pane" and type(payload.pane) == "number" then
 		interrupt_pane(cx, payload.pane)
 	elseif payload.op == "stop_pane" and type(payload.pane) == "number" then
-		pcall(function() cx.agents:stop(payload.pane) end)
-		unregister_live_pane(payload.pane)
-		sync_live_snapshot(cx)
-	elseif payload.op == "stop_all" then
-		local stopped = 0
-		for _, e in collect_live_bots(cx) do
-			if e.state == "working" or e.state == "waiting_input" then
-				pcall(function() cx.agents:interrupt(e.pane) end)
-				stopped += 1
-			end
+		local e = live_entry(cx, payload.pane)
+		if not e or e.pinned or (payload.item and not policy.matches(payload.item, e)) then
+			cx:toast("error", "会话已变化或已固定，未关闭")
+		else
+			local stopped = pcall(function() cx.layout:close(payload.pane) end)
+			if not stopped then cx:toast("error", "关闭失败，保留分块") end
 		end
-		if stopped > 0 then cx:toast("info", "已向 " .. tostring(stopped) .. " 个运行中 Bot 发送中断") end
-		sync_live_snapshot(cx)
-	elseif payload.op == "clear_exited" then
-		local closed = 0
-		for _, e in collect_live_bots(cx) do
-			if e.state == "exited" then
-				if find_pane(cx, e.pane) then pcall(function() cx.layout:close(e.pane) end) end
-				unregister_live_pane(e.pane)
-				closed += 1
-			end
-		end
-		if closed > 0 then cx:toast("info", "已清理 " .. tostring(closed) .. " 个已退出会话") end
-		sync_live_snapshot(cx)
 	elseif payload.op == "open_diff" and type(payload.cwd) == "string" and payload.cwd ~= "" then
 		local ok3, err3 = pcall(function()
 			cx.git:open(payload.cwd, { how = "beside" }):next(function(_, err, _ncx)
@@ -2280,12 +2286,6 @@ tern.route.link(function(link: any, cx: WindowCx)
 			end)
 		end)
 		if not ok3 then cx:toast("error", "打开 Git Diff 失败", tostring(err3)) end
-	elseif payload.op == "ask_live" and type(payload.pane) == "number" and type(payload.text) == "string" then
-		local ok3, err3 = pcall(function()
-			cx.agents:ask(payload.pane, payload.text)
-			cx:toast("info", "已发送给 " .. (payload.bot or "Bot"), string.sub(payload.text, 1, 60))
-		end)
-		if not ok3 then cx:toast("error", "发送失败", tostring(err3)) end
 	elseif payload.op == "tidy" and type(payload.bot) == "string" then
 		local ok3, err3 = pcall(function() run_tidy_up(cx, payload.bot) end)
 		if not ok3 then cx:toast("error", "整理记忆失败", tostring(err3)) end
@@ -2294,8 +2294,12 @@ tern.route.link(function(link: any, cx: WindowCx)
 	elseif payload.op == "bind_here" and type(payload.bot) == "string" then
 		local cwd = focused_cwd(cx)
 		if cwd then
-			bots.add_workspace(payload.bot, cwd)
-			cx:toast("success", "已绑定工作区", payload.bot .. " → " .. folder_tail(cwd))
+			local bound, err = pcall(bots.add_workspace, payload.bot, cwd)
+			if bound and err then
+				cx:toast("success", "已绑定工作区", payload.bot .. " → " .. folder_tail(cwd))
+			else
+				cx:toast("error", "绑定失败", tostring(err))
+			end
 		else
 			cx:toast("error", "未检测到当前目录")
 		end
@@ -2334,15 +2338,8 @@ tern.carly.export("ask_bot", {
 	sig = "(bot: string, prompt: string, cwd?: string) -> string",
 	doc = "Runs one task as persona bot `bot` (reuses an idle live pane if present, otherwise opens a new tab in `cwd` or ~/bots/<bot>) and returns its last reply.",
 }, function(bot: string, prompt: string, cwd: string?, cx: WindowCx, call: ExportCall)
-	local target_pane: number? = nil
-	if not cwd or cwd == "" then
-		for _, e in collect_live_bots(cx) do
-			if e.bot == bot and (e.state == "idle" or e.state == "waiting_input") then
-				target_pane = e.pane
-				break
-			end
-		end
-	end
+	local target = reusable(cx, bot, cwd)
+	local target_pane = target and target.pane
 	local function reply(_pane: number, text: string?, err: string?)
 		if err then
 			call:fail(err)
@@ -2352,7 +2349,7 @@ tern.carly.export("ask_bot", {
 	end
 	if target_pane then
 		local ok, err = pcall(function()
-			cx.agents:ask(target_pane, prompt)
+			submit(cx, target_pane, prompt)
 			await_reply(
 				cx,
 				target_pane,
@@ -2396,18 +2393,11 @@ tern.carly.export("broadcast_bots", {
 		if remaining == 0 then call:reply(tern.json.array(results)) end
 	end
 	for i, b in list do
-		local live: number? = nil
-		if not cwd or cwd == "" then
-			for _, e in collect_live_bots(cx) do
-				if e.bot == b and (e.state == "idle" or e.state == "waiting_input") then
-					live = e.pane
-					break
-				end
-			end
-		end
 		local ok, err = pcall(function()
+			local e = reusable(cx, b, cwd)
+			local live = e and e.pane
 			if live then
-				cx.agents:ask(live, prompt)
+				submit(cx, live, prompt)
 				await_reply(cx, live, nil, 115000, nil, function(text, err2) record(i, b, live, text, err2) end)
 			else
 				start_and_await(
@@ -2420,7 +2410,7 @@ tern.carly.export("broadcast_bots", {
 				)
 			end
 		end)
-		if not ok then record(i, b, live, nil, tostring(err)) end
+		if not ok then record(i, b, nil, nil, tostring(err)) end
 	end
 	return call:wait(120000)
 end)

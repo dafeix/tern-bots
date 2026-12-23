@@ -133,6 +133,44 @@ class FeishuTest(unittest.TestCase):
             self.assertNotIn("private fixture error", str(output))
         self.assertEqual(f.commands("+messages-send"), [])
 
+    def test_tern_profile_pins_roster_and_acp_without_migrating_bindings(self):
+        f = self.fixture
+        original, old_sid, _ = f.seed_legacy()
+        native = ACP(f)
+        self.addCleanup(native.close)
+        native.send("session/load", 1, sessionId=old_sid)
+        self.assertIn("result", native.until(1)[0])
+
+        profile = f.state / "feishu" / "profile"
+        profile.write_text("fixture-alt\n")
+        result = f.call("search", query="合成")
+        self.assertNotEqual(result["account"], original)
+        self.assertEqual(f.call("status")["members"], [])
+        target = {"account": result["account"], "agent": result["agents"][0]}
+        f.call("favorite", **target, add=True)
+        sid = f.call("open", **target)["session"]
+        self.assertNotEqual(sid, old_sid)
+        self.assertEqual(f.call("status")["members"][0]["session"], sid)
+
+        native.send("session/prompt", 2, sessionId=old_sid, prompt=[{"type": "text", "text": "合成提示"}])
+        self.assertIn("账号已切换", native.until(2)[0]["error"]["message"])
+        native.send("session/load", 3, sessionId=sid)
+        frame, replay = native.until(3)
+        self.assertIn("result", frame)
+        self.assertIn("合成历史", [r["params"]["update"]["content"]["text"] for r in replay])
+        self.assertEqual(f.commands("+messages-send"), [])
+
+        mode = f.root / "mode"
+        mode.write_text("profile_fallback")
+        self.assertEqual(f.call("status")["status"], "account_changed")
+        mode.unlink()
+        calls = f.calls()
+        profile.write_text("\n")
+        self.assertEqual(f.call("status")["status"], "cli_error")
+        self.assertEqual(f.calls(), calls)
+        profile.unlink()
+        self.assertEqual(f.call("status")["members"][0]["session"], old_sid)
+
     def test_legacy_roster_profile_history_and_reorder(self):
         f = self.fixture
         account, sid, target = f.seed_legacy()

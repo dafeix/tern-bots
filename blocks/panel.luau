@@ -9,6 +9,9 @@ local tf = require("../lib/textfield")
 local feishu = require("./feishu")
 local delegate = require("./delegate")
 local window_state = require("../lib/window-state")
+local team_policy = require("../lib/team_policy")
+local tasks = require("./tasks")
+local runtime = require("./runtime")
 local session_state = require("../lib/session_state")
 local keys = session_state.keys
 local folder_tail = session_state.folder_tail
@@ -403,26 +406,33 @@ local function render_bot_tree(
 		end
 		if le.last_message then sub = if sub ~= "" then (sub .. " · " .. le.last_message) else le.last_message end
 		local is_active = s.focused_pane ~= nil and s.focused_pane == le.pane
+		local menu = {}
+		local function option(act, label, icon)
+			table.insert(menu, { id = act .. "=" .. le.pane, label = label, icon = icon })
+		end
+		if le.owned then
+			option(
+				if le.parked then "restore" else "park",
+				if le.parked then "恢复分块" else "停靠分块",
+				"terminal"
+			)
+			option("pin", if le.pinned then "取消固定" else "固定分块", "lock")
+		end
+		if le.state == "working" or le.state == "waiting_input" then
+			option("interrupt-pane", "中断 (Ctrl-C)", "stop")
+		end
+		if not le.pinned then option("stop-pane", "关闭会话", "x") end
 		table.insert(
 			kids,
 			session_row({
 				key = "sess:" .. tostring(le.pane),
 				title = ttl .. "\n" .. (le.cwd or ""),
-				name = ttl,
+				name = (if le.pinned then "[固定] " else "") .. (if le.parked then "[停靠] " else "") .. ttl,
 				sub = sub,
 				state = le.state,
 				active = is_active,
 				click = "focus-pane=" .. tostring(le.pane),
-				menu = {
-					if le.state == "working"
-						then {
-							id = "interrupt-pane=" .. tostring(le.pane),
-							label = "中断 (Ctrl-C)",
-							icon = "stop",
-						}
-						else nil,
-					{ id = "stop-pane=" .. tostring(le.pane), label = "关闭会话", icon = "x", danger = true },
-				},
+				menu = menu,
 				badge = st_lbl,
 				badge_class = "tb-badge " .. st_cls,
 				extra = if le.state == "working"
@@ -432,11 +442,13 @@ local function render_bot_tree(
 						{ size = "sm", variant = "ghost", icon = "stop", title = "中断 (Ctrl-C)", key = "int" }
 					)
 					else nil,
-				close = btn(
-					"",
-					"stop-pane=" .. tostring(le.pane),
-					{ size = "sm", variant = "ghost", icon = "x", title = "关闭会话", key = "stop" }
-				),
+				close = if le.pinned
+					then nil
+					else btn(
+						"",
+						"stop-pane=" .. tostring(le.pane),
+						{ size = "sm", variant = "ghost", icon = "x", title = "关闭会话", key = "stop" }
+					),
 			})
 		)
 	end
@@ -867,10 +879,10 @@ local function move_bot(s: any, item: string?, index: any)
 	s.bots = ordered
 end
 
-local function reload_bots(s: any, periodic: boolean?): boolean
+local function reload_bots(s: any, periodic: boolean?, catalog: bots.SkillCatalog?): boolean
 	local now = tern.now()
 	s.bots_due = now + 60000
-	local items = bots.list()
+	local items = bots.list(catalog)
 	apply_bot_order(items)
 	local watcher: string? = nil
 	local cache: { [string]: any } = {}
@@ -1025,23 +1037,18 @@ local function has_unsaved_changes(d: any): boolean
 		return d.body ~= nil and (d.body.text ~= d.original or (not d.active and d.new_name.text ~= ""))
 	elseif d.kind == "settings" then
 		local original = d.original
-		local orig_mcps = if original.mcps then table.concat(original.mcps, ", ") else ""
-		if
-			d.agent ~= original.agent
+		return d.agent ~= original.agent
 			or d.model.text ~= (original.model or "")
 			or d.thinking ~= (original.thinking or "")
 			or d.watch_failures ~= original.watch_failures
 			or d.auto_tidy ~= original.auto_tidy
-			or d.read_only ~= original.read_only
-			or d.mcps.text ~= orig_mcps
+			or d.read_only ~= (d.original_json.readOnly == true)
+			or d.mcp_mode ~= d.original_mcp_mode
+			or (d.mcp_mode == "allowlist" and d.mcps.text ~= d.original_mcps_text)
+			or d.dispatch_mode ~= d.original_dispatch_mode
+			or (d.dispatch_mode == "list" and not window_state.equal(d.dispatch_targets, d.original_dispatch_targets))
 			or d.new_dir.text ~= ""
-			or #d.add_dirs ~= #original.add_dirs
-		then
-			return true
-		end
-		for i, dir in d.add_dirs do
-			if dir ~= original.add_dirs[i] then return true end
-		end
+			or not window_state.equal(d.add_dirs, original.add_dirs)
 	end
 	return false
 end
@@ -1132,48 +1139,46 @@ local function open_memory_dialog(s: any, bot_name: string, topic: string?)
 	}, "mem", EDIT_MEM_FIELD)
 end
 
-local function save_skill_policy(s: any, d: any)
-	local cfg = d.skill_cfg
-	local ok = write_document(s, function()
-		if cfg.mode == "inherit" and #cfg.include == 0 and #cfg.exclude == 0 and cfg.include_workspace then
-			bots.write_json(d.bot, { skills = tern.json.null })
-		else
-			bots.write_json(d.bot, {
-				skills = {
-					mode = cfg.mode,
-					include = tern.json.array(cfg.include),
-					exclude = tern.json.array(cfg.exclude),
-					includeWorkspace = cfg.include_workspace == true,
-				},
-			})
-		end
+local function save_skill_policy(s: any, d: any, field: string, value: any, detail: string)
+	if d.config_error then return end
+	confirm_action(s, "变更技能设置？", d.bot .. " · " .. detail, "确认保存", function()
+		local policy: any = nil
+		local ok = write_document(s, function()
+			local json, err = bots.read_json(d.bot)
+			if err then return false, err end
+			if json.agent ~= d.raw_agent or not window_state.equal(json.skills, d.raw_policy) then
+				return false, "技能配置已变化，请重新打开设置后再编辑。"
+			end
+			policy = if type(json.skills) == "table" then table.clone(json.skills) else {}
+			policy[field] = value
+			return bots.write_json(d.bot, { skills = policy })
+		end)
+		if not ok then return end
+		d.raw_policy = policy
+		d.skill_cfg = bots.read_skill_config({ skills = policy })
+		d.resolved = bots.resolve_skills(d.bot, s.focused_cwd, { skills = policy }, d.catalog.shared, d.catalog.packs)
+		reload_bots(s, nil, d.catalog)
 	end)
-	if not ok then return end
-	d.resolved = bots.resolve_skills(d.bot, nil, nil, d.shared_skills, d.skill_packs)
-	reload_bots(s)
 end
 
 -- nil selects the first existing skill; "" explicitly opens a new draft.
 local function open_skills_dialog(s: any, bot_name: string, skill_name: string?)
-	local meta = bots.get_meta(bot_name)
+	local catalog = bots.scan_skill_catalog()
+	local json, config_error = bots.read_json(bot_name)
+	local meta = bots.get_meta(bot_name, catalog, json)
 	local skills = bots.list_skills(bot_name)
-	local shared = bots.discover_shared_skills()
-	local packs = bots.load_skill_packs()
-	local cfg = {
-		mode = meta.skill_config.mode,
-		include = table.clone(meta.skill_config.include),
-		exclude = table.clone(meta.skill_config.exclude),
-		include_workspace = meta.skill_config.include_workspace,
-	}
 	local active = skill_name or skills[1]
 	local d: any = {
 		kind = "skills",
 		bot = bot_name,
 		skills = skills,
-		shared_skills = shared,
-		skill_packs = packs,
-		skill_cfg = cfg,
-		resolved = bots.resolve_skills(bot_name, nil, nil, shared, packs),
+		catalog = catalog,
+		skill_cfg = meta.skill_config,
+		skills_enforced = bots.capabilities(meta.agent).skills,
+		config_error = config_error,
+		raw_agent = json.agent,
+		raw_policy = json.skills,
+		resolved = bots.resolve_skills(bot_name, s.focused_cwd, json, catalog.shared, catalog.packs),
 	}
 	if active and active ~= "" then
 		d.active = active
@@ -1215,7 +1220,7 @@ local function create_memory_topic(s: any)
 end
 
 local function load_settings_models(s: any, d: any)
-	if d.catalogs[d.agent] ~= nil then return end
+	if d.config_error or d.catalogs[d.agent] ~= nil then return end
 	local agent = d.agent
 	d.catalogs[agent] = false
 	bots.load_models(agent, bots.dir(d.bot), function(models, labels)
@@ -1233,8 +1238,26 @@ local function load_settings_models(s: any, d: any)
 	end)
 end
 
+local function dispatch_draft(value: any): (string, { string })
+	if value == nil or value == "*" then return "all", {} end
+	if type(value) ~= "table" then return "invalid", {} end
+	local names: { string } = {}
+	for i, name in value do
+		if type(i) ~= "number" or i < 1 or i > #value or i % 1 ~= 0 or not bots.valid_name(name) then
+			return "invalid", {}
+		end
+		names[i] = name
+	end
+	return "list", names
+end
+
 local function open_settings_dialog(s: any, bot_name: string)
-	local meta = bots.get_meta(bot_name)
+	local json, config_error = bots.read_json(bot_name)
+	local meta = bots.get_meta(bot_name, nil, json)
+	local dispatch_mode, dispatch_targets = dispatch_draft(json.dispatchAllow)
+	local mcp_mode = bots.mcp_policy(meta.agent, meta.mcps)
+	if json.mcps ~= nil and mcp_mode == "inherit" then mcp_mode = "legacy" end
+	local mcps_text = if meta.mcps then table.concat(meta.mcps, ", ") else ""
 	s.dialog = {
 		kind = "settings",
 		bot = bot_name,
@@ -1247,12 +1270,21 @@ local function open_settings_dialog(s: any, bot_name: string)
 		filter_models = false,
 		thinking = meta.thinking or "",
 		original = meta,
+		original_json = json,
+		config_error = config_error,
 		add_dirs = table.clone(meta.add_dirs),
 		new_dir = tf.new(""),
 		watch_failures = meta.watch_failures,
 		auto_tidy = meta.auto_tidy,
-		read_only = meta.read_only,
-		mcps = tf.new(if meta.mcps then table.concat(meta.mcps, ", ") else ""),
+		read_only = json.readOnly == true,
+		mcp_mode = mcp_mode,
+		original_mcp_mode = mcp_mode,
+		mcps = tf.new(mcps_text),
+		original_mcps_text = mcps_text,
+		dispatch_mode = dispatch_mode,
+		original_dispatch_mode = dispatch_mode,
+		dispatch_targets = table.clone(dispatch_targets),
+		original_dispatch_targets = dispatch_targets,
 		err = nil,
 	}
 	set_focus(s, MODEL_FIELD)
@@ -1341,9 +1373,10 @@ local function submit_skill_dialog(s: any)
 		d.skills = bots.list_skills(d.bot)
 	end
 	d.original, d.missing, d.conflict, d.err = d.body.text, false, nil, nil
-	d.resolved = bots.resolve_skills(d.bot, nil, nil, d.shared_skills, d.skill_packs)
+	local catalog = d.catalog
+	d.resolved = bots.resolve_skills(d.bot, s.focused_cwd, nil, catalog.shared, catalog.packs)
 	set_focus(s, SKILL_BODY_FIELD)
-	reload_bots(s)
+	reload_bots(s, nil, catalog)
 	s.cx:toast("info", "已保存技能", d.path)
 	-- Saved either way; for Pi bots, Pi's own parser then says whether Pi will load it. Only the
 	-- latest save of this file counts, across reopened dialogs.
@@ -1351,7 +1384,7 @@ local function submit_skill_dialog(s: any)
 	s.skill_check_seq = s.skill_check_seq or {}
 	local seq = (s.skill_check_seq[path] or 0) + 1
 	s.skill_check_seq[path] = seq
-	if bots.get_meta(d.bot).agent ~= "pi" then return end
+	if bots.get_meta(d.bot, catalog).agent ~= "pi" then return end
 	bots.check_skill(text, function(reason)
 		if not s.alive or s.skill_check_seq[path] ~= seq then return end
 		-- Another panel may have saved this file since; only report on what is still on disk.
@@ -1370,44 +1403,141 @@ local function submit_skill_dialog(s: any)
 	end)
 end
 
+local PERMISSION_FIELDS = { "agent", "readOnly", "mcps", "addDirs", "dispatchAllow", "skills" }
+
 local function submit_settings_dialog(s: any)
 	local d = s.dialog
-	if not d or d.kind ~= "settings" then return end
+	if not d or d.kind ~= "settings" or d.config_error then return end
+	d.err = nil
+	local original, json = d.original, d.original_json
+	local patch: { [string]: any } = {}
+	local changes: { string } = {}
+	local caps = bots.capabilities(d.agent)
 	local model = string.gsub(d.model.text, "^%s*(.-)%s*$", "%1")
-	local raw_mcps = string.gsub(d.mcps.text, "^%s*(.-)%s*$", "%1")
-	local mcps_patch: any = tern.json.null
-	if raw_mcps ~= "" then
-		local list: { string } = {}
-		local seen: { [string]: boolean } = {}
-		for part in string.gmatch(raw_mcps, "[^,]+") do
-			local clean = string.gsub(part, "^%s*(.-)%s*$", "%1")
-			if clean ~= "" and not seen[clean] then
-				seen[clean] = true
-				table.insert(list, clean)
-			end
-		end
-		if #list > 0 then mcps_patch = tern.json.array(list) end
+	if d.agent ~= original.agent then
+		patch.agent = d.agent
+		table.insert(
+			changes,
+			"Agent 由 " .. bots.AGENT_LABELS[original.agent] .. " 切换至 " .. bots.AGENT_LABELS[d.agent]
+		)
 	end
-	local saved = write_document(
-		s,
-		function()
-			bots.write_json(d.bot, {
-				agent = d.agent,
-				model = if model ~= "" then model else tern.json.null,
-				thinking = if d.agent == "omp" and d.thinking and d.thinking ~= "" then d.thinking else tern.json.null,
-				addDirs = tern.json.array(d.add_dirs),
-				watchFailures = d.watch_failures == true,
-				autoTidy = d.auto_tidy == true,
-				readOnly = d.read_only == true,
-				mcps = mcps_patch,
-			})
+	if d.model.text ~= (original.model or "") then patch.model = if model ~= "" then model else tern.json.null end
+	if d.agent == "omp" and d.thinking ~= (original.thinking or "") then
+		patch.thinking = if d.thinking ~= "" then d.thinking else tern.json.null
+	end
+	if d.watch_failures ~= original.watch_failures then patch.watchFailures = d.watch_failures end
+	if d.auto_tidy ~= original.auto_tidy then patch.autoTidy = d.auto_tidy end
+	if not window_state.equal(d.add_dirs, original.add_dirs) then
+		patch.addDirs = tern.json.array(d.add_dirs)
+		table.insert(
+			changes,
+			"额外工作区将设为 " .. (if #d.add_dirs == 0 then "无" else table.concat(d.add_dirs, "、"))
+		)
+	end
+	if d.read_only ~= (json.readOnly == true) then
+		patch.readOnly = d.read_only
+		table.insert(changes, if d.read_only then "开启只读工具限制" else "关闭只读工具限制")
+	end
+	if d.mcp_mode ~= d.original_mcp_mode or (d.mcp_mode == "allowlist" and d.mcps.text ~= d.original_mcps_text) then
+		if d.mcp_mode == "allowlist" then
+			local list = bots.read_mcps({ mcps = string.split(d.mcps.text, ",") }) or {}
+			if #list == 0 then
+				d.err = "请输入至少一个 MCP 名称，或选择继承默认。"
+				return
+			end
+			patch.mcps = tern.json.array(list)
+			table.insert(changes, "MCP 白名单将设为 " .. table.concat(list, "、"))
+		elseif d.mcp_mode == "disabled" then
+			patch.mcps = tern.json.array()
+			table.insert(changes, "禁用全部 MCP")
+		else
+			patch.mcps = tern.json.null
+			table.insert(changes, "MCP 将继承 Agent 默认")
 		end
-	)
-	if not saved then return end
-	dispatch_window(s, { op = "sync_schedule" }, nil)
-	reload_bots(s)
-	close_dialog(s)
-	s.cx:toast("info", "已保存配置", d.bot)
+	end
+	if
+		d.dispatch_mode ~= d.original_dispatch_mode
+		or (d.dispatch_mode == "list" and not window_state.equal(d.dispatch_targets, d.original_dispatch_targets))
+	then
+		local label: string
+		if d.dispatch_mode == "list" then
+			patch.dispatchAllow = tern.json.array(d.dispatch_targets)
+			label = if #d.dispatch_targets == 0
+				then "禁止转派"
+				else "仅允许转派给 " .. table.concat(d.dispatch_targets, "、")
+		else
+			patch.dispatchAllow = "*"
+			label = "允许转派给所有 Bot，仍受自派、循环和层级限制"
+		end
+		table.insert(changes, label)
+	end
+	if next(patch) == nil then
+		close_dialog(s)
+		return
+	end
+	local projected = table.clone(json)
+	for key, value in patch do
+		if key ~= "agent" then projected[key] = if value == tern.json.null then nil else value end
+	end
+	local policy_err = bots.agent_policy_error(projected, d.agent)
+	if policy_err then
+		d.err = policy_err .. "。请先在支持的 Agent 上调整相关限制。"
+		return
+	end
+	if patch.readOnly == true and not caps.read_only then
+		d.err = "当前 Agent 无法应用只读工具限制。"
+		return
+	end
+	if patch.addDirs and #d.add_dirs > 0 and not caps.add_dirs then
+		d.err = "当前 Agent 无法使用额外工作区。"
+		return
+	end
+	if patch.mcps ~= nil and patch.mcps ~= tern.json.null and bots.mcp_policy(d.agent, patch.mcps) ~= d.mcp_mode then
+		d.err = "当前 Agent 无法应用所选 MCP 策略。"
+		return
+	end
+	if patch.agent then
+		if caps.read_only and d.read_only then table.insert(changes, "新 Agent 将使用只读工具限制") end
+		if caps.add_dirs and #d.add_dirs > 0 then
+			table.insert(changes, "新 Agent 将使用额外工作区 " .. table.concat(d.add_dirs, "、"))
+		end
+		local projected_mcps = bots.read_mcps(projected)
+		local mode = bots.mcp_policy(d.agent, projected_mcps)
+		if mode == "allowlist" then
+			table.insert(changes, "新 Agent 的 MCP 白名单为 " .. table.concat(projected_mcps or {}, "、"))
+		elseif mode == "disabled" then
+			table.insert(changes, "新 Agent 将禁用全部 MCP")
+		end
+	end
+	local function save()
+		local saved = write_document(s, function()
+			local current, err = bots.read_json(d.bot)
+			if err then return false, err end
+			for key in patch do
+				if not window_state.equal(current[key], json[key]) then
+					return false, "配置已变化，请重新打开设置后再编辑。"
+				end
+			end
+			if #changes > 0 then
+				for _, key in PERMISSION_FIELDS do
+					if not window_state.equal(current[key], json[key]) then
+						return false, "权限配置已变化，请重新打开设置后再确认。"
+					end
+				end
+			end
+			return bots.write_json(d.bot, patch)
+		end)
+		if not saved then return end
+		if patch.autoTidy ~= nil then dispatch_window(s, { op = "sync_schedule" }, nil) end
+		reload_bots(s)
+		close_dialog(s)
+		s.cx:toast("info", "已保存配置", d.bot)
+	end
+	if #changes > 0 then
+		confirm_action(s, "确认权限变更？", d.bot .. "\n" .. table.concat(changes, "\n"), "确认保存", save)
+	else
+		save()
+	end
 end
 
 local function find_lead_bot(s: any): bots.BotMeta?
@@ -1706,6 +1836,69 @@ local function mixed_send(s: any, text: string, window_key: string?)
 	end)
 end
 
+local function send_team(s: any, p: any, window: string?)
+	if s.pending_send then
+		s.cx:toast("info", "等待上次发送回执")
+		return
+	end
+	p.receipt, p.panel, p.session, p.cwd = bots.new_session_id(), s.cx.pane, s.tern_session_id, s.focused_cwd
+	local pending = { id = p.receipt, text = s.ask.text, targets = table.clone(s.multi) }
+	s.pending_send = pending
+	if not p.session or not dispatch_window(s, p, window or s.window) then
+		s.pending_send = nil
+		s.cx:toast("error", "未发送，已保留草稿")
+		return
+	end
+	tern.timer(15000, function()
+		if s.alive and s.pending_send == pending then
+			s.pending_send = nil
+			s.cx:toast("error", "未收到回执，已保留草稿", "请核对会话后再发送，避免重复")
+		end
+	end)
+end
+
+local function team_entry(s: any, pane: number?): any
+	for _, entries in s.live do
+		for _, entry in entries do
+			if entry.pane == pane then return entry end
+		end
+	end
+	return nil
+end
+
+local function team_batch(s: any, act: string)
+	local items, labels = {}, {}
+	local p = {
+		op = "team_batch",
+		items = items,
+		action = act,
+		session = s.tern_session_id,
+		cwd = s.focused_cwd,
+		keep = s.sel,
+	}
+	local window = s.window
+	for name, entries in s.live do
+		for _, e in entries do
+			if team_policy.batch(act, e, p.cwd, p.keep) and e.pane ~= s.focused_pane then
+				table.insert(items, e)
+				table.insert(labels, name .. " #" .. e.pane)
+			end
+		end
+	end
+	if #items == 0 then
+		s.cx:toast("info", "当前项目无符合条件的分块")
+		return
+	end
+	local verb = if act == "stop-all" then "中断" else "关闭"
+	confirm_action(
+		s,
+		verb .. #items .. " 个分块？",
+		p.cwd .. "\n" .. table.concat(labels, "、"),
+		verb,
+		function() dispatch_window(s, p, window) end
+	)
+end
+
 local function send_quick_ask(s: any, bot_name: string?, window_key: string?)
 	local text = string.gsub(s.ask.text, "^%s*(.-)%s*$", "%1")
 	if text == "" then return end
@@ -1750,36 +1943,12 @@ local function send_quick_ask(s: any, bot_name: string?, window_key: string?)
 
 	local prompt = if rest ~= "" then rest else text
 	if s.multi_mode and mode == "squad" and lead and #targets >= 2 and not has_explicit_mention then
-		dispatch_window(s, { op = "squad_ask", lead = lead.name, members = targets, prompt = prompt }, window_key)
-		tf.set(s.ask, "")
-		s.multi = {}
-		s.multi_mode = false
-		set_focus(s, nil)
-		return
+		send_team(s, { op = "squad_ask", lead = lead.name, members = targets, prompt = prompt }, window_key)
+	elseif #targets > 1 then
+		send_team(s, { op = "broadcast", bots = targets, prompt = prompt }, window_key)
+	else
+		send_team(s, { op = "quick_ask", bot = targets[1] or bot_name, text = prompt }, window_key)
 	end
-	if #targets > 1 or (#targets == 1 and (has_explicit_mention or targets[1] ~= bot_name)) then
-		if #targets == 1 then
-			dispatch_window(s, { op = "quick_ask", bot = targets[1], text = prompt }, window_key)
-		else
-			dispatch_window(s, { op = "broadcast", bots = targets, prompt = prompt }, window_key)
-		end
-		tf.set(s.ask, "")
-		if s.multi_mode then
-			s.multi = {}
-			s.multi_mode = false
-		end
-		set_focus(s, nil)
-		return
-	end
-
-	local target_bot = if #targets == 1 then targets[1] else bot_name
-	dispatch_window(s, { op = "quick_ask", bot = target_bot, text = text }, window_key)
-	tf.set(s.ask, "")
-	if s.multi_mode then
-		s.multi = {}
-		s.multi_mode = false
-	end
-	set_focus(s, nil)
 end
 
 local function move_selection(s: any, delta: number)
@@ -2203,6 +2372,7 @@ local function build_layer(s: any): any?
 		})
 	elseif d.kind == "avatar" then
 		local meta = bots.get_meta(d.bot)
+		local config_error = meta.config_error
 		local chips: { any } = {}
 		for _, ic in avatars.ICON_CHOICES do
 			table.insert(
@@ -2211,12 +2381,13 @@ local function build_layer(s: any): any?
 					key = ic,
 					class = "tb-icon-chip" .. (if meta.icon == ic and not meta.avatar_file then " on" else ""),
 					title = ic,
-					actions = { click = "av-icon=" .. ic },
+					actions = if config_error then nil else { click = "av-icon=" .. ic },
 				}, { ui.node("icon", { name = ic }) })
 			)
 		end
 
 		local body: { any } = {}
+		if config_error then table.insert(body, ui.el("div", { class = "tb-err", text = config_error })) end
 		if d.err then table.insert(body, ui.el("div", { class = "tb-err", text = d.err })) end
 		table.insert(
 			body,
@@ -2240,9 +2411,9 @@ local function build_layer(s: any): any?
 				btn(if d.picking then "选择中…" else "选择本地图片…", "av-pick", {
 					variant = "primary",
 					icon = "image",
-					disabled = d.picking,
+					disabled = d.picking or config_error ~= nil,
 				}),
-				btn("恢复首字色块", "av-reset", { icon = "revert" }),
+				btn("恢复首字色块", "av-reset", { icon = "revert", disabled = config_error ~= nil }),
 			})
 		)
 		table.insert(
@@ -2400,7 +2571,7 @@ local function build_layer(s: any): any?
 				ui.el("button", {
 					key = "skmode:" .. mode,
 					class = "tb-tpl-chip" .. (if d.skill_cfg.mode == mode then " on" else ""),
-					actions = { click = "skill-mode=" .. mode },
+					actions = if d.config_error then nil else { click = "skill-mode=" .. mode },
 				}, { ui.el("span", { text = bots.SKILL_MODE_LABELS[mode] }) })
 			)
 		end
@@ -2410,7 +2581,7 @@ local function build_layer(s: any): any?
 				ui.el("button", {
 					key = "sk-ws",
 					class = "tb-tpl-chip" .. (if d.skill_cfg.include_workspace then " on" else ""),
-					actions = { click = "skill-tog-ws" },
+					actions = if d.config_error then nil else { click = "skill-tog-ws" },
 				}, {
 					ui.el("span", {
 						text = if d.skill_cfg.include_workspace then "含项目技能" else "不含项目技能",
@@ -2427,7 +2598,7 @@ local function build_layer(s: any): any?
 				active_set[item] = true
 			end
 			local pack_names: { string } = {}
-			for pk in d.skill_packs do
+			for pk in d.catalog.packs do
 				table.insert(pack_names, pk)
 			end
 			table.sort(pack_names)
@@ -2445,7 +2616,7 @@ local function build_layer(s: any): any?
 					}, { ui.el("span", { text = ref }) })
 				)
 			end
-			for _, sh in d.shared_skills do
+			for _, sh in d.catalog.shared do
 				local selected = if d.skill_cfg.mode == "allowlist"
 					then active_set[sh.name] == true
 					else not active_set[sh.name]
@@ -2485,6 +2656,7 @@ local function build_layer(s: any): any?
 		)
 
 		local body: { any } = {}
+		if d.config_error then table.insert(body, ui.el("div", { class = "tb-err", text = d.config_error })) end
 		if d.err then table.insert(body, ui.el("div", { class = "tb-err", text = d.err })) end
 		if d.resolved and #d.resolved.missing > 0 then
 			table.insert(
@@ -2498,10 +2670,12 @@ local function build_layer(s: any): any?
 		table.insert(
 			body,
 			ui.el("div", { key = "skpol", class = "tb-field" }, {
-				ui.el(
-					"span",
-					{ class = "tb-label", text = "技能加载策略（仅影响新会话，点击即保存）" }
-				),
+				ui.el("span", {
+					class = "tb-label",
+					text = if d.skills_enforced
+						then "技能加载策略（确认后保存，适用于下次启动）"
+						else "技能选择会写入提示上下文，当前 Agent 仍按自己的规则加载技能。",
+				}),
 				ui.el("div", { class = "tb-mem-tabs" }, mode_chips),
 			})
 		)
@@ -2512,7 +2686,7 @@ local function build_layer(s: any): any?
 					ui.el("span", {
 						class = "tb-label",
 						text = if d.skill_cfg.mode == "allowlist"
-							then "共享技能池（勾选启用；私有技能始终加载）"
+							then "共享技能池（勾选加入）"
 							else "共享技能池（取消勾选以排除）",
 					}),
 					if #pool_chips > 0
@@ -2560,15 +2734,20 @@ local function build_layer(s: any): any?
 				})
 			)
 		end
-		local foot = ui.el("div", { key = "foot", class = "tb-foot" }, {
-			if d.active
-				then btn("删除技能", "skill-del=" .. d.active, { variant = "danger", icon = "trash" })
-				else nil,
-			if d.conflict then btn("重新载入", "dlg-reload", { icon = "revert" }) else nil,
-			ui.el("div", { class = "tb-grow" }),
-			btn("取消", "dlg-close"),
-			if d.body then btn("保存", "dlg-save-skill", { variant = "primary", icon = "check" }) else nil,
-		})
+		local foot_items: { any } = {}
+		if d.active then
+			table.insert(
+				foot_items,
+				btn("删除技能", "skill-del=" .. d.active, { variant = "danger", icon = "trash" })
+			)
+		end
+		if d.conflict then table.insert(foot_items, btn("重新载入", "dlg-reload", { icon = "revert" })) end
+		table.insert(foot_items, ui.el("div", { class = "tb-grow" }))
+		table.insert(foot_items, btn("取消", "dlg-close"))
+		if d.body then
+			table.insert(foot_items, btn("保存", "dlg-save-skill", { variant = "primary", icon = "check" }))
+		end
+		local foot = ui.el("div", { key = "foot", class = "tb-foot" }, foot_items)
 		return ui.col({
 			ui.node("overlay", {
 				key = "dlg",
@@ -2585,6 +2764,17 @@ local function build_layer(s: any): any?
 			}),
 		})
 	elseif d.kind == "settings" then
+		local caps = bots.capabilities(d.agent)
+		local mcp_notice: string? = nil
+		if d.mcp_mode == "legacy" then
+			local mode = bots.mcp_policy(d.agent, d.original.mcps)
+			mcp_notice = if mode == "allowlist"
+				then "所选 Agent 将应用已保存的白名单：" .. d.original_mcps_text
+				elseif mode == "disabled" then "所选 Agent 将应用已保存的设置，禁用全部 MCP。"
+				else "已保存的 MCP 设置在当前选择中不生效。"
+		elseif (d.mcp_mode == "allowlist" and d.agent ~= "omp") or (d.mcp_mode == "disabled" and d.agent ~= "pi") then
+			mcp_notice = "当前 Agent 无法应用所选 MCP 策略。"
+		end
 		local agent_chips: { any } = {}
 		for _, agent in bots.AGENTS do
 			table.insert(
@@ -2653,16 +2843,69 @@ local function build_layer(s: any): any?
 			)
 		end
 
-		local body: { any } = {
+		local toggles: { any } = {}
+		if caps.read_only then
+			table.insert(
+				toggles,
+				ui.el("button", {
+					key = "tog-ro",
+					class = "tb-tpl-chip" .. (if d.read_only then " on" else ""),
+					actions = { click = "set-tog-ro" },
+				}, {
+					ui.node("icon", { name = "lock" }),
+					ui.el("span", {
+						text = if d.read_only then "只读工具限制已开启" else "开启只读工具限制",
+					}),
+				})
+			)
+		end
+		table.insert(
+			toggles,
+			ui.el("button", {
+				key = "tog-watch",
+				class = "tb-tpl-chip" .. (if d.watch_failures then " on" else ""),
+				actions = { click = "set-tog-watch" },
+			}, {
+				ui.node("icon", { name = "warn" }),
+				ui.el("span", {
+					text = if d.watch_failures
+						then "已开启：命令失败诊断提示"
+						else "开启：命令失败诊断提示",
+				}),
+			})
+		)
+		table.insert(
+			toggles,
+			ui.el("button", {
+				key = "tog-tidy",
+				class = "tb-tpl-chip" .. (if d.auto_tidy then " on" else ""),
+				actions = { click = "set-tog-tidy" },
+			}, {
+				ui.node("icon", { name = "wand" }),
+				ui.el("span", {
+					text = if d.auto_tidy
+						then "已开启：每日 23:30 整理记忆"
+						else "开启：每日 23:30 整理记忆",
+				}),
+			})
+		)
+
+		local fields: { any } = {
 			ui.el("div", { key = "agent", class = "tb-field" }, {
 				ui.el("span", { class = "tb-label", text = "Agent（仅影响新会话）" }),
 				ui.el("div", { class = "tb-mem-tabs" }, agent_chips),
 				if d.agent ~= "omp"
 					then ui.el("span", {
 						class = "tb-label",
-						text = "使用 Tern ACP；推理强度由会话中的 Agent 控件管理",
+						text = "使用 Tern ACP，推理强度由会话中的 Agent 控件管理。",
 					})
 					else nil,
+				ui.el("span", {
+					class = "tb-label",
+					text = if caps.skills
+						then "支持专属技能加载策略。"
+						else "专属技能选择会写入提示上下文。",
+				}),
 			}),
 			ui.el("div", { key = "mf", class = "tb-field" }, {
 				ui.el("span", { class = "tb-label", text = "默认模型（留空使用 Agent 默认）" }),
@@ -2707,77 +2950,136 @@ local function build_layer(s: any): any?
 				})
 				else nil,
 			ui.el("div", { key = "df", class = "tb-field" }, {
-				ui.el("span", { class = "tb-label", text = "额外工作区（--add-dir）" }),
-				ui.el("div", { key = "adrow", class = "tb-ask-row" }, {
-					ui.node("input", {
-						key = "adddir",
-						text = d.new_dir.text,
-						cursor = tf.utf16(d.new_dir),
-						placeholder = "输入目录路径…",
+				ui.el("span", { class = "tb-label", text = "额外工作区" }),
+				if caps.add_dirs
+					then ui.el("div", { key = "adrow", class = "tb-ask-row" }, {
+						ui.node("input", {
+							key = "adddir",
+							text = d.new_dir.text,
+							cursor = tf.utf16(d.new_dir),
+							placeholder = "输入目录路径…",
+						}),
+						btn("添加", "set-add-dir", { size = "sm", icon = "plus" }),
+						if s.focused_cwd then btn("+ 当前目录", "set-add-cur-dir", { size = "sm" }) else nil,
+					})
+					else ui.el("span", {
+						class = "tb-label",
+						text = if #d.add_dirs == 0
+							then "当前 Agent 不支持额外工作区。"
+							else "当前 Agent 不使用已保存的额外工作区：" .. table.concat(
+								d.add_dirs,
+								"、"
+							),
 					}),
-					btn("添加", "set-add-dir", { size = "sm", icon = "plus" }),
-					if s.focused_cwd then btn("+ 当前目录", "set-add-cur-dir", { size = "sm" }) else nil,
-				}),
-				if #dir_chips > 0 then ui.el("div", { class = "tb-ws-row" }, dir_chips) else nil,
+				if caps.add_dirs and #dir_chips > 0 then ui.el("div", { class = "tb-ws-row" }, dir_chips) else nil,
 			}),
 			ui.el("div", { key = "mcpf", class = "tb-field" }, {
-				ui.el(
-					"span",
-					{ class = "tb-label", text = "MCP 白名单（OMP --only-mcp，逗号分隔，留空默认）" }
-				),
-				ui.node("input", {
-					key = "mcps",
-					text = d.mcps.text,
-					cursor = tf.utf16(d.mcps),
-					placeholder = "例如：github, context7",
-				}),
+				ui.el("span", { class = "tb-label", text = "MCP" }),
+				if caps.mcps
+					then ui.el("div", { class = "tb-mem-tabs" }, {
+						btn(
+							"继承默认",
+							"set-mcp=inherit",
+							{ size = "sm", variant = if d.mcp_mode == "inherit" then "primary" else nil }
+						),
+						if d.agent == "pi"
+							then btn(
+								"全部禁用",
+								"set-mcp=disabled",
+								{ size = "sm", variant = if d.mcp_mode == "disabled" then "primary" else nil }
+							)
+							else btn(
+								"指定白名单",
+								"set-mcp=allowlist",
+								{ size = "sm", variant = if d.mcp_mode == "allowlist" then "primary" else nil }
+							),
+					})
+					else ui.el("span", { class = "tb-label", text = "当前 Agent 自行管理 MCP。" }),
+				if d.agent == "omp" and d.mcp_mode == "allowlist"
+					then ui.node("input", {
+						key = "mcps",
+						text = d.mcps.text,
+						cursor = tf.utf16(d.mcps),
+						placeholder = "例如：github, context7",
+					})
+					else nil,
+				if mcp_notice then ui.el("span", { class = "tb-label", text = mcp_notice }) else nil,
 			}),
 			ui.el("div", { key = "af", class = "tb-field" }, {
 				ui.el("span", { class = "tb-label", text = "安全与联动" }),
-				ui.el("div", { class = "tb-mem-tabs" }, {
-					ui.el("button", {
-						key = "tog-ro",
-						class = "tb-tpl-chip" .. (if d.read_only then " on" else ""),
-						actions = { click = "set-tog-ro" },
-					}, {
-						ui.node("icon", { name = "lock" }),
-						ui.el("span", {
-							text = if d.read_only
-								then "已开启：物理只读模式"
-								else "开启：物理只读模式",
-						}),
-					}),
-					ui.el("button", {
-						key = "tog-watch",
-						class = "tb-tpl-chip" .. (if d.watch_failures then " on" else ""),
-						actions = { click = "set-tog-watch" },
-					}, {
-						ui.node("icon", { name = "warn" }),
-						ui.el("span", {
-							text = if d.watch_failures
-								then "已开启：命令失败诊断提示"
-								else "开启：命令失败诊断提示",
-						}),
-					}),
-					ui.el("button", {
-						key = "tog-tidy",
-						class = "tb-tpl-chip" .. (if d.auto_tidy then " on" else ""),
-						actions = { click = "set-tog-tidy" },
-					}, {
-						ui.node("icon", { name = "wand" }),
-						ui.el("span", {
-							text = if d.auto_tidy
-								then "已开启：每日 23:30 整理记忆"
-								else "开启：每日 23:30 整理记忆",
-						}),
-					}),
+				ui.el("div", { class = "tb-mem-tabs" }, toggles),
+				ui.el("span", {
+					class = "tb-label",
+					text = if caps.read_only
+						then "只读设置仅限制 Agent 内置工具。MCP 和系统访问权限由各自配置决定。"
+						elseif d.read_only then "已保存只读设置，当前 Agent 无法应用。"
+						else "当前 Agent 无法应用插件的只读工具限制。",
 				}),
 			}),
 		}
+		-- Conditional fields leave nil holes; children lists must be contiguous or the renderer drops the rest.
+		local body: { any } = {}
+		if d.err then table.insert(body, ui.el("div", { key = "err", class = "tb-err", text = d.err })) end
+		for i = 1, table.maxn(fields) do
+			if fields[i] ~= nil then table.insert(body, fields[i]) end
+		end
+		local target_chips: { any } = {}
+		if d.dispatch_mode == "list" then
+			local names = table.clone(d.dispatch_targets)
+			for _, bot in s.bots do
+				if bot.name ~= d.bot and not table.find(names, bot.name) then table.insert(names, bot.name) end
+			end
+			local seen: { [string]: boolean } = {}
+			for _, name in names do
+				if not seen[name] then
+					seen[name] = true
+					table.insert(
+						target_chips,
+						ui.el("button", {
+							key = "dt:" .. name,
+							class = "tb-tpl-chip" .. (if table.find(d.dispatch_targets, name) then " on" else ""),
+							actions = { click = "set-dispatch-target=" .. name },
+						}, { ui.el("span", { text = name }) })
+					)
+				end
+			end
+		end
+		table.insert(
+			body,
+			ui.el("div", { key = "dispatch", class = "tb-field" }, {
+				ui.el("span", { class = "tb-label", text = "可转派的 Bot（dispatchAllow）" }),
+				ui.el("div", { class = "tb-mem-tabs" }, {
+					btn(
+						"所有 Bot",
+						"set-dispatch-mode=all",
+						{ size = "sm", variant = if d.dispatch_mode == "all" then "primary" else nil }
+					),
+					btn(
+						"指定 Bot",
+						"set-dispatch-mode=list",
+						{ size = "sm", variant = if d.dispatch_mode == "list" then "primary" else nil }
+					),
+				}),
+				if #target_chips > 0 then ui.el("div", { class = "tb-mem-tabs" }, target_chips) else nil,
+				ui.el("span", {
+					class = "tb-label",
+					text = if d.dispatch_mode == "invalid"
+						then "已保存的转派配置格式异常，可选择新策略。"
+						elseif
+							d.dispatch_mode == "list" and #d.dispatch_targets == 0
+						then "未选任何 Bot，禁止转派。"
+						else "自派、循环转派和超出层级的请求仍会被拒绝。",
+				}),
+			})
+		)
+		table.insert(body, runtime.render(s, d.original, btn))
+		if d.config_error then body = { ui.el("div", { class = "tb-err", text = d.config_error }) } end
 		local foot = ui.el("div", { key = "foot", class = "tb-foot" }, {
 			ui.el("div", { class = "tb-grow" }),
 			btn("取消", "dlg-close"),
-			btn("保存", "dlg-save-settings", { variant = "primary", icon = "check" }),
+			if d.config_error
+				then btn("重新载入", "reload-settings", { icon = "revert" })
+				else btn("保存", "dlg-save-settings", { variant = "primary", icon = "check" }),
 		})
 		return ui.col({
 			ui.node("overlay", {
@@ -2810,6 +3112,7 @@ local function page_tabs(s: any): any
 			"open-feishu-tab",
 			{ size = "sm", variant = if s.page == "feishu" then "on" else "ghost" }
 		),
+		btn("任务", "open-tasks-tab", { size = "sm", variant = if s.page == "tasks" then "on" else "ghost" }),
 	})
 end
 
@@ -2836,7 +3139,11 @@ local panel: BlockDef<any> = {
 			multi_dispatch = "squad",
 			multi = {},
 			query = tf.new(""),
-			page = if type(saved) == "table" and saved.source == "feishu" then "feishu" else "team",
+			page = if type(saved) == "table" and (saved.source == "feishu" or saved.source == "tasks")
+				then saved.source
+				else "team",
+			runtime_hindsight_health_url = "http://localhost:8888/health",
+			tasks = {},
 			feishu = feishu.new(),
 			delegate = delegate.init(),
 			ask = tf.new(""),
@@ -2848,6 +3155,7 @@ local panel: BlockDef<any> = {
 		refresh_window(s, nil)
 		reload_bots(s)
 		feishu.refresh(s)
+		if s.page == "tasks" then tasks.refresh(s) end
 		local function tick()
 			tern.timer(2500, function()
 				if not s.alive or not pane_alive(s.cx.pane) then
@@ -2858,6 +3166,9 @@ local panel: BlockDef<any> = {
 				delegate.tick(s)
 				if not s.dialog and not s.confirm then
 					local changed = refresh_window(s, nil)
+					if s.page == "tasks" and not s.tasks.retry_target and not s.tasks.settings then
+						changed = tasks.refresh(s) or changed
+					end
 					if tern.now() >= s.bots_due then changed = reload_bots(s, true) or changed end
 					local has_timed = false
 					for _, entries in s.live do
@@ -2886,6 +3197,7 @@ local panel: BlockDef<any> = {
 
 	view = function(s, _cx)
 		local tabs = page_tabs(s)
+		if s.page == "tasks" then return { main = ui.col({ tabs, tasks.render(s, btn) }), layer = build_layer(s) } end
 		local cloud = s.page == "feishu"
 		local items = if cloud then s.feishu.members else s.bots
 		local q = member_query(s)
@@ -2901,7 +3213,15 @@ local panel: BlockDef<any> = {
 		end
 		local more: { any } = {}
 		if not cloud then
-			table.insert(more, { id = "stop-all", label = "全部中断 (Ctrl-C)", icon = "stop" })
+			table.insert(more, { id = "clean-jobs", label = "清理本项目成功的后台派单", icon = "trash" })
+			if s.sel then
+				table.insert(more, {
+					id = "close-others",
+					label = "保留「" .. s.sel .. "」，关闭本项目其他空闲 Bot",
+					icon = "x",
+				})
+			end
+			table.insert(more, { id = "stop-all", label = "中断本项目运行中的 Bot", icon = "stop" })
 			table.insert(more, { id = "clear-exited", label = "清理已退出会话", icon = "trash" })
 		end
 		if s.dispatch_result then
@@ -3394,6 +3714,7 @@ local panel: BlockDef<any> = {
 			if k.name == "escape" then finish_confirmation(s, false) end
 			return true
 		end
+		if s.page == "tasks" then return tasks.key(s, k) end
 		local d = s.dialog
 		if d then
 			if k.name == "escape" then
@@ -3485,6 +3806,7 @@ local panel: BlockDef<any> = {
 					end
 					return handled
 				elseif s.focus == ADD_DIR_FIELD then
+					if not bots.capabilities(d.agent).add_dirs then return true end
 					if k.name == "enter" then
 						local dir = string.gsub(d.new_dir.text, "^%s*(.-)%s*$", "%1")
 						if dir ~= "" then
@@ -3495,6 +3817,7 @@ local panel: BlockDef<any> = {
 					end
 					return tf.key(d.new_dir, k, false)
 				elseif s.focus == MCPS_FIELD then
+					if d.agent ~= "omp" or d.mcp_mode ~= "allowlist" then return true end
 					if k.name == "enter" and (k.meta or k.ctrl) then
 						submit_settings_dialog(s)
 						return true
@@ -3601,15 +3924,58 @@ local panel: BlockDef<any> = {
 			end
 			return
 		end
-		if not s.dialog and ev.ev == "action" and (ev.act == "open-team-tab" or ev.act == "open-feishu-tab") then
-			local page = if ev.act == "open-feishu-tab" then "feishu" else "team"
+		if ev.ev == "action" and ev.act == "team-sent" then
+			local ok, r = pcall(tern.json.decode, ev.value)
+			local pending = s.pending_send
+			if ok and pending and r.id == pending.id then
+				s.pending_send = nil
+				if
+					r.ok
+					and pending.text == s.ask.text
+					and window_state.equal(s.multi, pending.targets)
+					and not next(s.feishu.selected)
+				then
+					tf.set(s.ask, "")
+					s.multi, s.multi_mode = {}, false
+					if s.focus == ASK_FIELD then set_focus(s, nil) end
+					cx:render()
+				end
+			end
+			return
+		end
+		if
+			not s.confirm
+			and not s.dialog
+			and ev.ev == "action"
+			and (ev.act == "open-team-tab" or ev.act == "open-feishu-tab" or ev.act == "open-tasks-tab")
+		then
+			local page = if ev.act == "open-feishu-tab"
+				then "feishu"
+				elseif ev.act == "open-tasks-tab" then "tasks"
+				else "team"
 			if s.page ~= page then
 				set_focus(s, nil)
 				s.page = page
+				if page == "tasks" then tasks.refresh(s) end
 				if page == "feishu" then feishu.refresh(s) end
 				cx:render()
 			end
 			return
+		end
+		if s.page == "tasks" and not s.confirm then
+			if ev.window then refresh_window(s, ev.window) end
+			local window = s.window
+			if
+				tasks.event(
+					s,
+					ev,
+					function(st, payload) return dispatch_window(st, payload, window) end,
+					confirm_action
+				)
+			then
+				cx:render()
+				return
+			end
 		end
 		if ev.ev == "focus" and ev.id then
 			if is_field(ev.id, "search") then
@@ -3890,6 +4256,17 @@ local panel: BlockDef<any> = {
 					end
 				)
 			end
+		elseif act == runtime.REFRESH_ACTION and s.dialog and s.dialog.kind == "settings" then
+			runtime.refresh(s, s.dialog.original)
+		elseif (act == "pin" or act == "park" or act == "restore") and val then
+			local e = team_entry(s, tonumber(val))
+			if e then
+				dispatch_window(
+					s,
+					{ op = "team_pane", action = act, item = e, pane = e.pane, pin = not e.pinned },
+					s.window
+				)
+			end
 		elseif act == "focus-pane" and val then
 			local p = tonumber(val)
 			if p then dispatch_window(s, { op = "focus_pane", pane = p }, ev.window) end
@@ -3909,14 +4286,19 @@ local panel: BlockDef<any> = {
 			if p then dispatch_window(s, { op = "interrupt_pane", pane = p }, ev.window) end
 		elseif act == "stop-pane" and val then
 			local p = tonumber(val)
-			if p then
+			local entry = team_entry(s, p)
+			if p and entry then
 				confirm_action(
 					s,
 					"关闭会话？",
 					"将关闭会话 #" .. tostring(p) .. " 并停止其中正在执行的工作。",
 					"关闭会话",
 					function()
-						dispatch_window(s, { op = "stop_pane", pane = p }, ev.window)
+						dispatch_window(
+							s,
+							{ op = "stop_pane", pane = p, item = if entry.owned then entry else nil },
+							ev.window
+						)
 						tern.timer(250, function()
 							if s.alive then
 								s.hist = nil
@@ -3933,16 +4315,8 @@ local panel: BlockDef<any> = {
 				s.wait_idx = (s.wait_idx or 0) + 1
 				dispatch_window(s, { op = "focus_pane", pane = p }, ev.window)
 			end
-		elseif act == "stop-all" then
-			confirm_action(
-				s,
-				"中断全部运行中 Bot？",
-				"将向所有运行中/待确认 Bot 发送中断 (Ctrl-C)。",
-				"全停",
-				function() dispatch_window(s, { op = "stop_all" }, ev.window) end
-			)
-		elseif act == "clear-exited" then
-			dispatch_window(s, { op = "clear_exited" }, ev.window)
+		elseif act == "stop-all" or act == "clear-exited" or act == "close-others" or act == "clean-jobs" then
+			team_batch(s, act)
 		elseif act == "open-diff" and val then
 			dispatch_window(s, { op = "open_diff", cwd = val }, ev.window)
 		elseif act == "ask-send" and (not cloud or next(s.multi) or next(s.feishu.selected)) then
@@ -3989,16 +4363,28 @@ local panel: BlockDef<any> = {
 		then
 			local d = s.dialog
 			if d.skill_cfg.mode ~= val then
-				d.skill_cfg.mode = val
-				save_skill_policy(s, d)
+				save_skill_policy(
+					s,
+					d,
+					"mode",
+					val,
+					"技能策略将设为「" .. bots.SKILL_MODE_LABELS[val] .. "」。"
+				)
 			end
 		elseif act == "skill-tog-ws" and s.dialog and s.dialog.kind == "skills" then
 			local d = s.dialog
-			d.skill_cfg.include_workspace = not d.skill_cfg.include_workspace
-			save_skill_policy(s, d)
+			local include = not d.skill_cfg.include_workspace
+			save_skill_policy(
+				s,
+				d,
+				"includeWorkspace",
+				include,
+				if include then "加入项目技能。" else "关闭项目技能加载。"
+			)
 		elseif act == "skill-tog-pool" and val and val ~= "" and s.dialog and s.dialog.kind == "skills" then
 			local d = s.dialog
-			local list = if d.skill_cfg.mode == "allowlist" then d.skill_cfg.include else d.skill_cfg.exclude
+			local allowlist = d.skill_cfg.mode == "allowlist"
+			local list = table.clone(if allowlist then d.skill_cfg.include else d.skill_cfg.exclude)
 			local idx = table.find(list, val)
 			if idx then
 				table.remove(list, idx)
@@ -4006,7 +4392,16 @@ local panel: BlockDef<any> = {
 				table.insert(list, val)
 				table.sort(list)
 			end
-			save_skill_policy(s, d)
+			local label = if allowlist then "白名单" else "排除名单"
+			save_skill_policy(
+				s,
+				d,
+				if allowlist then "include" else "exclude",
+				tern.json.array(list),
+				if idx
+					then "从" .. label .. "移除「" .. val .. "」。"
+					else "将「" .. val .. "」加入" .. label .. "。"
+			)
 		elseif act == "skill-tab" and s.dialog and s.dialog.kind == "skills" then
 			local d = s.dialog
 			local sk = val or ""
@@ -4031,6 +4426,8 @@ local panel: BlockDef<any> = {
 		elseif act == "settings" and val and not s.dialog then
 			s.sel = val
 			open_settings_dialog(s, val)
+		elseif act == "reload-settings" and s.dialog and s.dialog.kind == "settings" and s.dialog.config_error then
+			open_settings_dialog(s, s.dialog.bot)
 		elseif act == "set-agent" and val and bots.AGENT_LABELS[val] and s.dialog and s.dialog.kind == "settings" then
 			local d = s.dialog
 			if val ~= d.agent then
@@ -4040,7 +4437,8 @@ local panel: BlockDef<any> = {
 				d.model = if draft then draft.model else tf.new("")
 				d.model_page = 1
 				d.filter_models = false
-				d.thinking = if draft then draft.thinking else ""
+				d.thinking = if draft then draft.thinking else d.original.thinking or ""
+				d.err = nil
 				set_focus(s, MODEL_FIELD)
 				load_settings_models(s, d)
 			end
@@ -4056,11 +4454,17 @@ local panel: BlockDef<any> = {
 			s.dialog.thinking = val or ""
 		elseif act == "set-add-dir" and s.dialog and s.dialog.kind == "settings" then
 			local dir = string.gsub(s.dialog.new_dir.text, "^%s*(.-)%s*$", "%1")
-			if dir ~= "" then
+			if dir ~= "" and bots.capabilities(s.dialog.agent).add_dirs then
 				table.insert(s.dialog.add_dirs, dir)
 				tf.set(s.dialog.new_dir, "")
 			end
-		elseif act == "set-add-cur-dir" and s.dialog and s.dialog.kind == "settings" and s.focused_cwd then
+		elseif
+			act == "set-add-cur-dir"
+			and s.dialog
+			and s.dialog.kind == "settings"
+			and s.focused_cwd
+			and bots.capabilities(s.dialog.agent).add_dirs
+		then
 			local exists = false
 			for _, d_item in s.dialog.add_dirs do
 				if d_item == s.focused_cwd then
@@ -4069,10 +4473,58 @@ local panel: BlockDef<any> = {
 				end
 			end
 			if not exists then table.insert(s.dialog.add_dirs, s.focused_cwd) end
-		elseif act == "set-rm-dir" and s.dialog and s.dialog.kind == "settings" and val then
+		elseif
+			act == "set-rm-dir"
+			and s.dialog
+			and s.dialog.kind == "settings"
+			and val
+			and bots.capabilities(s.dialog.agent).add_dirs
+		then
 			local idx = tonumber(val)
 			if idx and s.dialog.add_dirs[idx] then table.remove(s.dialog.add_dirs, idx) end
-		elseif act == "set-tog-ro" and s.dialog and s.dialog.kind == "settings" then
+		elseif act == "set-mcp" and s.dialog and s.dialog.kind == "settings" then
+			local d = s.dialog
+			if
+				bots.capabilities(d.agent).mcps
+				and (
+					val == "inherit"
+					or (d.agent == "pi" and val == "disabled")
+					or (d.agent == "omp" and val == "allowlist")
+				)
+			then
+				d.mcp_mode = val
+				if val == "allowlist" then set_focus(s, MCPS_FIELD) end
+			end
+		elseif
+			act == "set-dispatch-mode"
+			and s.dialog
+			and s.dialog.kind == "settings"
+			and (val == "all" or val == "list")
+		then
+			s.dialog.dispatch_mode = val
+		elseif
+			act == "set-dispatch-target"
+			and s.dialog
+			and s.dialog.kind == "settings"
+			and val
+			and s.dialog.dispatch_mode == "list"
+		then
+			local d = s.dialog
+			if table.find(d.dispatch_targets, val) then
+				local targets = {}
+				for _, name in d.dispatch_targets do
+					if name ~= val then table.insert(targets, name) end
+				end
+				d.dispatch_targets = targets
+			elseif val ~= d.bot and bots.is_bot(val) then
+				table.insert(d.dispatch_targets, val)
+			end
+		elseif
+			act == "set-tog-ro"
+			and s.dialog
+			and s.dialog.kind == "settings"
+			and bots.capabilities(s.dialog.agent).read_only
+		then
 			s.dialog.read_only = not s.dialog.read_only
 		elseif act == "set-tog-watch" and s.dialog and s.dialog.kind == "settings" then
 			s.dialog.watch_failures = not s.dialog.watch_failures
@@ -4139,25 +4591,26 @@ local panel: BlockDef<any> = {
 		elseif act == "av-reset" and s.dialog and s.dialog.kind == "avatar" then
 			if write_document(s, function() bots.clear_avatar(s.dialog.bot) end) then reload_bots(s) end
 		elseif act == "av-pick" and s.dialog and s.dialog.kind == "avatar" then
-			local bot_name = s.dialog.bot
-			s.dialog.picking = true
-			avatars.pick_image_macos(function(path, err)
-				if not s.alive or not pane_alive(s.cx.pane) then return end
-				if s.dialog and s.dialog.kind == "avatar" then s.dialog.picking = false end
-				if err then
-					if s.dialog and s.dialog.kind == "avatar" then
-						s.dialog.err = err
-					else
-						s.cx:toast("error", "设置头像失败", err)
-					end
-				elseif path then
-					if write_document(s, function() return avatars.import_image_file(bot_name, path) end) then
+			local d = s.dialog
+			local _, config_err = bots.read_json(d.bot)
+			if not d.picking and not config_err then
+				d.picking, d.err = true, nil
+				avatars.pick_image_macos(function(path, err)
+					if not s.alive or not pane_alive(s.cx.pane) or s.dialog ~= d then return end
+					d.picking = false
+					local _, read_err = bots.read_json(d.bot)
+					d.err = err or read_err
+					if
+						path
+						and not d.err
+						and write_document(s, function() return avatars.import_image_file(d.bot, path) end)
+					then
 						reload_bots(s)
-						s.cx:toast("info", "已更新头像", bot_name)
+						s.cx:toast("info", "已更新头像", d.bot)
 					end
-				end
-				s.cx:render()
-			end)
+					s.cx:render()
+				end)
+			end
 		end
 		cx:render()
 	end,

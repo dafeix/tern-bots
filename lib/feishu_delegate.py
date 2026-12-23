@@ -541,6 +541,21 @@ def thread_key(message):
     return ""
 
 
+def _conversation_key(db, account, message, source):
+    """A DM is one conversation; a group message belongs to its thread or quote chain."""
+    if source == "direct":
+        return ""
+    explicit = thread_key(message)
+    if explicit:
+        return explicit
+    ref = message.get("parent_id") or message.get("reply_to")
+    if ref:
+        row = db.execute("SELECT thread FROM seen WHERE account = ? AND message_id = ?",
+                         (account, ref)).fetchone()
+        return row[0] if row else ref
+    return message["message_id"]
+
+
 def clip(text):
     return text[:TEXT_LIMIT]
 
@@ -604,6 +619,7 @@ def normalize(raw):
                        "sender_type": sender.get("sender_type")},
             "mentions": raw.get("mentions") or [], "parent_id": raw.get("parent_id") or "",
             "root_id": raw.get("root_id") or "", "thread_id": raw.get("thread_id") or "",
+            "reply_to": bridge.nonempty(raw.get("reply_to")),
             "deleted": raw.get("deleted") is True, "raw_text": body.get("content") if kind == "text" else ""}
 
 
@@ -758,7 +774,7 @@ class Run:
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
                 try:
-                    key = self.effective_key(db, m, source)
+                    key = _conversation_key(db, self.account, m, source)
                     current = self.store.settings(db)
                     if (current["ver"] != self.ver or not in_scope(current, chat, source)
                             or current["bound"] != self.account):
@@ -777,21 +793,6 @@ class Run:
                             db.execute("INSERT INTO seen VALUES (?, ?, ?)", (self.account, mid, key))
                 finally:
                     db.execute("COMMIT")
-
-    def effective_key(self, db, m, source):
-        """Direct chats are one conversation. In groups: explicit thread/root, else the quoted message's
-        thread, else the message starts its own thread (so quoted follow-ups find it)."""
-        if source == "direct":
-            return ""
-        explicit = thread_key(m)
-        if explicit:
-            return explicit
-        for ref in (m.get("parent_id"), m.get("reply_to")):
-            if ref:
-                row = db.execute("SELECT thread FROM seen WHERE account = ? AND message_id = ?",
-                                 (self.account, ref)).fetchone()
-                return row[0] if row else ref
-        return m["message_id"]
 
     def qualifies(self, db, m, chat, source, key):
         if source == "direct":
@@ -1105,14 +1106,16 @@ def send(store, request, cli_factory=None, auto=False):
     original = next((m for m in rows if m["message_id"] == row["message_id"]), None)
     if cursor or not original or original["deleted"]:
         raise Failure("原消息已撤回、找不到或之后有大量新消息，已阻止发送。")
-    after = [m for m in rows if m["message_id"] != row["message_id"]
-             and m["created_at"] >= original["created_at"] and not m["deleted"]]
-    for m in after:
-        if (bridge.authored_by(m, me) or row["source"] == "direct"
-                or (row["thread"] and thread_key(m) == row["thread"])
-                or row["message_id"] in (m.get("parent_id"), m.get("root_id"), m.get("reply_to"))):
-            raise Failure("原消息之后已有新消息或你已手动回复，已阻止发送。")
+    mid, source = row["message_id"], row["source"]
     with store.connect() as db:
+        for m in rows:
+            if m["message_id"] == mid or m["created_at"] < original["created_at"] or m["deleted"]:
+                continue
+            if (_conversation_key(db, key, m, source) == row["thread"]
+                    or mid in (m.get("parent_id"), m.get("root_id"), m.get("reply_to"))):
+                if bridge.authored_by(m, me):
+                    raise Failure("你已回复本轮，未发送。")
+                raise Failure("本轮已有新消息，未发送。请刷新后查看最新内容。")
         db.execute("BEGIN IMMEDIATE")
         try:
             current = send_gate(store, db, ver, key, auto)
@@ -1130,10 +1133,12 @@ def send(store, request, cli_factory=None, auto=False):
     # lark-cli +messages-reply documents --idempotency-key (max 50 chars); verified via --help.
     args = ["im", "+messages-reply", "--message-id", row["message_id"], "--text", body,
             "--idempotency-key", digest]
-    if row["threaded"]:  # only when the Feishu message itself carries thread_id/root_id
+    if row["threaded"]:  # only for a real topic thread
         args.append("--reply-in-thread")
     try:
-        cli.call(*args, profile=profile)
+        receipt = cli.call(*args, profile=profile)
+        if not bridge.nonempty(receipt.get("message_id")):
+            raise Failure("飞书未返回发送回执。")
     except Failure as error:
         definite = error.status in ("signed_out", "rejected")
         with store.connect() as db:

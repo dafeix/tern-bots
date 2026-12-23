@@ -380,6 +380,9 @@ local function stamp(ms: any): string
 end
 
 local function status_of(row: any): string
+	if row.send_state == "sent" then return "已发送" end
+	if row.send_state == "unknown" then return "发送结果待确认" end
+	if row.send_state == "sending" then return "正在发送" end
 	if row.state == "pending" then return if row.draft and row.draft ~= "" then "草稿就绪" else "待起草" end
 	if row.state == "auto" then return "自动归档" end
 	return if row.state == "ignored" then "已忽略" else "已处理"

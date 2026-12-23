@@ -1,7 +1,12 @@
 #!/bin/bash
 # Keep Pi account and models, but not global persona or memory hooks.
 set -euo pipefail
-args=(--system-prompt "${TERN_BOT_PROMPT_FILE:?}" --append-system-prompt '' --no-context-files --no-extensions)
+prompt_file=${TERN_BOT_PROMPT_FILE:?}
+if [[ ! -f $prompt_file || ! -r $prompt_file ]]; then
+  printf 'tern-bots: cannot read Pi system prompt: %s\n' "$prompt_file" >&2
+  exit 1
+fi
+args=(--system-prompt "$prompt_file" --append-system-prompt '' --no-context-files --no-extensions)
 if [[ -n ${TERN_BOT_SESSION_DIR-} ]]; then
   args+=(--session-dir "$TERN_BOT_SESSION_DIR")
 fi
@@ -11,7 +16,11 @@ fi
 if [[ ${TERN_BOT_NO_SKILLS-} == 1 ]]; then
   args+=(--no-skills)
 fi
-if [[ -n ${TERN_BOT_SKILL_LIST_FILE-} && -r ${TERN_BOT_SKILL_LIST_FILE-} ]]; then
+if [[ -n ${TERN_BOT_SKILL_LIST_FILE-} ]]; then
+  if [[ ! -f $TERN_BOT_SKILL_LIST_FILE || ! -r $TERN_BOT_SKILL_LIST_FILE ]]; then
+    printf 'tern-bots: cannot read Pi skill list: %s\n' "$TERN_BOT_SKILL_LIST_FILE" >&2
+    exit 1
+  fi
   while IFS= read -r skill_path || [[ -n $skill_path ]]; do
     if [[ -n $skill_path ]]; then
       args+=(--skill "$skill_path")
