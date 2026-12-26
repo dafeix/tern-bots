@@ -55,6 +55,8 @@ export type BotMeta = {
 	last_tidy: string?,
 	agent: string,
 	model: string?,
+	fallback_model: string?,
+	fallback_agent: string,
 	thinking: string?,
 	add_dirs: { string },
 	watch_failures: boolean,
@@ -74,8 +76,8 @@ bots.OMP_READ_ONLY_TOOLS = "read,grep,glob,lsp,web_search,todo,ask,recall,reflec
 bots.RETAIN_MISSION =
 	"只保留这个 Bot 本行可复用的长期经验：有效做法、踩坑及已查明的根因、约定、用户对本行工作的偏好。不要记录项目细节、一次性任务状态、排查过程流水、临时配置、未验证的结论和任何密钥。"
 
-bots.AGENTS = { "omp", "pi", "claude", "codex" }
-bots.AGENT_LABELS = { omp = "OMP", pi = "PI", claude = "Claude", codex = "Codex" } :: { [string]: string }
+bots.AGENTS = { "omp", "pi", "claude", "codex", "agy" }
+bots.AGENT_LABELS = { omp = "OMP", pi = "PI", claude = "Claude", codex = "Codex", agy = "AGY" } :: { [string]: string }
 bots.MAX_DISPATCH_DEPTH = 2
 
 export type Capabilities = { read_only: boolean, mcps: boolean, skills: boolean, add_dirs: boolean }
@@ -86,7 +88,7 @@ function bots.capabilities(agent: string): Capabilities
 		read_only = native_policy,
 		mcps = native_policy,
 		skills = native_policy,
-		add_dirs = agent == "omp" or agent == "claude" or agent == "codex",
+		add_dirs = agent == "omp" or agent == "claude" or agent == "codex" or agent == "agy",
 	}
 end
 
@@ -157,6 +159,7 @@ function bots.load_models(agent: string, cwd: string, done: ({ string }, { [stri
 	local command = if agent == "omp"
 		then "omp models --json"
 		elseif agent == "pi" then "pi --list-models"
+		elseif agent == "agy" then "agy models"
 		else "codex debug models"
 	local opts: tern_types.ProcessOptions = { timeout_ms = 8000 }
 	local started = pcall(
@@ -165,8 +168,20 @@ function bots.load_models(agent: string, cwd: string, done: ({ string }, { [stri
 		opts,
 		function(res: tern_types.ProcessResult)
 			local models: { string } = {}
+			local labels: { [string]: string }? = nil
 			if res.status == 0 then
-				if agent == "pi" then
+				if agent == "agy" then
+					-- `agy models` prints "id<TAB>label" rows after a progress line without a tab.
+					local named: { [string]: string } = {}
+					for line in string.gmatch(res.stdout, "[^\r\n]+") do
+						local id, label = string.match(line, "^%s*(%S+)\t+(.-)%s*$")
+						if id then
+							table.insert(models, id)
+							if label ~= "" then named[id] = label end
+						end
+					end
+					labels = named
+				elseif agent == "pi" then
 					for line in string.gmatch(res.stdout, "[^\r\n]+") do
 						local provider, id = string.match(line, "^%s*(%S+)%s+(%S+)")
 						if provider and id and not (provider == "provider" and id == "model") then
@@ -186,7 +201,7 @@ function bots.load_models(agent: string, cwd: string, done: ({ string }, { [stri
 					end
 				end
 			end
-			done(models)
+			done(models, labels)
 		end
 	)
 	if not started then done({}) end
@@ -866,7 +881,13 @@ function bots.agent_policy_error(json: Config, target: string): string?
 	if mcp ~= "inherit" and bots.mcp_policy(target, mcps) ~= mcp then
 		table.insert(unsupported, if mcp == "disabled" then "禁用全部 MCP" else "MCP 白名单")
 	end
-	if source_caps.skills and bots.read_skill_config(json).mode ~= "inherit" and not caps.skills then
+	-- AGY receives the resolved skill list in its launch prompt, so an allowlist still narrows what it is told about.
+	if
+		source_caps.skills
+		and bots.read_skill_config(json).mode ~= "inherit"
+		and not caps.skills
+		and target ~= "agy"
+	then
 		table.insert(unsupported, "技能加载限制")
 	end
 	if #unsupported == 0 then return nil end
@@ -980,6 +1001,8 @@ local function bot_meta(name: string, json: Config, config_err: string?, catalog
 		last_tidy = if type(json.lastTidy) == "string" and json.lastTidy ~= "" then json.lastTidy else nil,
 		agent = agent,
 		model = if type(json.model) == "string" and json.model ~= "" then json.model else nil,
+		fallback_model = bots.fallback_model(json),
+		fallback_agent = bots.fallback_agent(json),
 		thinking = if type(json.thinking) == "string" and json.thinking ~= "" then json.thinking else nil,
 		add_dirs = add_dirs,
 		watch_failures = json.watchFailures == true,
@@ -1315,6 +1338,59 @@ function bots.delete_session(path: string): boolean
 	return ok and res ~= false
 end
 
+-- The backup model counts only alongside a distinct primary model.
+function bots.fallback_model(json: { [string]: any }): string?
+	local backup = json.fallbackModel
+	if type(backup) ~= "string" or not string.find(backup, "%S") or type(json.model) ~= "string" then return nil end
+	if backup == json.model or not string.find(json.model, "%S") then return nil end
+	return backup
+end
+
+-- Per-Bot memory of the last few one-off Agent/model picks for a new session, newest first.
+local RECENT_LIMIT = 3
+local function recent_key(name: string): string return "launch-recent:" .. name end
+
+function bots.recent_launches(name: string): { { agent: string, model: string? } }
+	local ok, raw = pcall(tern.kv.get, recent_key(name))
+	local out: { { agent: string, model: string? } } = {}
+	if not ok or type(raw) ~= "table" then return out end
+	for _, item in raw do
+		if type(item) == "table" and bots.AGENT_LABELS[item.agent] and #out < RECENT_LIMIT then
+			table.insert(out, { agent = item.agent, model = if type(item.model) == "string" then item.model else nil })
+		end
+	end
+	return out
+end
+
+function bots.remember_launch(name: string, agent: string, model: string?)
+	local list = { { agent = agent, model = model } }
+	for _, item in bots.recent_launches(name) do
+		if #list >= RECENT_LIMIT then break end
+		if item.agent ~= agent or item.model ~= model then table.insert(list, item) end
+	end
+	pcall((tern.kv :: any).set, recent_key(name), tern.json.array(list))
+end
+
+-- The Agent the backup model runs on; the Bot's own Agent unless `fallbackAgent` names another.
+function bots.fallback_agent(json: { [string]: any }): string
+	return if bots.AGENT_LABELS[json.fallbackAgent] then json.fallbackAgent else agent_for(json)
+end
+
+-- The model to launch and the one to fall back to; `use_backup` makes the backup this session's primary.
+-- Only a backup on the same Agent can be a fallback partner: switching Agents needs a new conversation.
+function bots.launch_models(json: { [string]: any }, model_override: string?, use_backup: boolean?): (string?, string?)
+	local primary = if type(json.model) == "string" and json.model ~= "" then json.model else nil
+	local backup = bots.fallback_model(json)
+	local same_agent = bots.fallback_agent(json) == agent_for(json)
+	if use_backup then
+		if not backup then error("未配置备用模型", 0) end
+		return backup, if same_agent then primary else nil
+	end
+	local model = model_override or primary
+	if not backup or not model or not same_agent then return model, nil end
+	return model, if model == backup then primary else backup
+end
+
 local function launch_file(dir: string, suffix: string): string
 	local path = tern.plugin.data .. "/" .. dir
 	tern.fs.mkdir(path)
@@ -1322,6 +1398,34 @@ local function launch_file(dir: string, suffix: string): string
 end
 
 function bots.new_reply_file(): string return launch_file("replies", ".json") end
+
+-- agy's built-in toolset minus `swarm`, which custom agents cannot resolve; an omitted list is read-only.
+local AGY_TOOLS =
+	'["run_command","manage_task","read_file","write_file","edit_file","define_subagent","invoke_subagent","manage_subagents","send_message","search_web","ask_question","update_steps","schedule","run_workflow"]'
+
+-- AGY has no system-prompt flag, so each launch refreshes a hidden global custom agent
+-- carrying the Bot persona; `--agent` selects it for new and resumed conversations alike.
+local function write_agy_agent(name: string, resolved_skills: ResolvedSkills, skill_dir: string?): string
+	local id = "tern-bot-" .. name
+	local dir = HOME .. "/.gemini/config/agents"
+	tern.fs.mkdir(dir)
+	local skills = if resolved_skills.no_skills then resolved_skills.paths else { skill_dir }
+	tern.fs.write(
+		dir .. "/" .. id .. ".md",
+		"---\nname: "
+			.. tern.json.encode(id)
+			.. "\ndescription: "
+			.. tern.json.encode("Tern Bot " .. name)
+			.. "\nmainAgent: true\nsubagent: false\nhidden: true\ntools: "
+			.. AGY_TOOLS
+			.. "\nskills: "
+			.. tern.json.encode(tern.json.array(skills))
+			.. "\n---\n# System Prompt\n"
+			.. prompt_text(name, skill_dir, resolved_skills)
+			.. "\n"
+	)
+	return id
+end
 
 function bots.cleanup_launch_files()
 	-- Allow suspended starts and outstanding replies ample time to finish.
@@ -1347,28 +1451,43 @@ function bots.build_command(
 	tern_session_id: number?,
 	resume_agent: string?,
 	cwd: string?,
-	model_override: string?
-): (string, string?, string)
+	model_override: string?,
+	use_backup: boolean?,
+	agent_override: string?
+): (string, string?, string, string?)
 	local json, config_err = bots.read_json(name)
 	if config_err then error(name .. " 的配置不可用：" .. config_err, 0) end
 	local configured_agent = agent_for(json)
-	local agent = if sid then (resume_agent or "omp") else configured_agent
+	local agent = if sid
+		then (resume_agent or "omp")
+		elseif use_backup then bots.fallback_agent(json)
+		else agent_override or configured_agent
 	if not bots.AGENT_LABELS[agent] then error("未知的历史 Agent：" .. agent, 0) end
 	local policy_err = bots.agent_policy_error(json, agent)
-	if policy_err then error("无法恢复历史会话：" .. policy_err, 0) end
+	if policy_err then error((if sid then "无法恢复历史会话：" else "无法启动：") .. policy_err, 0) end
 	if model_override ~= nil and not string.find(model_override, "%S") then error("单次模型不能为空", 0) end
 	local settings_match = agent == configured_agent
 	local caps = bots.capabilities(agent)
 	local read_only = bots.capabilities(configured_agent).read_only and json.readOnly == true
 	local mcps = bots.read_mcps(json)
 	local mcp = bots.mcp_policy(configured_agent, mcps)
-	local cmd = if agent == "omp" then "omp" else "tern acp " .. agent
+	-- AGY Bots run YOLO; `--typed` passes agy's own flags through Tern's ACP chat.
+	local cmd = if agent == "omp"
+		then "omp"
+		elseif agent == "agy" then "tern acp --typed=agy --dangerously-skip-permissions"
+		else "tern acp " .. agent
 	local resolved_skills = bots.resolve_skills(name, cwd, json)
 	local skill_dir = if resolved_skills.mode == "inherit" then resolved_skills.paths[1] else nil
 	if agent == "pi" and resolved_skills.no_skills then
 		for _, path in resolved_skills.paths do
 			if string.find(path, "[\r\n]") then error("Pi 无法使用含换行的技能路径", 0) end
 		end
+	end
+	local model, other_model = nil, nil
+	if settings_match or use_backup then
+		model, other_model = bots.launch_models(json, model_override, use_backup)
+	else
+		model = model_override
 	end
 	local tracked_sid: string? = nil
 	local prompt_file = if agent == "omp" or agent == "pi" then launch_file("launch-prompts", ".md") else nil
@@ -1380,14 +1499,20 @@ function bots.build_command(
 			then json.hindsightBank
 			else "feige-" .. name
 		local overlay = launch_file("launch-prompts", ".yml")
-		tern.fs.write(
-			overlay,
-			"memory:\n  backend: hindsight\nhindsight:\n  scoping: global\n  bankId: "
-				.. tern.json.encode(bank)
-				.. "\n  retainMission: "
-				.. tern.json.encode(bots.RETAIN_MISSION)
-				.. "\n"
-		)
+		local text = "memory:\n  backend: hindsight\nhindsight:\n  scoping: global\n  bankId: "
+			.. tern.json.encode(bank)
+			.. "\n  retainMission: "
+			.. tern.json.encode(bots.RETAIN_MISSION)
+			.. "\n"
+		if model and other_model then
+			-- Chains run both ways so a session that already fell back can return when its model fails too.
+			text ..= "retry:\n  modelFallback: true\n  fallbackOn: any\n  fallbackChains:\n    " .. tern.json.encode(
+				model
+			) .. ": [" .. tern.json.encode(other_model) .. "]\n    " .. tern.json.encode(other_model) .. ": [" .. tern.json.encode(
+				model
+			) .. "]\n"
+		end
+		tern.fs.write(overlay, text)
 		cmd = "TERN_BOT_HINDSIGHT_CONFIG=" .. bots.shq(overlay) .. " " .. bots.shq(tern.plugin.dir .. "/lib/omp-bot.sh")
 		cmd ..= " --append-system-prompt " .. bots.shq(prompt_file :: string)
 		local sessions = bots.sessions_dir(name, tern_session_id)
@@ -1444,6 +1569,15 @@ function bots.build_command(
 		if prompt and prompt ~= "" then
 			cmd ..= " --prompt " .. bots.shq(prompt)
 		end
+	elseif agent == "agy" then
+		cmd ..= " --agent " .. bots.shq(write_agy_agent(name, resolved_skills, skill_dir))
+		if sid then
+			cmd ..= " --conversation " .. bots.shq(sid)
+			tracked_sid = sid
+		end
+		if prompt and prompt ~= "" then
+			cmd ..= " -i " .. bots.shq(prompt)
+		end
 	else
 		if sid then
 			cmd ..= " --resume " .. bots.shq(sid)
@@ -1454,7 +1588,6 @@ function bots.build_command(
 			cmd ..= " --prompt " .. bots.shq(context .. "\n\n本轮用户消息：\n" .. prompt)
 		end
 	end
-	local model = model_override or (if settings_match and type(json.model) == "string" then json.model else nil)
 	if model and model ~= "" then
 		if agent == "pi" then
 			cmd = "PI_ACP_MODEL=" .. bots.shq(model) .. " " .. cmd
@@ -1482,7 +1615,7 @@ function bots.build_command(
 	if agent == "omp" and prompt and prompt ~= "" then
 		cmd ..= " -- " .. bots.shq(prompt)
 	end
-	return cmd, tracked_sid, agent
+	return cmd, tracked_sid, agent, model
 end
 
 return bots

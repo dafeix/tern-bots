@@ -352,6 +352,7 @@ local function collect_live_bots(
 						entry.keep_file
 					)) and (not entry.deadline or tern.now() < entry.deadline),
 					model = a.model,
+					launched_model = meta and meta.launched_model,
 				})
 			end
 		end
@@ -562,14 +563,83 @@ end
 local snapshot_timer: TimerHandle? = nil
 local window_key: string? = nil
 
+-- Where each pane last sat in a tab, and the session a parked pane left from.
+local pane_home: { [number]: { session: number, tab: number } } = {}
+local parked_home: { [number]: number } = {}
+
+-- Clicking a parked pane's agent notification makes Tern deal it into the current
+-- tab, even from another session. Put such a pane back in the session it was parked
+-- from and show it there; the deck itself only unparks within its own session.
+local function return_strays(cx: WindowCx, panes: { PaneInfo }, tabs: { TabInfo }): boolean
+	local tab_session: { [number]: number } = {}
+	local first_tab: { [number]: number } = {}
+	for _, t in tabs do
+		tab_session[t.id] = t.session
+		if first_tab[t.session] == nil then first_tab[t.session] = t.id end
+	end
+	local recorded: { [string]: number }? = nil
+	local moved = false
+	for _, p in panes do
+		if p.parked then
+			if parked_home[p.pane] == nil then
+				recorded = recorded or parked_sessions()
+				local key = tostring(p.pane)
+				local last = pane_home[p.pane]
+				local home = recorded[key] or (if last then last.session else nil)
+				parked_home[p.pane] = home
+				if home and recorded[key] == nil then
+					recorded[key] = home
+					kv_set(PARKED_SESSIONS_KV, recorded)
+				end
+			end
+		elseif p.tab then
+			local session = tab_session[p.tab]
+			local home = parked_home[p.pane]
+			parked_home[p.pane] = nil
+			if home and session and home ~= session and first_tab[home] then
+				local last = pane_home[p.pane]
+				local target = if last and tab_session[last.tab] == home then last.tab else first_tab[home]
+				if cx.layout:move_to_tab(p.pane, target) then
+					cx.sessions:switch(home)
+					cx.layout:focus(p.pane)
+					session = home
+					moved = true
+				end
+			end
+			if session then
+				local tab = if session == tab_session[p.tab] then p.tab else (cx.session:tab_of(p.pane) or p.tab)
+				pane_home[p.pane] = { session = session, tab = tab }
+			end
+		end
+	end
+	return moved
+end
+
+-- A new-session payload's launch choice: the backup, or a one-off Agent/model picked from the menu.
+local function new_launch(payload: { [string]: any }): { [string]: any }
+	local agent = if type(payload.agent) == "string" and bots.AGENT_LABELS[payload.agent] then payload.agent else nil
+	local model = if type(payload.model) == "string" and string.find(payload.model, "%S") then payload.model else nil
+	return { use_backup = payload.backup == true, agent = agent, model = model }
+end
+
+-- Only one-off picks go into the Bot's recent list; primary and backup already have their own entries.
+local function remember_pick(payload: { [string]: any })
+	local launch = new_launch(payload)
+	if payload.pick == true and launch.agent then bots.remember_launch(payload.bot, launch.agent, launch.model) end
+end
+
 local function sync_live_snapshot(cx: WindowCx, verify: boolean?)
 	if snapshot_timer then
 		snapshot_timer:cancel()
 		snapshot_timer = nil
 	end
-	local window, tsid = cx:window_key(), current_session_id(cx)
+	local window = cx:window_key()
 	window_key = window
 	local panes, tabs, agents = cx.session:panes(), cx.session:tabs(), cx.agents:list()
+	if return_strays(cx, panes, tabs) then
+		panes, tabs = cx.session:panes(), cx.session:tabs()
+	end
+	local tsid = current_session_id(cx)
 	local focused = cx.session:focused()
 	for _, pane in panes do
 		if not pane.parked then dispatch_close[pane.pane] = nil end
@@ -748,7 +818,7 @@ local function start_bot(
 	local target_cwd = if type(cwd_override) == "string" and cwd_override ~= "" then cwd_override else bots.dir(name)
 	local config, err = bots.read_json(name)
 	if err then error(err) end
-	local cmd, sid, agent = bots.build_command(
+	local cmd, sid, agent, launched_model = bots.build_command(
 		name,
 		session_id,
 		prompt,
@@ -756,7 +826,9 @@ local function start_bot(
 		tsid,
 		resume_agent,
 		target_cwd,
-		launch and launch.model
+		launch and launch.model,
+		launch and launch.use_backup,
+		launch and launch.agent
 	)
 	local pane: number? = nil
 	local anchor = split_anchor or anchor_pane(cx)
@@ -795,6 +867,7 @@ local function start_bot(
 		dispatch = background == true,
 		resumed = session_id ~= nil,
 		job_id = launch and launch.job_id,
+		launched_model = launched_model,
 		ancestors = tracker and tracker.ancestors,
 		depth = tracker and tracker.depth,
 		policy = {
@@ -1911,6 +1984,10 @@ end)
 
 tern.on("focus", function(ev: { pane: number, tab: number }, cx: WindowCx)
 	dispatch_close[ev.pane] = nil
+	if parked_home[ev.pane] and return_strays(cx, cx.session:panes(), cx.session:tabs()) then
+		queue_snapshot(cx)
+		return
+	end
 	-- Daemon-created tabs, including a new session's first tab, may not emit tab_created.
 	if tabs_seeded and not known_tabs[ev.tab] and not background_tabs[ev.tab] and not spawning_background_tab then
 		init_tab_sidebar(cx, ev.tab, ev.pane)
@@ -2035,6 +2112,7 @@ end)
 tern.on("pane_closed", function(ev: any, cx: WindowCx)
 	jobs.event(cx, ev.pane, "closed")
 	prev_focus[ev.pane] = nil
+	pane_home[ev.pane], parked_home[ev.pane] = nil, nil
 	forget_pane(ev.pane)
 	local feishu = tracked_feishu_panes()
 	for sid, pane in feishu do
@@ -2136,7 +2214,8 @@ tern.route.link(function(link: any, cx: WindowCx)
 		local ok3, err3 = pcall(function()
 			local cwd = if type(payload.cwd) == "string" and payload.cwd ~= "" then payload.cwd else nil
 			local prompt = if type(payload.prompt) == "string" then payload.prompt else ""
-			start_bot(cx, payload.bot, prompt, cwd)
+			start_bot(cx, payload.bot, prompt, cwd, nil, nil, nil, nil, nil, new_launch(payload))
+			remember_pick(payload)
 		end)
 		if not ok3 then cx:toast("error", "启动失败", tostring(err3)) end
 	elseif payload.op == "quick_ask" and type(payload.bot) == "string" and type(payload.text) == "string" then
@@ -2155,9 +2234,78 @@ tern.route.link(function(link: any, cx: WindowCx)
 		local ok3, err3 = pcall(function()
 			local cwd = focused_cwd(cx)
 			if cwd then bots.add_workspace(payload.bot, cwd) end
-			start_bot(cx, payload.bot, "", cwd)
+			start_bot(cx, payload.bot, "", cwd, nil, nil, nil, nil, nil, new_launch(payload))
+			remember_pick(payload)
 		end)
 		if not ok3 then cx:toast("error", "启动失败", tostring(err3)) end
+	elseif payload.op == "switch_model" and type(payload.pane) == "number" then
+		-- Resume the same conversation on the Bot's other model; the old pane closes only after the new one opens.
+		local ok3, err3 = pcall(function()
+			local e = live_entry(cx, payload.pane)
+			local meta = owner(payload.pane)
+			if not e or not meta or e.pinned or (payload.item and not policy.matches(payload.item, e)) then
+				error("会话已变化或已固定", 0)
+			end
+			local config, err = bots.read_json(e.bot)
+			if err then error(err, 0) end
+			local backup = bots.fallback_model(config)
+			if not backup then error("未配置备用模型", 0) end
+			local agent = meta.policy and meta.policy.agent or config.agent or "omp"
+			local primary_agent = config.agent or "omp"
+			local backup_agent = bots.fallback_agent(config)
+			if backup_agent ~= primary_agent then
+				-- Cross-agent: a new conversation on the other agent, seeded with recent turns; the old pane stays.
+				local to_backup = agent ~= backup_agent
+				local lines: { string } = {
+					"【切换模型继续】原会话（"
+						.. (bots.AGENT_LABELS[agent] or agent)
+						.. "）中断，以下是最近对话摘录，请接着处理未完成的工作：",
+				}
+				local ok_t, turns = pcall(function() return cx.agents:transcript(payload.pane, { last = 6 }) end)
+				if ok_t and type(turns) == "table" then
+					for _, t in turns do
+						local text = if type(t.text) == "string" then t.text else ""
+						local cut = utf8.offset(text, 1501)
+						if cut and cut <= #text then text = string.sub(text, 1, cut - 1) .. "…" end
+						if text ~= "" then table.insert(lines, "[" .. tostring(t.role) .. "] " .. text) end
+					end
+				end
+				if #lines == 1 then
+					table.insert(lines, "（未能读取原会话记录，请先询问飞哥当前进展）")
+				end
+				start_bot(
+					cx,
+					e.bot,
+					table.concat(lines, "\n\n"),
+					e.cwd,
+					nil,
+					nil,
+					nil,
+					nil,
+					nil,
+					{ use_backup = to_backup }
+				)
+				cx:toast(
+					"info",
+					"已切换模型",
+					e.bot
+						.. " → "
+						.. (
+							if to_backup
+								then backup_agent .. " · " .. backup
+								else primary_agent .. " · " .. (config.model or "默认")
+						)
+				)
+				return
+			end
+			if not e.sid then error("没有可恢复的会话记录", 0) end
+			local current = meta.launched_model or config.model
+			local target = if current == backup then config.model else backup
+			start_bot(cx, e.bot, "", e.cwd, e.sid, nil, nil, agent, nil, { model = target })
+			cx.layout:close(payload.pane)
+			cx:toast("info", "已切换模型", e.bot .. " → " .. target)
+		end)
+		if not ok3 then cx:toast("error", "切换模型失败", tostring(err3)) end
 	elseif
 		payload.op == "squad_ask"
 		and type(payload.lead) == "string"

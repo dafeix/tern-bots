@@ -298,7 +298,8 @@ function jobs.launch(
 			keep_pane = task.keep_pane == true,
 			read_only = config.readOnly == true and bots.capabilities(agent).read_only,
 			identity = bots.new_session_id(),
-			fallback_model = task.fallback_model,
+			fallback_model = task.fallback_model
+				or (if bots.fallback_agent(config) == agent then bots.fallback_model(config) else nil),
 			state = "queued",
 			done = false,
 			output_file = file,

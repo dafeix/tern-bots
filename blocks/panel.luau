@@ -24,7 +24,9 @@ local EDIT_SOUL_FIELD = "editsoul"
 local EDIT_MEM_FIELD = "editmem"
 local NEW_TOPIC_FIELD = "newtopic"
 local MODEL_FIELD = "model"
+local FALLBACK_FIELD = "fallback"
 local MODEL_PAGE_SIZE = 6
+local LAUNCH_FIELD = "launchmodel"
 local ADD_DIR_FIELD = "adddir"
 local MCPS_FIELD = "mcps"
 local SKILL_NAME_FIELD = "skillname"
@@ -421,6 +423,13 @@ local function render_bot_tree(
 		if le.state == "working" or le.state == "waiting_input" then
 			option("interrupt-pane", "中断 (Ctrl-C)", "stop")
 		end
+		if le.owned and not le.pinned and m.fallback_model and (le.sid or m.fallback_agent ~= m.agent) then
+			option(
+				"switch-model",
+				if le.launched_model == m.fallback_model then "切回主模型继续" else "切到备用模型继续",
+				"redo"
+			)
+		end
 		if not le.pinned then option("stop-pane", "关闭会话", "x") end
 		table.insert(
 			kids,
@@ -505,17 +514,76 @@ local function render_bot_tree(
 		)
 	end
 
-	table.insert(
-		kids,
-		ui.el("div", { key = "tree-foot", class = "tb-tree-foot" }, {
-			btn("新会话", (if here then "chat-here=" else "chat=") .. m.name, {
-				size = "sm",
-				variant = "ghost",
-				icon = "plus",
-				title = if here then "在 " .. s.focused_cwd .. " 新建会话" else "在 Bot 目录新建会话",
-			}),
-		})
-	)
+	local new_title = if here then "在 " .. s.focused_cwd .. " 新建会话" else "在 Bot 目录新建会话"
+	local new_act = (if here then "chat-here=" else "chat=") .. m.name
+	local function model_tail(model: string?): string
+		if not model then return "默认模型" end
+		return string.match(model, "([^/]+)$") or model
+	end
+	local foot: { any } = {}
+	do
+		local where = if here then "here" else "dir"
+		local picking = s.new_pick and s.new_pick[m.name] == true
+		table.insert(
+			foot,
+			ui.node("row", { key = "new-split", gap = "none" }, {
+				ui.button("新会话 · " .. model_tail(m.model), {
+					size = "sm",
+					variant = "quiet",
+					icon = "plus",
+					title = new_title .. "（主模型 " .. (m.model or "") .. "）",
+					actions = { click = new_act },
+				}),
+				ui.button("", {
+					size = "sm",
+					variant = "quiet",
+					icon = "chev",
+					on = picking,
+					title = "选择主模型、备用模型或其他 Agent 与模型",
+					actions = { click = "toggle-new-pick=" .. m.name },
+				}),
+			})
+		)
+		if picking then
+			table.insert(
+				foot,
+				btn(
+					"主 · " .. bots.AGENT_LABELS[m.agent] .. " · " .. model_tail(m.model),
+					"chat-pick=" .. m.name .. "\tmain\t" .. where,
+					{ key = "pick-main", size = "sm", variant = "ghost", icon = "terminal" }
+				)
+			)
+			if m.fallback_model then
+				table.insert(
+					foot,
+					btn(
+						"备 · " .. bots.AGENT_LABELS[m.fallback_agent] .. " · " .. model_tail(m.fallback_model),
+						"chat-pick=" .. m.name .. "\tbackup\t" .. where,
+						{ key = "pick-backup", size = "sm", variant = "ghost", icon = "redo" }
+					)
+				)
+			end
+			for idx, item in bots.recent_launches(m.name) do
+				table.insert(
+					foot,
+					btn(
+						"近 · " .. bots.AGENT_LABELS[item.agent] .. " · " .. model_tail(item.model),
+						"chat-recent=" .. m.name .. "\t" .. tostring(idx) .. "\t" .. where,
+						{ key = "pick-recent-" .. tostring(idx), size = "sm", variant = "ghost", icon = "clock" }
+					)
+				)
+			end
+			table.insert(
+				foot,
+				btn(
+					"其他 Agent 与模型…",
+					"open-launch=" .. m.name .. "\t" .. where,
+					{ key = "pick-other", size = "sm", variant = "ghost", icon = "sliders" }
+				)
+			)
+		end
+	end
+	table.insert(kids, ui.el("div", { key = "tree-foot", class = "tb-tree-foot" }, foot))
 
 	return ui.el("div", { key = "tree:" .. m.name, class = "tb-tree" }, kids)
 end
@@ -814,6 +882,17 @@ local function bot_actions(m: bots.BotMeta, live_entry: any?): { any }
 	end
 	table.insert(items, { id = "chat-here=" .. m.name, label = "分屏对话（当前目录）", icon = "folder" })
 	table.insert(items, { id = "chat=" .. m.name, label = "在 Bot 目录对话", icon = "terminal" })
+	if m.fallback_model then
+		table.insert(items, {
+			id = "chat-backup=" .. m.name,
+			label = "用备用模型新建会话（"
+				.. bots.AGENT_LABELS[m.fallback_agent]
+				.. " · "
+				.. m.fallback_model
+				.. "）",
+			icon = "plus",
+		})
+	end
 	table.insert(items, { id = "avatar=" .. m.name, label = "设置头像…", icon = "user" })
 	table.insert(items, { id = "soul=" .. m.name, label = "编辑人设…", icon = "pen" })
 	table.insert(items, { id = "mem=" .. m.name, label = "记忆库 & 整理…", icon = "doc" })
@@ -1039,6 +1118,8 @@ local function has_unsaved_changes(d: any): boolean
 		local original = d.original
 		return d.agent ~= original.agent
 			or d.model.text ~= (original.model or "")
+			or d.fallback.text ~= (d.original_json.fallbackModel or "")
+			or d.fallback_agent ~= bots.fallback_agent(d.original_json)
 			or d.thinking ~= (original.thinking or "")
 			or d.watch_failures ~= original.watch_failures
 			or d.auto_tidy ~= original.auto_tidy
@@ -1219,9 +1300,9 @@ local function create_memory_topic(s: any)
 	end)
 end
 
-local function load_settings_models(s: any, d: any)
-	if d.config_error or d.catalogs[d.agent] ~= nil then return end
-	local agent = d.agent
+local function load_settings_models(s: any, d: any, which: string?)
+	local agent = which or d.agent
+	if d.config_error or d.catalogs[agent] ~= nil then return end
 	d.catalogs[agent] = false
 	bots.load_models(agent, bots.dir(d.bot), function(models, labels)
 		d.model_labels[agent] = labels
@@ -1234,7 +1315,7 @@ local function load_settings_models(s: any, d: any)
 			end
 		end
 		d.catalogs[agent] = unique
-		if s.alive and s.dialog == d and d.agent == agent then s.cx:render() end
+		if s.alive and s.dialog == d then s.cx:render() end
 	end)
 end
 
@@ -1266,6 +1347,9 @@ local function open_settings_dialog(s: any, bot_name: string)
 		model_labels = {},
 		drafts = {},
 		model = tf.new(meta.model or ""),
+		fallback = tf.new(if type(json.fallbackModel) == "string" then json.fallbackModel else ""),
+		fallback_agent = bots.fallback_agent(json),
+		model_slot = "model",
 		model_page = 1,
 		filter_models = false,
 		thinking = meta.thinking or "",
@@ -1291,9 +1375,55 @@ local function open_settings_dialog(s: any, bot_name: string)
 	load_settings_models(s, s.dialog)
 end
 
+-- One-off Agent/model pick for a new session; bot.json stays untouched.
+local function open_launch_dialog(s: any, bot_name: string, where: string)
+	local json, config_error = bots.read_json(bot_name)
+	if config_error then
+		s.cx:toast("error", "无法读取配置", config_error)
+		return
+	end
+	local meta = bots.get_meta(bot_name, nil, json)
+	local blocked: { [string]: string } = {}
+	for _, agent in bots.AGENTS do
+		local perr = bots.agent_policy_error(json, agent)
+		if perr then blocked[agent] = perr end
+	end
+	s.dialog = {
+		kind = "launch",
+		bot = bot_name,
+		where = where,
+		agent = meta.agent,
+		blocked = blocked,
+		catalogs = {},
+		model_labels = {},
+		model = tf.new(meta.model or ""),
+		model_page = 1,
+		filter_models = false,
+		err = nil,
+	}
+	set_focus(s, LAUNCH_FIELD)
+	load_settings_models(s, s.dialog)
+end
+
 local function close_dialog(s: any)
 	s.dialog = nil
 	set_focus(s, nil)
+end
+
+local function submit_launch_dialog(s: any)
+	local d = s.dialog
+	if not d or d.kind ~= "launch" then return end
+	local model = string.gsub(d.model.text, "^%s*(.-)%s*$", "%1")
+	local payload = {
+		op = if d.where == "here" then "chat_here" else "chat",
+		bot = d.bot,
+		agent = d.agent,
+		model = if model ~= "" then model else nil,
+		pick = true,
+	}
+	s.sel = d.bot
+	close_dialog(s)
+	dispatch_window(s, payload, s.window)
 end
 
 local function request_close_dialog(s: any, after_close: (() -> ())?)
@@ -1422,6 +1552,32 @@ local function submit_settings_dialog(s: any)
 		)
 	end
 	if d.model.text ~= (original.model or "") then patch.model = if model ~= "" then model else tern.json.null end
+	local fallback = string.gsub(d.fallback.text, "^%s*(.-)%s*$", "%1")
+	local cross = d.fallback_agent ~= d.agent
+	if fallback ~= "" and fallback == model and not cross then
+		d.err = "备用模型不能与默认模型相同。"
+		return
+	end
+	if fallback ~= "" and cross then
+		local perr = bots.agent_policy_error(
+			{ agent = d.agent, readOnly = d.read_only, mcps = json.mcps, skills = json.skills },
+			d.fallback_agent
+		)
+		if perr then
+			d.err = "备用 " .. perr
+			return
+		end
+	end
+	local stored_agent = if bots.AGENT_LABELS[json.fallbackAgent] then json.fallbackAgent else nil
+	local next_agent = if cross and fallback ~= "" then d.fallback_agent else nil
+	if next_agent ~= stored_agent then patch.fallbackAgent = next_agent or tern.json.null end
+	if fallback ~= "" and model == "" then
+		d.err = "配置备用模型前请先填写默认模型。"
+		return
+	end
+	if d.fallback.text ~= (json.fallbackModel or "") then
+		patch.fallbackModel = if fallback ~= "" then fallback else tern.json.null
+	end
 	if d.agent == "omp" and d.thinking ~= (original.thinking or "") then
 		patch.thinking = if d.thinking ~= "" then d.thinking else tern.json.null
 	end
@@ -1500,6 +1656,12 @@ local function submit_settings_dialog(s: any)
 		if caps.read_only and d.read_only then table.insert(changes, "新 Agent 将使用只读工具限制") end
 		if caps.add_dirs and #d.add_dirs > 0 then
 			table.insert(changes, "新 Agent 将使用额外工作区 " .. table.concat(d.add_dirs, "、"))
+		end
+		if d.agent == "agy" and bots.read_skill_config(projected).mode ~= "inherit" then
+			table.insert(
+				changes,
+				"AGY 以 YOLO 启动，技能限制仅作为首条消息里的技能清单，不是硬限制"
+			)
 		end
 		local projected_mcps = bots.read_mcps(projected)
 		local mode = bots.mcp_policy(d.agent, projected_mcps)
@@ -2763,6 +2925,116 @@ local function build_layer(s: any): any?
 				btn("", "dlg-close", { key = "end", variant = "ghost", size = "sm", icon = "x", title = "关闭" }),
 			}),
 		})
+	elseif d.kind == "launch" then
+		local agent_chips: { any } = {}
+		for _, agent in bots.AGENTS do
+			local blocked = d.blocked[agent]
+			table.insert(
+				agent_chips,
+				ui.el("button", {
+					key = "la:" .. agent,
+					class = "tb-tpl-chip" .. (if d.agent == agent then " on" else ""),
+					title = blocked,
+					actions = if blocked then nil else { click = "launch-agent=" .. agent },
+				}, { ui.el("span", { text = bots.AGENT_LABELS[agent] .. (if blocked then "（受限）" else "") }) })
+			)
+		end
+		local catalog = d.catalogs[d.agent]
+		local labels = d.model_labels[d.agent]
+		local model_chips: { any } = { btn("Agent 默认", "launch-model=", { size = "sm" }) }
+		local query = if d.filter_models then string.lower(string.gsub(d.model.text, "^%s*(.-)%s*$", "%1")) else ""
+		local first = (d.model_page - 1) * MODEL_PAGE_SIZE + 1
+		local last = first + MODEL_PAGE_SIZE - 1
+		local matches = 0
+		if catalog then
+			for _, mc in catalog do
+				local label = if labels then labels[mc] or mc else mc
+				if
+					query == ""
+					or string.find(string.lower(mc), query, 1, true)
+					or (label ~= mc and string.find(string.lower(label), query, 1, true))
+				then
+					matches += 1
+					if matches >= first and matches <= last then
+						table.insert(
+							model_chips,
+							ui.el("button", {
+								key = "lm:" .. mc,
+								class = "tb-tpl-chip" .. (if d.model.text == mc then " on" else ""),
+								actions = { click = "launch-model=" .. mc },
+							}, { ui.el("span", { text = label }) })
+						)
+					end
+				end
+			end
+		end
+		local pages = math.max(1, math.ceil(matches / MODEL_PAGE_SIZE))
+		local body: { any } = {}
+		if d.err then table.insert(body, ui.el("div", { class = "tb-err", text = d.err })) end
+		table.insert(
+			body,
+			ui.el("div", { key = "lf", class = "tb-field" }, {
+				ui.el(
+					"span",
+					{ class = "tb-label", text = "Agent（只对这次新会话生效，不改主备配置）" }
+				),
+				ui.el("div", { class = "tb-mem-tabs" }, agent_chips),
+				ui.el("span", { class = "tb-label", text = "模型（输入可筛选，留空用 Agent 默认）" }),
+				ui.node("input", {
+					key = LAUNCH_FIELD,
+					text = d.model.text,
+					cursor = tf.utf16(d.model),
+					placeholder = "搜索或直接输入模型 ID",
+				}),
+				ui.el("div", { class = "tb-mem-tabs" }, model_chips),
+				if not catalog
+					then ui.el("span", { class = "tb-label", text = "正在读取模型列表…" })
+					elseif #catalog == 0 then ui.el(
+						"span",
+						{ class = "tb-label", text = "无法列出模型，可手动输入" }
+					)
+					elseif matches == 0 then ui.el(
+						"span",
+						{ class = "tb-label", text = "无匹配模型，可直接用输入的 ID" }
+					)
+					else ui.el("div", { class = "tb-mem-tabs" }, {
+						btn(
+							"上一页",
+							if d.model_page > 1 then "model-prev" else nil,
+							{ size = "sm", disabled = d.model_page == 1 }
+						),
+						ui.el("span", {
+							class = "tb-label",
+							text = string.format("%d 个模型 · %d/%d 页", matches, d.model_page, pages),
+						}),
+						btn(
+							"下一页",
+							if d.model_page < pages then "model-next" else nil,
+							{ size = "sm", disabled = d.model_page >= pages }
+						),
+					}),
+			})
+		)
+		local foot = ui.el("div", { key = "foot", class = "tb-foot" }, {
+			ui.el("div", { class = "tb-grow" }),
+			btn("取消", "dlg-close"),
+			btn("新建会话", "launch-go", { variant = "primary", icon = "plus" }),
+		})
+		return ui.col({
+			ui.node("overlay", {
+				key = "dlg",
+				head = "新建会话 · " .. d.bot,
+				icon = "plus",
+				size = "md",
+				modal = true,
+				["end"] = "layer.dlg.end",
+				foot = "layer.dlg.foot",
+			}, {
+				ui.node("scroll", { key = "form" }, body),
+				foot,
+				btn("", "dlg-close", { key = "end", variant = "ghost", size = "sm", icon = "x", title = "关闭" }),
+			}),
+		})
 	elseif d.kind == "settings" then
 		local caps = bots.capabilities(d.agent)
 		local mcp_notice: string? = nil
@@ -2786,10 +3058,25 @@ local function build_layer(s: any): any?
 				}, { ui.el("span", { text = bots.AGENT_LABELS[agent] }) })
 			)
 		end
-		local catalog = d.catalogs[d.agent]
-		local labels = d.model_labels[d.agent]
-		local model_chips: { any } = { btn("Agent 默认", "set-model=", { size = "sm" }) }
-		local query = if d.filter_models then string.lower(string.gsub(d.model.text, "^%s*(.-)%s*$", "%1")) else ""
+		local catalog_agent = if d.model_slot == "fallback" then d.fallback_agent else d.agent
+		local catalog = d.catalogs[catalog_agent]
+		local labels = d.model_labels[catalog_agent]
+		local slot = if d.model_slot == "fallback" then d.fallback else d.model
+		local fb_agent_chips: { any } = {}
+		for _, agent in bots.AGENTS do
+			table.insert(
+				fb_agent_chips,
+				ui.el("button", {
+					key = "fba:" .. agent,
+					class = "tb-tpl-chip" .. (if d.fallback_agent == agent then " on" else ""),
+					actions = { click = "set-fb-agent=" .. agent },
+				}, { ui.el("span", { text = bots.AGENT_LABELS[agent] }) })
+			)
+		end
+		local model_chips: { any } = {
+			btn(if d.model_slot == "fallback" then "不配备用" else "Agent 默认", "set-model=", { size = "sm" }),
+		}
+		local query = if d.filter_models then string.lower(string.gsub(slot.text, "^%s*(.-)%s*$", "%1")) else ""
 		local first = (d.model_page - 1) * MODEL_PAGE_SIZE + 1
 		local last = first + MODEL_PAGE_SIZE - 1
 		local matches = 0
@@ -2807,7 +3094,7 @@ local function build_layer(s: any): any?
 							model_chips,
 							ui.el("button", {
 								key = "mc:" .. mc,
-								class = "tb-tpl-chip" .. (if d.model.text == mc then " on" else ""),
+								class = "tb-tpl-chip" .. (if slot.text == mc then " on" else ""),
 								actions = { click = "set-model=" .. mc },
 							}, { ui.el("span", { text = label }) })
 						)
@@ -2914,6 +3201,29 @@ local function build_layer(s: any): any?
 					text = d.model.text,
 					cursor = tf.utf16(d.model),
 					placeholder = "搜索或直接输入模型 ID",
+				}),
+				ui.el("span", {
+					class = "tb-label",
+					text = if d.fallback_agent ~= d.agent
+						then "备用模型（跨 Agent：在会话菜单手动切换，新会话带上最近对话摘录）"
+						elseif d.agent == "omp" then "备用模型（会话中出错自动切换，主备互切）"
+						else "备用模型（会话出错时在会话菜单手动切换）",
+				}),
+				ui.node("input", {
+					key = FALLBACK_FIELD,
+					text = d.fallback.text,
+					cursor = tf.utf16(d.fallback),
+					placeholder = "留空不配备用；点此后下方列表选择备用模型",
+				}),
+				if d.model_slot == "fallback"
+					then ui.el("span", { class = "tb-label", text = "备用模型所用 Agent" })
+					else nil,
+				if d.model_slot == "fallback" then ui.el("div", { class = "tb-mem-tabs" }, fb_agent_chips) else nil,
+				ui.el("span", {
+					class = "tb-label",
+					text = if d.model_slot == "fallback"
+						then "下方列表正在选择：备用模型（" .. bots.AGENT_LABELS[d.fallback_agent] .. "）"
+						else "下方列表正在选择：默认模型",
 				}),
 				ui.el("div", { class = "tb-mem-tabs" }, model_chips),
 				if not catalog
@@ -3683,6 +3993,8 @@ local panel: BlockDef<any> = {
 				target = "layer.dlg.newtop.newtopic"
 			elseif req == MODEL_FIELD then
 				target = "layer.dlg.form.mf.model"
+			elseif req == FALLBACK_FIELD then
+				target = "layer.dlg.form.mf.fallback"
 			elseif req == ADD_DIR_FIELD then
 				target = "layer.dlg.form.df.adrow.adddir"
 			elseif req == MCPS_FIELD then
@@ -3730,6 +4042,19 @@ local panel: BlockDef<any> = {
 			elseif d.kind == "feishu-profile" then
 				local field = d.fields[s.focus]
 				return if field then tf.key(field, k, false) else true
+			elseif d.kind == "launch" then
+				if s.focus ~= LAUNCH_FIELD then return true end
+				if k.name == "enter" then
+					submit_launch_dialog(s)
+					return true
+				end
+				local before = d.model.text
+				local handled = tf.key(d.model, k, false)
+				if d.model.text ~= before then
+					d.model_page = 1
+					d.filter_models = true
+				end
+				return handled
 			elseif d.kind == "new" then
 				if s.focus == NEW_NAME_FIELD then
 					if k.name == "enter" or k.name == "tab" then
@@ -3793,14 +4118,15 @@ local panel: BlockDef<any> = {
 				end
 				return true
 			elseif d.kind == "settings" then
-				if s.focus == MODEL_FIELD then
+				if s.focus == MODEL_FIELD or s.focus == FALLBACK_FIELD then
 					if k.name == "enter" and (k.meta or k.ctrl) then
 						submit_settings_dialog(s)
 						return true
 					end
-					local before = d.model.text
-					local handled = tf.key(d.model, k, false)
-					if d.model.text ~= before then
+					local field = if s.focus == FALLBACK_FIELD then d.fallback else d.model
+					local before = field.text
+					local handled = tf.key(field, k, false)
+					if field.text ~= before then
 						d.model_page = 1
 						d.filter_models = true
 					end
@@ -3994,6 +4320,15 @@ local panel: BlockDef<any> = {
 				s.focus = NEW_TOPIC_FIELD
 			elseif is_field(ev.id, MODEL_FIELD) then
 				s.focus = MODEL_FIELD
+				if s.dialog and s.dialog.kind == "settings" then s.dialog.model_slot = "model" end
+			elseif is_field(ev.id, FALLBACK_FIELD) then
+				s.focus = FALLBACK_FIELD
+				if s.dialog and s.dialog.kind == "settings" then
+					s.dialog.model_slot = "fallback"
+					load_settings_models(s, s.dialog, s.dialog.fallback_agent)
+				end
+			elseif is_field(ev.id, LAUNCH_FIELD) then
+				s.focus = LAUNCH_FIELD
 			elseif is_field(ev.id, ADD_DIR_FIELD) then
 				s.focus = ADD_DIR_FIELD
 			elseif is_field(ev.id, SKILL_NAME_FIELD) then
@@ -4048,8 +4383,16 @@ local panel: BlockDef<any> = {
 			elseif s.dialog and s.dialog.kind == "skills" and is_field(ev.id, SKILL_BODY_FIELD) then
 				target_field = s.dialog.body
 				multiline = true
-			elseif s.dialog and s.dialog.kind == "settings" and is_field(ev.id, MODEL_FIELD) then
+			elseif
+				s.dialog
+				and (
+					(s.dialog.kind == "settings" and is_field(ev.id, MODEL_FIELD))
+					or (s.dialog.kind == "launch" and is_field(ev.id, LAUNCH_FIELD))
+				)
+			then
 				target_field = s.dialog.model
+			elseif s.dialog and s.dialog.kind == "settings" and is_field(ev.id, FALLBACK_FIELD) then
+				target_field = s.dialog.fallback
 			elseif s.dialog and s.dialog.kind == "settings" and is_field(ev.id, ADD_DIR_FIELD) then
 				target_field = s.dialog.new_dir
 			elseif s.dialog and s.dialog.kind == "settings" and is_field(ev.id, MCPS_FIELD) then
@@ -4060,7 +4403,7 @@ local panel: BlockDef<any> = {
 				local to_u = tonumber(ev.to) or from_u
 				local cur_u = tonumber(ev.cursor)
 				tf.apply_edit(target_field, from_u, to_u, ev.text, cur_u, multiline)
-				if s.dialog and target_field == s.dialog.model then
+				if s.dialog and (target_field == s.dialog.model or target_field == s.dialog.fallback) then
 					s.dialog.model_page = 1
 					s.dialog.filter_models = true
 				elseif s.dialog and s.dialog.kind == "feishu-add" then
@@ -4208,6 +4551,61 @@ local panel: BlockDef<any> = {
 		elseif act == "chat-here" and val then
 			s.sel = val
 			dispatch_window(s, { op = "chat_here", bot = val }, ev.window)
+		elseif act == "toggle-new-pick" and val then
+			s.new_pick = s.new_pick or {}
+			s.new_pick[val] = not s.new_pick[val] or nil
+		elseif act == "chat-pick" and val then
+			local bot_name, which, where = string.match(val, "^([^\t]+)\t([^\t]+)\t(.+)$")
+			if bot_name then
+				s.sel = bot_name
+				if s.new_pick then s.new_pick[bot_name] = nil end
+				dispatch_window(
+					s,
+					{ op = if where == "here" then "chat_here" else "chat", bot = bot_name, backup = which == "backup" },
+					ev.window
+				)
+			end
+		elseif act == "chat-recent" and val then
+			local bot_name, idx, where = string.match(val, "^([^\t]+)\t(%d+)\t(.+)$")
+			local item = bot_name and bots.recent_launches(bot_name)[tonumber(idx) :: number]
+			if bot_name and item then
+				s.sel = bot_name
+				if s.new_pick then s.new_pick[bot_name] = nil end
+				dispatch_window(s, {
+					op = if where == "here" then "chat_here" else "chat",
+					bot = bot_name,
+					agent = item.agent,
+					model = item.model,
+					pick = true,
+				}, ev.window)
+			end
+		elseif act == "open-launch" and val then
+			local bot_name, where = string.match(val, "^([^\t]+)\t(.+)$")
+			if bot_name then
+				if s.new_pick then s.new_pick[bot_name] = nil end
+				open_launch_dialog(s, bot_name, where)
+			end
+		elseif act == "launch-agent" and val and s.dialog and s.dialog.kind == "launch" then
+			local d = s.dialog
+			if bots.AGENT_LABELS[val] and not d.blocked[val] and d.agent ~= val then
+				d.agent = val
+				tf.set(d.model, "")
+				d.model_page = 1
+				d.filter_models = false
+				load_settings_models(s, d)
+			end
+		elseif act == "launch-model" and s.dialog and s.dialog.kind == "launch" then
+			tf.set(s.dialog.model, val or "")
+			s.dialog.filter_models = false
+		elseif act == "launch-go" and s.dialog and s.dialog.kind == "launch" then
+			submit_launch_dialog(s)
+		elseif act == "chat-backup" and val then
+			s.sel = val
+			dispatch_window(
+				s,
+				{ op = if s.focused_cwd then "chat_here" else "chat", bot = val, backup = true },
+				ev.window
+			)
 		elseif act == "resume-session" and val then
 			local bot_name, sid = string.match(val, "^([^\t]+)\t(.+)$")
 			bot_name = bot_name or s.sel
@@ -4270,6 +4668,20 @@ local panel: BlockDef<any> = {
 		elseif act == "focus-pane" and val then
 			local p = tonumber(val)
 			if p then dispatch_window(s, { op = "focus_pane", pane = p }, ev.window) end
+		elseif act == "switch-model" and val then
+			local p = tonumber(val)
+			local entry = team_entry(s, p)
+			if p and entry then
+				confirm_action(
+					s,
+					"切换模型继续？",
+					"同一 Agent：用另一个模型恢复同一会话，并关闭当前分块 #"
+						.. tostring(p)
+						.. "，正在执行的工作会被停止。跨 Agent：新开会话并带上最近对话摘录，原分块保留。",
+					"切换",
+					function() dispatch_window(s, { op = "switch_model", pane = p, item = entry }, ev.window) end
+				)
+			end
 		elseif act == "toggle-nav-tab" and val then
 			local tid = tonumber(val)
 			if tid then s.nav_collapsed[tid] = not s.nav_collapsed[tid] end
@@ -4431,10 +4843,13 @@ local panel: BlockDef<any> = {
 		elseif act == "set-agent" and val and bots.AGENT_LABELS[val] and s.dialog and s.dialog.kind == "settings" then
 			local d = s.dialog
 			if val ~= d.agent then
-				d.drafts[d.agent] = { model = d.model, thinking = d.thinking }
+				d.drafts[d.agent] = { model = d.model, fallback = d.fallback, thinking = d.thinking }
 				local draft = d.drafts[val]
+				if d.fallback_agent == d.agent then d.fallback_agent = val end
 				d.agent = val
 				d.model = if draft then draft.model else tf.new("")
+				d.fallback = if draft then draft.fallback else tf.new("")
+				d.model_slot = "model"
 				d.model_page = 1
 				d.filter_models = false
 				d.thinking = if draft then draft.thinking else d.original.thinking or ""
@@ -4442,13 +4857,29 @@ local panel: BlockDef<any> = {
 				set_focus(s, MODEL_FIELD)
 				load_settings_models(s, d)
 			end
+		elseif
+			act == "set-fb-agent"
+			and val
+			and bots.AGENT_LABELS[val]
+			and s.dialog
+			and s.dialog.kind == "settings"
+		then
+			local d = s.dialog
+			if val ~= d.fallback_agent then
+				d.fallback_agent = val
+				tf.set(d.fallback, "")
+				d.model_slot = "fallback"
+				d.model_page = 1
+				d.filter_models = false
+				load_settings_models(s, d, val)
+			end
 		elseif act == "set-model" and s.dialog and s.dialog.kind == "settings" then
-			tf.set(s.dialog.model, val or "")
+			tf.set(if s.dialog.model_slot == "fallback" then s.dialog.fallback else s.dialog.model, val or "")
 			if s.dialog.filter_models then s.dialog.model_page = 1 end
 			s.dialog.filter_models = false
-		elseif act == "model-prev" and s.dialog and s.dialog.kind == "settings" then
+		elseif act == "model-prev" and s.dialog and (s.dialog.kind == "settings" or s.dialog.kind == "launch") then
 			s.dialog.model_page = math.max(1, s.dialog.model_page - 1)
-		elseif act == "model-next" and s.dialog and s.dialog.kind == "settings" then
+		elseif act == "model-next" and s.dialog and (s.dialog.kind == "settings" or s.dialog.kind == "launch") then
 			s.dialog.model_page += 1
 		elseif act == "set-thinking" and s.dialog and s.dialog.kind == "settings" then
 			s.dialog.thinking = val or ""

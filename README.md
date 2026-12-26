@@ -4,7 +4,7 @@ Tern sidebar and manager for local persona Bots in `~/bots/<name>/` and Feishu a
 
 ## Features
 - Left sidebar block (`blocks/panel.luau`) with bot status, live panes, session history, avatar customization, SOUL/MEMORY editing, and multi-bot broadcast.
-- Supports `omp`, `pi`, `claude`, and `codex` agents via `lib/bots.luau`.
+- Supports `omp`, `pi`, `claude`, `codex`, and `agy` (Antigravity) agents via `lib/bots.luau`.
 - CLI dispatch bridge (`botctl.sh list` / `botctl.sh dispatch`) and Carly exports (`list_bots`, `ask_bot`, `broadcast_bots`, `tidy_auto_bots`).
 
 ## 本地团队与任务
@@ -12,7 +12,7 @@ Tern sidebar and manager for local persona Bots in `~/bots/<name>/` and Feishu a
 - 快捷提问、带队、群发和 Carly 仅复用同项目、同窗口会话下可确认归属的空闲分块。发送失败保留输入；回执超时先核对原会话。会话菜单可固定、停靠或恢复。批量中断、清理成功的后台派单、保留所选 Bot 关闭其他空闲 Bot 应先核对名单；历史分块归属不明时跳过。
 - 「任务」读取 `~/bots/.jobs`，按完整项目路径、派单人、Bot、时间、状态筛选。默认只显示未归档项，已完成超过 30 天隐藏，归档设置填 0 关闭；不删除记录或交付物。可查看回复、交付物及项目当前 Git Diff（不是任务独占差异）。原窗口可跳转、中断；OMP/Pi 有本地历史时可恢复。仅明确失败且可重试的项可确认后输入新指令，生成关联的新 ID。失联和超时先核对分块，不自动重派。
 - 「归档已完成」处理当前筛选结果的所有页，仅归档成功、失败的任务。已结束但结果不明的超时、失联记录可手动选择。点「多选」逐条勾选或「跨页全选」，再确认「归档所选」。切换筛选条件会清空勾选。恢复时选「记录 → 已归档 → 多选 → 取消归档」。手动选择优先于自动归档，恢复的记录会保持可见，直至再次手动归档；不关闭分块，不改写派单记录和交付物。
-- 「设置」按 Agent 显示能力和派单名单。OMP/Pi 的只读是工具限制，不是系统沙箱。Claude/Codex 不提供相同限制。Pi 的 MCP 空列表表示全禁用，区别于继承。手动刷新诊断只读本地 Hindsight 健康端点和 OMP 默认库的积压统计，不使用凭据，不探测自定义库或付费服务。库可读不代表当前会话已连接。
+- 「设置」按 Agent 显示能力和派单名单。OMP/Pi 的只读是工具限制，不是系统沙箱。Claude/Codex/AGY 不提供相同限制。AGY Bot 固定以 `--dangerously-skip-permissions`（YOLO）启动，模型列表来自 `agy models`，每次启动把人设、MEMORY 和技能写成隐藏自定义 Agent `~/.gemini/config/agents/tern-bot-<名字>.md` 并用 `--agent` 选中（空白新会话和恢复会话也生效），开启只读的 Bot 不能切到 AGY。设置里可配备用模型（`bot.json` 的 `fallbackModel`，须与默认模型不同）：OMP 会话出错时自动在主备之间互切；其他 Agent 在会话菜单「切到备用模型继续」，用另一个模型恢复同一会话并关闭原分块。备用模型也可以用另一个 Agent（`fallbackAgent`，例如 OMP 主、AGY 备）：这时不自动切换，会话菜单的切换会新开另一 Agent 的会话，首条消息带原会话最近 6 轮摘录，原分块保留。Bot 树的「新会话」是分体按钮，▾ 可选主模型、备用模型、该 Bot 最近用过的 3 个 Agent/模型，或「其他 Agent 与模型…」弹窗任选 Agent 和模型；单次选择不改 `bot.json`，只读等限制照常校验。Bot 菜单「用备用模型新建会话」让备用模型成为该会话的主模型，出错时切回原默认模型。Pi 的 MCP 空列表表示全禁用，区别于继承。手动刷新诊断只读本地 Hindsight 健康端点和 OMP 默认库的积压统计，不使用凭据，不探测自定义库或付费服务。库可读不代表当前会话已连接。
 
 ```sh
 bash botctl.sh dispatch --async <<'JSON'
@@ -22,7 +22,7 @@ bash botctl.sh status <job_id>
 bash botctl.sh wait <job_id> 600
 ```
 
-任务项可选 `model` 仅本次使用；异步的 `fallback_model` 只在手动重试时可选，不改默认值。`status` 返回 0 表示读到记录；`wait` 返回 0 全成功、3 已结束但含非成功项、124 本次等待超时，1 表示记录不存在或不可读。异步不填 `timeout` 不设执行截止时间，显式指定为 10–3600 秒；等待超时不终止任务。成功且结果保存后才尝试关闭停靠的后台分块；`keep_pane`、手动恢复、固定、待确认或无法核实结果时保留。不要在任务或回复中提供密钥。
+任务项可选 `model` 仅本次使用；异步的 `fallback_model` 只在手动重试时可选，不改默认值，不填时取 Bot 的备用模型。`status` 返回 0 表示读到记录；`wait` 返回 0 全成功、3 已结束但含非成功项、124 本次等待超时，1 表示记录不存在或不可读。异步不填 `timeout` 不设执行截止时间，显式指定为 10–3600 秒；等待超时不终止任务。成功且结果保存后才尝试关闭停靠的后台分块；`keep_pane`、手动恢复、固定、待确认或无法核实结果时保留。不要在任务或回复中提供密钥。
 
 ## Development & Checks
 Requires `luau`, `lune`, `stylua`, `selene`, `shellcheck`, and Python 3.10+:

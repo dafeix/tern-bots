@@ -6,7 +6,7 @@ local tern: tern_types.Api = tern
 
 local runtime = {}
 local UNKNOWN = "未知"
-local agents: { [string]: string } = { omp = "OMP", pi = "Pi", claude = "Claude", codex = "Codex" }
+local agents: { [string]: string } = { omp = "OMP", pi = "Pi", claude = "Claude", codex = "Codex", agy = "AGY" }
 local providers: { [string]: string } = {
 	anthropic = "Anthropic",
 	openai = "OpenAI",
@@ -45,7 +45,8 @@ local function model(selector: string?): string
 	local alias = id or selector
 	local shown = if aliases[alias]
 			or alias:match("^gpt%-%d+%.%d+%-%a+$")
-			or alias:match("^claude%-%a+%-%d[%d%-]*$")
+			or alias:match("^claude%-%a+%-%d[%d%-]*%a*$")
+			or alias:match("^gemini%-[%w%-]+$")
 		then alias
 		else "自定义（已脱敏）"
 	return shown .. (if provider then " · Provider 前缀 " .. provider else " · Provider 未确认")
