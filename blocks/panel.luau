@@ -3885,6 +3885,7 @@ local panel: BlockDef<any> = {
 		end
 
 		local header_left: any
+		local profile_dropdown: any? = nil
 		if not cloud then
 			local active_p = s.active_profile
 			local pmenu: { any } = {}
@@ -3916,15 +3917,71 @@ local panel: BlockDef<any> = {
 			header_left = ui.el("div", { class = "tb-heading" }, {
 				ui.el("button", {
 					key = "profile-btn",
-					class = "tb-profile-btn" .. (if s.profile_error then " err" elseif active_p then " active" else ""),
+					class = "tb-profile-btn"
+						.. (if s.profile_error then " err" elseif active_p then " active" else "")
+						.. (if s.profile_menu_open then " open" else ""),
 					title = pill_title,
-					actions = { menu = pmenu },
+					actions = { click = "profile-toggle", menu = pmenu },
 				}, {
 					ui.node("icon", { name = "sparkle" }),
 					ui.el("span", { class = "tb-title", text = pill_text }),
-					ui.el("span", { class = "tb-profile-caret", text = "▾" }),
+					ui.el("span", { class = "tb-profile-caret", text = if s.profile_menu_open then "▴" else "▾" }),
 				}),
 			})
+			if s.profile_menu_open then
+				local pop_kids: { any } = {}
+				if s.profile_error then
+					table.insert(pop_kids, ui.el("div", { class = "tb-err", text = s.profile_error }))
+				end
+				for _, p in (s.profiles or {}) do
+					table.insert(
+						pop_kids,
+						ui.el("button", {
+							key = "ppop:" .. p.id,
+							class = "tb-profile-item" .. (if p.active then " on" else ""),
+							title = if p.note ~= "" then p.note else p.id,
+							actions = { click = "profile-use=" .. p.id },
+						}, {
+							ui.el("span", { class = "tb-profile-check", text = if p.active then "✓" else "" }),
+							ui.el("div", { class = "tb-profile-item-main" }, {
+								ui.el("span", { class = "tb-profile-item-name", text = p.name }),
+								if p.note ~= ""
+									then ui.el("span", { class = "tb-profile-item-note", text = p.note })
+									else nil,
+							}),
+						})
+					)
+				end
+				table.insert(
+					pop_kids,
+					ui.el("button", {
+						key = "ppop:none",
+						class = "tb-profile-item" .. (if not active_p then " on" else ""),
+						actions = { click = "profile-use-none" },
+					}, {
+						ui.el("span", { class = "tb-profile-check", text = if not active_p then "✓" else "" }),
+						ui.el("div", { class = "tb-profile-item-main" }, {
+							ui.el("span", { class = "tb-profile-item-name", text = "不使用预设（bot.json）" }),
+						}),
+					})
+				)
+				table.insert(
+					pop_kids,
+					ui.el("div", { key = "ppop-foot", class = "tb-profile-pop-foot" }, {
+						btn(
+							"存为新预设…",
+							"profile-save-open",
+							{ size = "sm", variant = "ghost", icon = "plus" }
+						),
+						btn(
+							"管理预设…",
+							"profile-manage-open",
+							{ size = "sm", variant = "ghost", icon = "sliders" }
+						),
+					})
+				)
+				profile_dropdown = ui.el("div", { key = "profile-pop", class = "tb-profile-pop" }, pop_kids)
+			end
 		else
 			header_left = ui.el("div", { class = "tb-heading" }, {
 				ui.node("icon", { name = "sparkle" }),
@@ -4271,6 +4328,7 @@ local panel: BlockDef<any> = {
 		end
 
 		local main_kids: { any } = { tabs, header }
+		if profile_dropdown then table.insert(main_kids, profile_dropdown) end
 		if search_box then table.insert(main_kids, search_box) end
 		if fail_banner then table.insert(main_kids, fail_banner) end
 		if cloud and s.feishu.identity then
@@ -4610,7 +4668,10 @@ local panel: BlockDef<any> = {
 			return tf.key(q, k, false)
 		end
 		if k.name == "escape" then
-			if s.multi_mode then
+			if s.profile_menu_open then
+				s.profile_menu_open = false
+				return true
+			elseif s.multi_mode then
 				s.multi_mode, s.multi, s.feishu.selected, s.feishu.selection_stale = false, {}, {}, false
 				return true
 			elseif source.search_open or q.text ~= "" then
@@ -5021,15 +5082,22 @@ local panel: BlockDef<any> = {
 				if s.new_pick then s.new_pick[bot_name] = nil end
 				open_launch_dialog(s, bot_name, where)
 			end
+		elseif act == "profile-toggle" then
+			s.profile_menu_open = not s.profile_menu_open
+			if s.profile_menu_open then reload_bots(s) end
 		elseif act == "profile-use" and val then
+			s.profile_menu_open = false
 			apply_profile_switch(s, val, ev.window)
 		elseif act == "profile-use-none" then
+			s.profile_menu_open = false
 			apply_profile_switch(s, nil, ev.window)
 		elseif act == "profile-save-open" then
+			s.profile_menu_open = false
 			open_profile_save_dialog(s)
 		elseif act == "profile-save-go" and s.dialog and s.dialog.kind == "profile-save" then
 			submit_profile_save_dialog(s)
 		elseif act == "profile-manage-open" then
+			s.profile_menu_open = false
 			open_profile_manage_dialog(s, nil)
 		elseif act == "profile-manage-sel" and val and s.dialog and s.dialog.kind == "profile-manage" then
 			s.dialog.selected = val
