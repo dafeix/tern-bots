@@ -358,7 +358,7 @@ local function collect_live_bots(
 					parked = is_parked[a.pane],
 					pinned = meta and meta.pinned == true,
 					dispatch = meta and meta.dispatch == true,
-					busy = reserved[a.pane] == true,
+					busy = reserved[a.pane] == true or ic_reserved[a.pane] ~= nil,
 					reusable = owned and not meta.dispatch and not meta.resumed and not a.delivery_error,
 					saved = entry and entry.saved and entry.finished and (not entry.keep_file or not tern.fs.exists(
 						entry.keep_file
@@ -2384,7 +2384,7 @@ end)
 tern.on("agent_finished", function(ev: AgentFinishedEvent, cx: WindowCx)
 	local map = read_live_map()
 	local bot = map[tostring(ev.pane)]
-	reserved[ev.pane] = nil
+	if not ic_reserved[ev.pane] then reserved[ev.pane] = nil end
 	local managed = jobs.event(cx, ev.pane, ev.result)
 	local entry = dispatch_close[ev.pane]
 	if ev.result == "done" and entry then

@@ -247,4 +247,22 @@ col_store.record({
 local _, id_b = col_store.check_hop(nil, "丙", "丁", 3, 4, 50000)
 assert_true(id_a ~= id_b, "new thread ids never collide at same timestamp")
 
+-- force an actual candidate ID collision to verify the retry loop
+local retry_store = intercom.new_store()
+local expected_first = intercom.new_thread_id(70000, 1)
+retry_store.record({
+	session = 1,
+	tab = 1,
+	from_bot = "甲",
+	from_pane = 1,
+	to_bot = "乙",
+	to_pane = 2,
+	thread_id = expected_first,
+	hop = 1,
+	text = "seed",
+	now_ms = 70000,
+})
+local rok, retried_id = retry_store.check_hop(nil, "丙", "丁", 3, 4, 70000)
+assert_true(rok and retried_id ~= nil and retried_id ~= expected_first, "retry loop skips colliding thread id")
+
 print("intercom_test: ok")
