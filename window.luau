@@ -699,8 +699,7 @@ local function sync_live_snapshot(cx: WindowCx, verify: boolean?)
 		if st == "working" or st == "waiting_input" then
 			lock.saw_busy = true
 		elseif st == nil or st == "exited" or (lock.timed_out and lock.saw_busy and st == "idle") then
-			ic_reserved[pane_id] = nil
-			reserved[pane_id] = nil
+			release_ic_lock(pane_id, lock.token)
 		end
 	end
 	for _, pane in panes do
@@ -1239,7 +1238,7 @@ local function park_dispatch(
 		updated.auto_close_keep_file = keep_file
 		updated.auto_close_deadline = deadline
 		save_owner(pane, updated)
-	elseif meta.auto_close then
+	elseif meta.auto_close or dispatch_close[pane] then
 		cancel_auto_close(pane)
 	end
 end

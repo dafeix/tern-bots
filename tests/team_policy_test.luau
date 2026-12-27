@@ -101,6 +101,16 @@ assert(
 	),
 	"non-dispatch manual pane must never be reused by dispatch"
 )
+local legacy_meta = table.clone(base_meta)
+legacy_meta.dispatch = nil
+assert(
+	not policy.can_reuse_pane(
+		base_live,
+		legacy_meta,
+		{ bot = "铁柱", cwd = "/repo", agent = "agy", readOnly = false }
+	),
+	"legacy meta without dispatch flag must not be reused by dispatch"
+)
 assert(
 	not policy.can_reuse_pane(base_live, base_meta, { bot = "翠花", cwd = "/repo", agent = "agy", readOnly = false })
 )

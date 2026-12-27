@@ -284,7 +284,7 @@ for ((i=0; i<limit; i++)); do
     printf '%s\n' "$reply"
     # Non-zero when the request or any task failed.
     jq -e 'has("error") | not' <<< "$reply" >/dev/null || exit 1
-    jq -e '(.ok // true) == true' <<< "$reply" >/dev/null || exit 3
+    jq -e '(.ok == null) or (.ok == true)' <<< "$reply" >/dev/null || exit 3
     jq -e '[.results[]? | has("error") and .error != null] | any | not' <<< "$reply" >/dev/null || exit 3
     exit 0
   fi
