@@ -1172,7 +1172,60 @@ end
 
 -- Local CLI bridge. Shared between `tern open` (.dispatch-*) and zero-focus intercom queue (.ic-queue/*).
 local IC_QUEUE_DIR = bots.ROOT .. "/.ic-queue"
+local IC_LOG_DIR = bots.ROOT .. "/.intercom"
+local IC_LOG_FILE = IC_LOG_DIR .. "/log.jsonl"
+local IC_LOG_MAX_BYTES = 524288
+local ic_alerted: { [string]: boolean } = {}
 local ic_queue_timer: TimerHandle? = nil
+
+local function append_intercom_log(entry: { [string]: any })
+	pcall(function()
+		if not tern.fs.exists(IC_LOG_DIR) then tern.fs.mkdir(IC_LOG_DIR) end
+		local existing = ""
+		if tern.fs.exists(IC_LOG_FILE) then
+			local ok_r, raw = pcall(tern.fs.read, IC_LOG_FILE, IC_LOG_MAX_BYTES)
+			if ok_r and type(raw) == "string" then
+				existing = raw
+			else
+				existing = ""
+			end
+		end
+		entry.ts = os.time()
+		local line = tern.json.encode(entry) .. "\n"
+		local next_data = existing .. line
+		if #next_data > IC_LOG_MAX_BYTES then
+			local tail = string.sub(next_data, math.floor(#next_data / 2))
+			local nl = string.find(tail, "\n", 1, true)
+			next_data = if nl then string.sub(tail, nl + 1) else tail
+		end
+		tern.fs.write(IC_LOG_FILE, next_data)
+	end)
+end
+
+local function notify_parent_pane(
+	cx: WindowCx,
+	parent_pane: number?,
+	exclude_a: number?,
+	exclude_b: number?,
+	text: string,
+	dedup_key: string?
+)
+	if not parent_pane or parent_pane == exclude_a or parent_pane == exclude_b then return end
+	if dedup_key and ic_alerted[dedup_key] then return end
+	local info = find_pane(cx, parent_pane)
+	if not info then return end
+	for _, a in cx.agents:list() do
+		if a.pane == parent_pane then
+			if a.state == "waiting_input" then return end
+			break
+		end
+	end
+	if dedup_key then ic_alerted[dedup_key] = true end
+	local ok_send = pcall(function() cx.agents:ask(parent_pane, text) end)
+	if ok_send and (info.parked or dispatch_parked_intent[parent_pane]) then
+		preserve_parked_after_ask(cx, parent_pane)
+	end
+end
 
 local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, require_owner: boolean?)
 	local path = req_dir .. "/request.json"
@@ -1357,9 +1410,47 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 			end
 			if request.thread ~= nil and type(request.thread) ~= "string" then error("thread 须为字符串", 0) end
 			local now_ms = tern.now()
+			local tsid = current_session_id(cx)
+			local parent_pane = anchor_parent or pmap[tostring(target.pane)]
 			local hop_ok, thread_id, hop, hop_err =
 				ic_store.check_hop(request.thread, from_label, target.bot, anchor, target.pane, now_ms)
-			if not hop_ok or not thread_id or not hop then error(hop_err or "已达到对讲跳数上限", 0) end
+			if not hop_ok or not thread_id or not hop then
+				local reason = hop_err or "已达到对讲跳数上限"
+				append_intercom_log({
+					event = "blocked",
+					thread = request.thread,
+					from = from_label,
+					from_pane = anchor,
+					to = target.bot,
+					to_pane = target.pane,
+					parent = parent_pane,
+					session = tsid,
+					tab = target.tab,
+					text = intercom.preview(request.prompt, 240),
+					error = reason,
+				})
+				local alert_key = (
+					if type(request.thread) == "string" and request.thread ~= ""
+						then request.thread
+						else (tostring(anchor or 0) .. "->" .. tostring(target.pane))
+				)
+					.. ":"
+					.. reason
+				notify_parent_pane(
+					cx,
+					parent_pane,
+					anchor,
+					target.pane,
+					string.format(
+						"[对讲告警 · 需介入] %s → %s 被护栏拦截：%s（用 botctl.sh log 查看流水）",
+						from_label,
+						target.bot,
+						reason
+					),
+					alert_key
+				)
+				error(reason, 0)
+			end
 			local same_family = intercom.is_family(anchor, anchor_parent, target)
 			local is_cross = not same_family and (anchor_tab == nil or target.tab ~= anchor_tab)
 			local formatted = intercom.format_message(
@@ -1372,7 +1463,6 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 				is_ask,
 				is_cross
 			)
-			local tsid = current_session_id(cx)
 			local wait_ms = math.floor((timeout or 120) * 1000)
 			local ttl = if is_ask then wait_ms else intercom.ACTIVITY_TTL_MS
 			local req_id = ic_store.next_req_id()
@@ -1388,6 +1478,39 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 			if target.parked or dispatch_parked_intent[target.pane] then preserve_parked_after_ask(cx, target.pane) end
 			if type(anchor) == "number" and dispatch_parked_intent[anchor] then
 				preserve_parked_after_ask(cx, anchor)
+			end
+			append_intercom_log({
+				event = if is_ask then "ask" else "say",
+				thread = thread_id,
+				hop = hop,
+				max_hops = intercom.MAX_HOPS,
+				from = from_label,
+				from_pane = anchor,
+				to = target.bot,
+				to_pane = target.pane,
+				parent = parent_pane,
+				session = tsid,
+				tab = target.tab,
+				cc_parent = request.cc_parent == true,
+				text = intercom.preview(request.prompt, 480),
+			})
+			if request.cc_parent == true then
+				notify_parent_pane(
+					cx,
+					parent_pane,
+					anchor,
+					target.pane,
+					string.format(
+						"[对讲抄送 · #%s · %d/%d] %s → %s：%s",
+						thread_id,
+						hop,
+						intercom.MAX_HOPS,
+						from_label,
+						target.bot,
+						intercom.preview(request.prompt, 240)
+					),
+					nil
+				)
 			end
 			ic_store.record({
 				req_id = req_id,
@@ -1443,6 +1566,20 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 							ttl_ms = intercom.ACTIVITY_TTL_MS,
 						})
 					end
+					append_intercom_log({
+						event = "reply",
+						thread = thread_id,
+						hop = r_hop or hop,
+						max_hops = intercom.MAX_HOPS,
+						from = target.bot,
+						from_pane = target.pane,
+						to = from_label,
+						to_pane = anchor,
+						parent = parent_pane,
+						session = tsid,
+						tab = target.tab,
+						text = intercom.preview(reply, 480),
+					})
 					sync_live_snapshot(active_cx)
 					schedule_intercom_prune(active_cx)
 					if tern.fs.exists(path) then

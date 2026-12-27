@@ -6,16 +6,18 @@ usage() {
 Usage:
   botctl.sh list
   botctl.sh peers [--all]
-  botctl.sh say <bot|pane> <message|-> [--thread ID] [--cross-tab]
-  botctl.sh ask <bot|pane> <message|-> [--timeout SEC] [--thread ID] [--cross-tab]
+  botctl.sh say <bot|pane> <message|-> [--thread ID] [--cross-tab] [--cc-parent]
+  botctl.sh ask <bot|pane> <message|-> [--timeout SEC] [--thread ID] [--cross-tab] [--cc-parent]
+  botctl.sh log [--thread ID] [--parent PANE] [--limit N]
   botctl.sh dispatch [--async] < tasks.json
   botctl.sh status <job_id>
   botctl.sh wait <job_id> [timeout_sec]
 
-peers / say / ask (同标签实时对讲):
-  peers 列出当前标签页（--all 为当前窗口全部）活着的 Bot 分块；
-  say   异步喊话给对方热会话，不新开也不关分块；
-  ask   喊话并等待本轮回复返回（默认 120s，支持 10-600s）。
+peers / say / ask / log (同标签与家族实时对讲):
+  peers 列出当前标签页与同父派单家族（--all 为当前窗口全部）活着的 Bot 分块；
+  say   异步喊话给对方热会话，不新开也不关分块，不改变停靠状态；
+  ask   喊话并等待本轮回复返回（默认 120s，支持 10-600s）；
+  log   查看 ~/bots/.intercom/log.jsonl 统一对讲流水（零开销，不唤醒 Bot）。
 
 tasks.json:
   {"timeout":秒(10-3600，默认115),"async":false,"tasks":[{"bot":"名字","cwd":"/绝对目录","prompt":"…","keep_pane":false,"model":"可选","fallback_model":"可选"}]}
@@ -33,12 +35,16 @@ shift
 async_flag=false
 all_flag=false
 cross_tab_flag=false
+cc_parent_flag=false
 job_id_arg=""
 wait_timeout=600
 ic_target=""
 ic_message=""
 ic_thread=""
 ic_timeout=120
+log_thread=""
+log_parent=""
+log_limit=20
 
 case $op in
   list)
@@ -52,6 +58,50 @@ case $op in
       esac
     done
     ;;
+  log)
+    while [[ $# -gt 0 ]]; do
+      case $1 in
+        --thread) [[ $# -ge 2 ]] || usage; log_thread=$2; shift 2 ;;
+        --parent) [[ $# -ge 2 ]] || usage; log_parent=$2; shift 2 ;;
+        --limit) [[ $# -ge 2 ]] || usage; log_limit=$2; shift 2 ;;
+        *) usage ;;
+      esac
+    done
+    exec python3 - "$HOME/bots/.intercom/log.jsonl" "$log_thread" "$log_parent" "$log_limit" <<'PY'
+import datetime, json, os, sys
+path, thread, parent, limit_s = sys.argv[1:5]
+if not limit_s.isdigit() or int(limit_s) < 1:
+    print("limit 须为正整数", file=sys.stderr)
+    raise SystemExit(2)
+limit = int(limit_s)
+if not os.path.exists(path):
+    print("暂无对讲流水。")
+    raise SystemExit(0)
+rows = []
+with open(path, "r", encoding="utf-8") as f:
+    for line in f:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except Exception:
+            continue
+        if thread and row.get("thread") != thread:
+            continue
+        if parent and str(row.get("parent")) != parent:
+            continue
+        rows.append(row)
+for r in rows[-limit:]:
+    ts = datetime.datetime.fromtimestamp(r.get("ts", 0)).strftime("%H:%M:%S")
+    ev = r.get("event", "?")
+    tid = r.get("thread") or "-"
+    hop = f"{r.get('hop')}/{r.get('max_hops', 8)}" if r.get("hop") else "-"
+    flag = " [cc]" if r.get("cc_parent") else ""
+    extra = f" | ERR: {r['error']}" if r.get("error") else ""
+    print(f"[{ts}] {ev:<7} #{tid} ({hop}){flag} {r.get('from','?')} → {r.get('to','?')}: {r.get('text','')}{extra}")
+PY
+    ;;
   say|ask)
     [[ $# -ge 2 ]] || usage
     ic_target=$1
@@ -64,6 +114,8 @@ case $op in
           ic_thread=$2; shift 2 ;;
         --cross-tab)
           cross_tab_flag=true; shift ;;
+        --cc-parent)
+          cc_parent_flag=true; shift ;;
         --timeout)
           [[ $op == ask && $# -ge 2 ]] || usage
           ic_timeout=$2; shift 2 ;;
@@ -145,8 +197,9 @@ elif [[ $op == say || $op == ask ]]; then
     --arg thread "$ic_thread" \
     --arg pane "${TERN_PANE-}" \
     --argjson cross_tab "$cross_tab_flag" \
+    --argjson cc_parent "$cc_parent_flag" \
     --argjson to "$ic_timeout" \
-    '{op:$op,target:$target,prompt:$prompt,cross_tab:$cross_tab,thread:(if $thread == "" then null else $thread end),anchor:(if $pane == "" then null else ($pane | tonumber) end),timeout:(if $op == "ask" then $to else null end)} | del(.thread | select(. == null)) | del(.anchor | select(. == null)) | del(.timeout | select(. == null))' \
+    '{op:$op,target:$target,prompt:$prompt,cross_tab:$cross_tab,cc_parent:$cc_parent,thread:(if $thread == "" then null else $thread end),anchor:(if $pane == "" then null else ($pane | tonumber) end),timeout:(if $op == "ask" then $to else null end)} | del(.thread | select(. == null)) | del(.anchor | select(. == null)) | del(.timeout | select(. == null))' \
     > "$request_dir/request.json"
 else
   gen_job_id=$(python3 -B "$job_store" uuid)
