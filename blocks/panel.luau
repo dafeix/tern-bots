@@ -34,6 +34,7 @@ local SKILL_NAME_FIELD = "skillname"
 local SKILL_BODY_FIELD = "skillbody"
 local PROFILE_NAME_FIELD = "profilename"
 local PROFILE_NOTE_FIELD = "profilenote"
+local HISTORY_QUERY_FIELD = "histquery"
 -- No `name:`: Pi then names the skill after its folder, so two new skills never collide.
 local NEW_SKILL_TEXT = "---\ndescription: \n---\n\n# Steps\n"
 local function is_field(ev_id: string?, suffix: string): boolean
@@ -85,8 +86,8 @@ local function btn(
 	}, kids)
 end
 
-local function avatar_node(s: any, meta: any, size: string): any
-	local blob_id = meta.blob or s.blobs[meta.key or meta.name]
+local function avatar_node(s: any, meta: any, size: string, blob_override: string?): any
+	local blob_id = blob_override or meta.blob or s.blobs[meta.key or meta.name]
 	local props: any = {
 		variant = "square",
 		text = meta.name,
@@ -284,10 +285,66 @@ local function state_badge(state: string, state_ts: number?, unread: string?): (
 	end
 	return "已退出", "err"
 end
+local function avatar_phase_class(name: string): string
+	local sum = 0
+	for i = 1, #name do
+		sum += string.byte(name, i)
+	end
+	return " av-p" .. tostring(sum % 5)
+end
+
+local function expr_blob(s: any, bot_name: string, expr_name: string): string?
+	if not s.cx or bot_name == "" or expr_name == "" then return nil end
+	local ecache: { [string]: any } = s.expr_cache
+	if type(ecache) ~= "table" then
+		ecache = {}
+		s.expr_cache = ecache
+	end
+	local key = bot_name .. "::" .. expr_name
+	local now = tern.now()
+	local hit = ecache[key]
+	if hit and now < hit.expires then return hit.blob end
+	local path = bots.dir(bot_name) .. "/avatars/" .. expr_name .. ".png"
+	if not tern.fs.exists(path) then
+		ecache[key] = { blob = nil, expires = now + 30000 }
+		return nil
+	end
+	local loaded = avatars.load_blob(s.cx, { avatar_file = path, avatar_mime = "image/png" })
+	ecache[key] = { blob = loaded, expires = now + (if loaded then 5 * 60000 else 5000) }
+	return loaded
+end
+
+local function resolve_avatar_frames(s: any, m: any, eff_st: string?, ic: any?): (string?, string?)
+	local name = m.name
+	if type(name) ~= "string" or name == "" or m.blob then return nil, nil end
+	if ic then
+		return nil, expr_blob(s, name, "talk")
+	elseif eff_st == "working" then
+		return expr_blob(s, name, "work-1"), expr_blob(s, name, "work-2")
+	elseif eff_st == "waiting_input" then
+		return expr_blob(s, name, "wait-1"), expr_blob(s, name, "wait-2")
+	elseif eff_st == "unread-done" then
+		return expr_blob(s, name, "done-1"), expr_blob(s, name, "done-2")
+	elseif eff_st == "exited" or eff_st == "unread-failed" then
+		return expr_blob(s, name, "error"), nil
+	elseif eff_st == "idle" then
+		return nil, expr_blob(s, name, "blink")
+	end
+	return nil, nil
+end
+
 local function render_avatar_wrap(s: any, m: any, live_entry: any?, docked: boolean?, ic: any?): any
 	local st = if live_entry then live_entry.state else nil
-	local active_cls = if st == "working" then " working" elseif st == "waiting_input" then " waiting_input" else ""
-	local kids: { any } = { avatar_node(s, m, "md") }
+	local eff_st = if live_entry then (ui_kit.entry_state(live_entry) or live_entry.state) else nil
+	local state_cls = if eff_st then (" " .. css_state(eff_st)) else " offline"
+	local ic_cls = if ic then (if ic.dir == "out" then " ic-out" else " ic-in") else ""
+	local phase_cls = avatar_phase_class(m.key or m.name or "")
+	local frame_a, frame_b = resolve_avatar_frames(s, m, eff_st, ic)
+	local stage_kids: { any } = { avatar_node(s, m, "md", frame_a) }
+	if frame_b then
+		table.insert(stage_kids, ui.el("span", { class = "tb-av-frame-b" }, { avatar_node(s, m, "md", frame_b) }))
+	end
+	local kids: { any } = { ui.el("span", { class = "tb-av-stage" }, stage_kids) }
 	if not docked then
 		table.insert(
 			kids,
@@ -311,14 +368,14 @@ local function render_avatar_wrap(s: any, m: any, live_entry: any?, docked: bool
 		)
 	end
 	if live_entry then
-		local dot_state = css_state(ui_kit.entry_state(live_entry) or live_entry.state)
+		local dot_state = css_state(eff_st or live_entry.state)
 		local dot_text = if st == "waiting_input"
 			then "!"
 			elseif st == "exited" or live_entry.unread == "failed" then "×"
 			else ""
 		table.insert(kids, ui.el("span", { class = "tb-av-dot " .. dot_state, text = dot_text }))
 	end
-	return ui.el("div", { class = "tb-av-wrap" .. active_cls }, kids)
+	return ui.el("div", { class = "tb-av-wrap" .. state_cls .. ic_cls .. phase_cls }, kids)
 end
 
 local function render_dispatch_stack(
@@ -443,6 +500,14 @@ local function render_member(s: any, m: any, p: any): any
 				.. tostring(ic.peer or "")
 				.. (if type(ic.text) == "string" and ic.text ~= "" then ("：" .. ic.text) else ""),
 		})
+		elseif p.sub_prefix and #p.sub_prefix > 0 then (function()
+			local skids: { any } = {}
+			for _, node in p.sub_prefix :: { any } do
+				table.insert(skids, node)
+			end
+			if p.sub then table.insert(skids, ui.el("span", { class = p.sub_class or "tb-row-sub", text = p.sub })) end
+			return ui.el("div", { class = "tb-row-sub-row" }, skids)
+		end)()
 		elseif p.sub then ui.el("span", { class = p.sub_class or "tb-row-sub", text = p.sub })
 		else nil
 	table.insert(
@@ -591,87 +656,11 @@ local function render_bot_tree(
 
 	local h = history_for(s, m.name)
 	local open_sids = open_sids_for_live(s.live)
-	local hist_items: { any } = {}
+	local hist_count = 0
 	for _, rec in h.list do
-		if not open_sids[rec.id] and rec.has_msg ~= false then table.insert(hist_items, rec) end
-	end
-
-	local CAP = ui_kit.HISTORY_DEFAULT_CAP
-	local show_all = s.show_older[m.name] == true
-	local hist_page = get_hist_page(s, m.name)
-	local hp = ui_kit.paginate_history(hist_items, show_all, CAP, hist_page)
-	ensure_page_heads(s, h, hp.items)
-	for _, rec in hp.items do
-		local ttl = if rec.title ~= "" then rec.title else "未命名会话"
-		local when = if rec.ts then os.date("%m-%d %H:%M", rec.ts) else ""
-		local sub = when
-		if rec.cwd and rec.cwd ~= "" then sub = sub .. " · " .. folder_tail(rec.cwd) end
-		table.insert(
-			kids,
-			ui.el("div", {
-				key = "hist:" .. rec.id,
-				class = "tb-tree-row tb-sess tb-hist",
-				title = ttl .. "\n" .. (rec.cwd or "") .. "\n点击恢复此会话（右键可删除）",
-				actions = {
-					click = "resume-session=" .. m.name .. "\t" .. rec.id,
-					menu = {
-						{
-							id = "del-session=" .. m.name .. "\t" .. rec.id,
-							label = "删除历史会话",
-							icon = "trash",
-							danger = true,
-						},
-					},
-				},
-			}, {
-				ui.el("span", { class = "tb-dot" }),
-				ui.el("div", { class = "tb-row-info" }, {
-					ui_kit.middle_text(ui, ttl, { class = "tb-row-name", title = ttl }),
-					ui.el("span", { class = "tb-row-sub", text = sub }),
-				}),
-				ui.el("span", { class = "tb-tree-age", text = when }),
-			})
-		)
-	end
-	if #hist_items > CAP then
-		if show_all and hp.pages > 1 then
-			table.insert(
-				kids,
-				ui.el("div", { key = "hpager:" .. m.name, class = "tb-tree-pager" }, {
-					btn("上一页", "hist-page=" .. m.name .. "\t" .. tostring(hp.page - 1), {
-						size = "sm",
-						variant = "ghost",
-						disabled = not hp.has_prev,
-					}),
-					ui.el("span", {
-						class = "tb-note tb-grow",
-						text = tostring(hp.page)
-							.. " / "
-							.. tostring(hp.pages)
-							.. " · "
-							.. tostring(hp.total)
-							.. " 条",
-					}),
-					btn("下一页", "hist-page=" .. m.name .. "\t" .. tostring(hp.page + 1), {
-						size = "sm",
-						variant = "ghost",
-						disabled = not hp.has_more,
-					}),
-				})
-			)
+		if not open_sids[rec.id] and rec.has_msg ~= false then
+			hist_count += 1
 		end
-		table.insert(
-			kids,
-			ui.el("button", {
-				key = "older:" .. m.name,
-				class = "tb-tree-more",
-				actions = { click = "toggle-older=" .. m.name },
-			}, {
-				ui.el("span", {
-					text = if show_all then "收起历史" else "展开更早 " .. tostring(hp.remaining) .. " 条",
-				}),
-			})
-		)
 	end
 
 	local new_title = if here then "在 " .. s.focused_cwd .. " 新建会话" else "在 Bot 目录新建会话"
@@ -684,8 +673,7 @@ local function render_bot_tree(
 	do
 		local where = if here then "here" else "dir"
 		local picking = s.new_pick and s.new_pick[m.name] == true
-		table.insert(
-			foot,
+		local bar_kids: { any } = {
 			ui.node("row", { key = "new-split", gap = "none" }, {
 				ui.button("新会话 · " .. model_tail(m.model), {
 					size = "sm",
@@ -702,8 +690,20 @@ local function render_bot_tree(
 					title = "选择主模型、备用模型或其他 Agent 与模型",
 					actions = { click = "toggle-new-pick=" .. m.name },
 				}),
-			})
-		)
+			}),
+		}
+		if hist_count > 0 then
+			table.insert(
+				bar_kids,
+				ui.el("button", {
+					key = "open-hist:" .. m.name,
+					class = "tb-hist-open",
+					title = "在居中弹窗中查看并搜索全部 " .. tostring(hist_count) .. " 条历史会话",
+					actions = { click = "open-history=" .. m.name },
+				}, { ui.el("span", { text = "历史 " .. tostring(hist_count) .. " ↗" }) })
+			)
+		end
+		table.insert(foot, ui.el("div", { key = "foot-bar", class = "tb-tree-foot-bar" }, bar_kids))
 		if picking then
 			table.insert(
 				foot,
@@ -864,30 +864,71 @@ local function feishu_row(s: any, member: any): any
 	})
 end
 
-local function render_nav_pane_row(s: any, p: any, depth: number, is_last: boolean): any
+local function render_nav_avatar(s: any, m: any, p: any, ic: any?): any
+	local st = if type(p.state) == "string" and p.state ~= "" then p.state else nil
+	local eff_st = ui_kit.entry_state(p) or st
+	local state_cls = if eff_st then (" " .. css_state(eff_st)) else " offline"
+	local ic_cls = if ic then (if ic.dir == "out" then " ic-out" else " ic-in") else ""
+	local phase_cls = avatar_phase_class(m.key or m.name or "")
+	local frame_a, frame_b = resolve_avatar_frames(s, m, eff_st, ic)
+	local stage_kids: { any } = { avatar_node(s, m, "sm", frame_a) }
+	if frame_b then
+		table.insert(stage_kids, ui.el("span", { class = "tb-av-frame-b" }, { avatar_node(s, m, "sm", frame_b) }))
+	end
+	local kids: { any } = { ui.el("span", { class = "tb-av-stage" }, stage_kids) }
+	if eff_st then
+		local dot_state = css_state(eff_st)
+		local dot_text = if st == "waiting_input"
+			then "!"
+			elseif st == "exited" or p.unread == "failed" then "×"
+			else ""
+		table.insert(kids, ui.el("span", { class = "tb-av-dot sm " .. dot_state, text = dot_text }))
+	end
+	return ui.el("div", { class = "tb-av-wrap tb-wnav-av" .. state_cls .. ic_cls .. phase_cls }, kids)
+end
+
+local function render_nav_pane_row(
+	s: any,
+	p: any,
+	depth: number,
+	is_last: boolean,
+	bots_by_name: { [string]: any }
+): any
 	local is_active = s.focused_pane ~= nil and s.focused_pane == p.pane
 	local cwd_tail = folder_tail(p.cwd)
-	local name = if type(p.title) == "string" and p.title ~= ""
-		then p.title
-		elseif cwd_tail ~= "" then cwd_tail
-		else ("块 #" .. tostring(p.pane))
-	if type(p.bot) == "string" and p.bot ~= "" and not string.find(name, p.bot, 1, true) then
-		name = p.bot .. " · " .. name
+	local bot_name = if type(p.bot) == "string" and p.bot ~= "" then p.bot else nil
+	local bot_meta = if bot_name then bots_by_name[bot_name] else nil
+	local raw_title = if type(p.title) == "string" and p.title ~= "" then p.title else ""
+	local short_title = raw_title
+	if bot_name and short_title ~= "" then
+		local pref = bot_name .. " · "
+		if string.sub(short_title, 1, #pref) == pref then short_title = string.sub(short_title, #pref + 1) end
+		if short_title == bot_name then short_title = "" end
 	end
-	local sub = if type(p.last_message) == "string" and p.last_message ~= ""
-		then p.last_message
-		elseif cwd_tail ~= "" and cwd_tail ~= name then cwd_tail
-		else ""
-	local badge: any? = nil
+	if short_title == "" and cwd_tail ~= "" and cwd_tail ~= bot_name then short_title = cwd_tail end
+	local primary = bot_name or (if short_title ~= "" then short_title else ("块 #" .. tostring(p.pane)))
+	local secondary = if bot_name then short_title else ""
+	local full_tip = if secondary ~= "" then (primary .. " · " .. secondary) else primary
+	if type(p.cwd) == "string" and p.cwd ~= "" then
+		full_tip ..= "\n" .. p.cwd
+	end
+
+	local status_node: any? = nil
 	if type(p.state) == "string" and p.state ~= "" then
-		local st_lbl, st_cls = state_badge(p.state)
-		badge = ui.el("span", { class = "tb-badge " .. st_cls, text = st_lbl })
+		local st_lbl, st_cls = state_badge(p.state, nil, p.unread)
+		status_node = ui.el("span", { class = "tb-wnav-st " .. st_cls, text = st_lbl })
 	end
+	local ic = if type(s.intercom) == "table" then s.intercom[tostring(p.pane)] else nil
 	local dot_cls = if type(p.state) == "string" and p.state ~= "" then ("tb-dot " .. p.state) else "tb-dot"
+	local lead_visual = if bot_meta then render_nav_avatar(s, bot_meta, p, ic) else ui.el("span", { class = dot_cls })
+
+	local line_kids: { any } = { ui.el("span", { class = "tb-wnav-name", text = primary }) }
+	if secondary ~= "" then table.insert(line_kids, ui.el("span", { class = "tb-wnav-title", text = secondary })) end
+
 	local row = ui.el("div", {
 		key = "navp:" .. tostring(p.pane),
 		class = "tb-tree-row tb-sess tb-wnav-pane" .. (if is_active then " sel" else ""),
-		title = name .. (if type(p.cwd) == "string" and p.cwd ~= "" then ("\n" .. p.cwd) else ""),
+		title = full_tip,
 		actions = {
 			click = "focus-pane=" .. tostring(p.pane),
 			menu = {
@@ -896,12 +937,9 @@ local function render_nav_pane_row(s: any, p: any, depth: number, is_last: boole
 			},
 		},
 	}, {
-		ui.el("span", { class = dot_cls }),
-		ui.el("div", { class = "tb-row-info" }, {
-			ui.el("span", { class = "tb-row-name", text = name }),
-			if sub ~= "" then ui.el("span", { class = "tb-row-sub", text = sub }) else nil,
-		}),
-		badge,
+		lead_visual,
+		ui.el("div", { class = "tb-wnav-line" }, line_kids),
+		status_node,
 		btn(
 			"",
 			"close-pane=" .. tostring(p.pane),
@@ -930,6 +968,10 @@ end
 local function render_window_nav(s: any): any?
 	local tabs = s.window_nav
 	if type(tabs) ~= "table" or #tabs == 0 then return nil end
+	local bots_by_name: { [string]: any } = {}
+	for _, b in s.bots or {} do
+		bots_by_name[b.name] = b
+	end
 	local all_panes: { any } = {}
 	local by_id: { [number]: any } = {}
 	local tab_idx_by_tid: { [number]: number } = {}
@@ -962,7 +1004,7 @@ local function render_window_nav(s: any): any?
 	local function emit_subtree(p: any, depth: number, is_last: boolean)
 		if seen[p.pane] then return end
 		seen[p.pane] = true
-		table.insert(rows, render_nav_pane_row(s, p, depth, is_last))
+		table.insert(rows, render_nav_pane_row(s, p, depth, is_last, bots_by_name))
 		local kids = children_of[p.pane]
 		if kids then
 			for i, k in kids do
@@ -1053,6 +1095,7 @@ local function bot_actions(m: bots.BotMeta, live_entry: any?): { any }
 			icon = "plus",
 		})
 	end
+	table.insert(items, { id = "open-history=" .. m.name, label = "历史会话…", icon = "clock" })
 	table.insert(items, { id = "avatar=" .. m.name, label = "设置头像…", icon = "user" })
 	table.insert(items, { id = "soul=" .. m.name, label = "编辑人设…", icon = "pen" })
 	table.insert(items, { id = "mem=" .. m.name, label = "记忆库 & 整理…", icon = "doc" })
@@ -1157,6 +1200,7 @@ local function reload_bots(s: any, periodic: boolean?, catalog: bots.SkillCatalo
 		or not window_state.equal(s.active_profile, active_p)
 		or s.profile_error ~= perr
 	s.bots, s.blobs, s.avatar_cache, s.watcher = items, blobs, cache, watcher
+	if not periodic then s.expr_cache = {} end
 	s.profiles, s.active_profile, s.profile_error = plist, active_p, perr
 	if not periodic then
 		s.hist = nil
@@ -1580,6 +1624,17 @@ local function open_profile_save_dialog(s: any)
 		err = s.profile_error,
 	}
 	set_focus(s, PROFILE_NAME_FIELD)
+end
+
+local function open_history_dialog(s: any, bot_name: string)
+	if not bot_name or bot_name == "" then return end
+	set_hist_page(s, bot_name, 1)
+	s.dialog = {
+		kind = "history",
+		bot = bot_name,
+		query = tf.new(""),
+	}
+	set_focus(s, HISTORY_QUERY_FIELD)
 end
 
 local function open_profile_manage_dialog(s: any, selected_id: string?)
@@ -3369,6 +3424,135 @@ local function build_layer(s: any): any?
 				btn("", "dlg-close", { key = "end", variant = "ghost", size = "sm", icon = "x", title = "关闭" }),
 			}),
 		})
+	elseif d.kind == "history" then
+		local h = history_for(s, d.bot)
+		local open_sids = open_sids_for_live(s.live)
+		local all_items: { any } = {}
+		for _, rec in h.list do
+			if not open_sids[rec.id] and rec.has_msg ~= false then table.insert(all_items, rec) end
+		end
+		local q_raw = if d.query then d.query.text else ""
+		local q_trim = string.lower(string.gsub(q_raw, "^%s*(.-)%s*$", "%1"))
+		local filtered: { any } = {}
+		if q_trim == "" then
+			filtered = all_items
+		else
+			for _, rec in all_items do
+				local hay = string.lower((rec.title or "") .. " " .. (rec.cwd or ""))
+				if string.find(hay, q_trim, 1, true) then table.insert(filtered, rec) end
+			end
+		end
+		local hist_page = get_hist_page(s, d.bot)
+		local hp = ui_kit.paginate_history(filtered, true, ui_kit.HISTORY_DEFAULT_CAP, hist_page)
+		ensure_page_heads(s, h, hp.items)
+
+		local list_kids: { any } = {}
+		if #hp.items == 0 then
+			table.insert(
+				list_kids,
+				ui_kit.empty_state(
+					ui,
+					if q_trim ~= "" then "没有匹配的历史会话" else "暂无可恢复的历史会话",
+					if q_trim ~= "" then "换个关键词试试，或清空搜索查看全部历史" else nil
+				)
+			)
+		else
+			for _, rec in hp.items do
+				local ttl = if rec.title ~= "" then rec.title else "未命名会话"
+				local when = if rec.ts then os.date("%m-%d %H:%M", rec.ts) else ""
+				local dir_tail = if rec.cwd and rec.cwd ~= "" then folder_tail(rec.cwd) else ""
+				local show_dir = dir_tail ~= "" and dir_tail ~= d.bot
+				table.insert(
+					list_kids,
+					ui.el("div", {
+						key = "hist:" .. rec.id,
+						class = "tb-hist-modal-row tb-sess has-actions",
+						title = ttl .. "\n" .. (rec.cwd or "") .. "\n点击恢复此会话（右键可删除）",
+						actions = {
+							click = "resume-session=" .. d.bot .. "\t" .. rec.id,
+							menu = {
+								{
+									id = "del-session=" .. d.bot .. "\t" .. rec.id,
+									label = "删除历史会话",
+									icon = "trash",
+									danger = true,
+								},
+							},
+						},
+					}, {
+						ui.el("span", { class = "tb-dot" }),
+						ui_kit.middle_text(ui, ttl, { class = "tb-hist-modal-title", title = ttl }),
+						if show_dir then ui.el("span", { class = "tb-hist-modal-dir", text = dir_tail }) else nil,
+						ui.el("span", { class = "tb-hist-modal-age", text = when }),
+						btn("", "del-session=" .. d.bot .. "\t" .. rec.id, {
+							key = "del:" .. rec.id,
+							size = "sm",
+							variant = "ghost",
+							icon = "trash",
+							title = "删除此历史会话",
+						}),
+					})
+				)
+			end
+		end
+
+		local pager: any? = nil
+		if hp.pages > 1 then
+			pager = ui.el("div", { key = "hpager:" .. d.bot, class = "tb-tree-pager" }, {
+				btn("上一页", "hist-page=" .. d.bot .. "\t" .. tostring(hp.page - 1), {
+					size = "sm",
+					variant = "ghost",
+					disabled = not hp.has_prev,
+				}),
+				ui.el("span", {
+					class = "tb-note tb-grow",
+					text = tostring(hp.page) .. " / " .. tostring(hp.pages) .. " · " .. tostring(hp.total) .. " 条",
+				}),
+				btn("下一页", "hist-page=" .. d.bot .. "\t" .. tostring(hp.page + 1), {
+					size = "sm",
+					variant = "ghost",
+					disabled = not hp.has_more,
+				}),
+			})
+		end
+
+		local search_bar = ui.el("div", { key = "hfind", class = "tb-hist-search" }, {
+			ui.node("input", {
+				key = HISTORY_QUERY_FIELD,
+				text = d.query.text,
+				cursor = tf.utf16(d.query),
+				placeholder = "搜索标题或目录…",
+			}),
+			if q_trim ~= ""
+				then btn("清空", "hist-clear-search", { key = "hclear", size = "sm", variant = "ghost" })
+				else nil,
+		})
+
+		local count_note = if q_trim ~= ""
+			then ("匹配 " .. tostring(#filtered) .. " / " .. tostring(#all_items) .. " 条")
+			else ("共 " .. tostring(#all_items) .. " 条历史会话")
+		local foot = ui.el("div", { key = "foot", class = "tb-foot" }, {
+			ui.el("span", { class = "tb-note tb-grow", text = count_note }),
+			btn("关闭", "dlg-close", { variant = "ghost" }),
+		})
+		return ui.col({
+			ui.node("overlay", {
+				key = "dlg",
+				head = "历史会话 · " .. d.bot,
+				icon = "clock",
+				size = "md",
+				modal = true,
+				actions = { outside = "dlg-close" },
+				["end"] = "layer.dlg.end",
+				foot = "layer.dlg.foot",
+			}, {
+				search_bar,
+				ui.node("scroll", { key = "form", class = "tb-hist-modal-scroll" }, list_kids),
+				pager,
+				foot,
+				btn("", "dlg-close", { key = "end", variant = "ghost", size = "sm", icon = "x", title = "关闭" }),
+			}),
+		})
 	elseif d.kind == "profile-manage" then
 		local plist = s.profiles or {}
 		local sel_def: bots.ProfileSummary? = nil
@@ -3868,27 +4052,29 @@ local function build_layer(s: any): any?
 end
 
 local function page_tabs(s: any): any
-	local compact = (s.cols or 40) < 34
+	local cols = s.cols or 40
+	local icon_only = cols < 26
+	local show_icons = cols >= 34 or icon_only
 	local team_full = "团队 " .. tostring(#s.bots)
 	local feishu_full = "飞书 " .. tostring(#s.feishu.members)
 	local tasks_full = "任务"
 	return ui.el("div", { key = "pages", class = "tb-page-tabs" }, {
-		btn(if compact then tostring(#s.bots) else team_full, "open-team-tab", {
+		btn(if icon_only then tostring(#s.bots) else team_full, "open-team-tab", {
 			size = "sm",
 			variant = if s.page == "team" then "on" else "ghost",
-			icon = if compact then "users" else nil,
+			icon = if show_icons then "users" else nil,
 			title = team_full,
 		}),
-		btn(if compact then tostring(#s.feishu.members) else feishu_full, "open-feishu-tab", {
+		btn(if icon_only then tostring(#s.feishu.members) else feishu_full, "open-feishu-tab", {
 			size = "sm",
 			variant = if s.page == "feishu" then "on" else "ghost",
-			icon = if compact then "globe" else nil,
+			icon = if show_icons then "globe" else nil,
 			title = feishu_full,
 		}),
-		btn(if compact then "" else tasks_full, "open-tasks-tab", {
+		btn(if icon_only then "" else tasks_full, "open-tasks-tab", {
 			size = "sm",
 			variant = if s.page == "tasks" then "on" else "ghost",
-			icon = if compact then "list" else nil,
+			icon = if show_icons then "list" else nil,
 			title = tasks_full,
 		}),
 	})
@@ -3929,6 +4115,7 @@ local panel: BlockDef<any> = {
 			window = args[1] or "",
 			discover_after = 0,
 			avatar_cache = {},
+			expr_cache = {},
 			alive = true,
 		}
 		refresh_window(s, nil)
@@ -4408,9 +4595,11 @@ local panel: BlockDef<any> = {
 				end
 				local top_kids: { any } = {}
 				if is_lead then table.insert(top_kids, ui.el("span", { class = "tb-lead-badge", text = "统筹" })) end
+				if meta_tag then table.insert(top_kids, meta_tag) end
+				local sub_prefix: { any } = {}
 				if git_info and type(git_info.branch) == "string" and git_info.branch ~= "" then
 					table.insert(
-						top_kids,
+						sub_prefix,
 						ui.el("span", {
 							class = "tb-git-pill",
 							text = "⎇ " .. git_info.branch,
@@ -4426,17 +4615,16 @@ local panel: BlockDef<any> = {
 						and live_entry.cwd ~= ""
 					then
 						table.insert(
-							top_kids,
+							sub_prefix,
 							btn("Diff", "open-diff=" .. live_entry.cwd, {
 								size = "sm",
-								variant = "ghost",
+								variant = "ghost tb-diff-chip",
 								key = "diff:" .. m.name,
 								title = "在旁侧打开 Git Diff (" .. tostring(git_info.files) .. " 个文件)",
 							})
 						)
 					end
 				end
-				if meta_tag then table.insert(top_kids, meta_tag) end
 				local here = s.focused_cwd ~= nil and s.focused_cwd ~= bots.dir(m.name)
 				local tree_node = if is_exp
 					then render_bot_tree(s, m, entries, titles, here, false)
@@ -4465,6 +4653,7 @@ local panel: BlockDef<any> = {
 						docked = docked_in_stack[m.name] == true,
 						dispatched = from_bot,
 						tags = top_kids,
+						sub_prefix = if #sub_prefix > 0 then sub_prefix else nil,
 						sub = sub,
 						sub_class = sub_cls,
 						fold = "toggle-bot=" .. m.name,
@@ -4616,6 +4805,8 @@ local panel: BlockDef<any> = {
 				target = "layer.dlg.form.pnf.profilename"
 			elseif req == PROFILE_NOTE_FIELD then
 				target = "layer.dlg.form.pnf.profilenote"
+			elseif req == HISTORY_QUERY_FIELD then
+				target = "layer.dlg.hfind.histquery"
 			elseif req == "feishu-find" then
 				target = "layer.dlg.find.feishu-find"
 			elseif req == "feishu-alias" then
@@ -4652,6 +4843,11 @@ local panel: BlockDef<any> = {
 					return true
 				end
 				return tf.key(d.query, k, false)
+			elseif d.kind == "history" then
+				local prev_text = d.query.text
+				local handled = tf.key(d.query, k, false)
+				if d.query.text ~= prev_text then set_hist_page(s, d.bot, 1) end
+				return handled
 			elseif d.kind == "feishu-profile" then
 				local field = d.fields[s.focus]
 				return if field then tf.key(field, k, false) else true
@@ -4982,6 +5178,8 @@ local panel: BlockDef<any> = {
 				s.focus = PROFILE_NAME_FIELD
 			elseif is_field(ev.id, PROFILE_NOTE_FIELD) then
 				s.focus = PROFILE_NOTE_FIELD
+			elseif s.dialog and s.dialog.kind == "history" and is_field(ev.id, HISTORY_QUERY_FIELD) then
+				s.focus = HISTORY_QUERY_FIELD
 			elseif s.dialog and s.dialog.kind == "feishu-add" and is_field(ev.id, "feishu-find") then
 				s.focus = "feishu-find"
 			elseif s.dialog and s.dialog.kind == "feishu-profile" then
@@ -5002,6 +5200,9 @@ local panel: BlockDef<any> = {
 			if ev.id == SEARCH_FIELD then
 				target_field = member_query(s)
 				reset_hist_pages(s)
+			elseif s.dialog and s.dialog.kind == "history" and is_field(ev.id, HISTORY_QUERY_FIELD) then
+				target_field = s.dialog.query
+				set_hist_page(s, s.dialog.bot, 1)
 			elseif s.dialog and s.dialog.kind == "feishu-add" and is_field(ev.id, "feishu-find") then
 				target_field = s.dialog.query
 			elseif s.dialog and s.dialog.kind == "feishu-profile" then
@@ -5212,6 +5413,15 @@ local panel: BlockDef<any> = {
 		elseif act == "toggle-older" and val then
 			s.show_older[val] = not s.show_older[val]
 			if not s.show_older[val] then set_hist_page(s, val, 1) end
+		elseif act == "open-history" and val then
+			s.sel = val
+			open_history_dialog(s, val)
+		elseif act == "hist-clear-search" then
+			if s.dialog and s.dialog.kind == "history" then
+				s.dialog.query = tf.new("")
+				set_hist_page(s, s.dialog.bot, 1)
+				set_focus(s, HISTORY_QUERY_FIELD)
+			end
 		elseif act == "hist-page" and val then
 			local bot_name, pg = string.match(val, "^([^\t]+)\t(%d+)$")
 			local n = tonumber(pg)
@@ -5407,6 +5617,10 @@ local panel: BlockDef<any> = {
 					ev.window
 				)
 				s.hist = nil
+				if s.dialog and s.dialog.kind == "history" then
+					s.dialog = nil
+					set_focus(s, nil)
+				end
 			end
 		elseif act == "del-session" and val then
 			local bot_name, sid = string.match(val, "^([^\t]+)\t(.+)$")

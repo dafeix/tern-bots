@@ -17,6 +17,7 @@ mock_api.ui = {
 	button = function(label: string, props: any?): any return { kind = "button", label = label, props = props or {} } end,
 }
 mock_api.pane = { list = function() return {} end }
+mock_api.timer = mock_api.timer or function(_ms: number, _fn: () -> ()) end
 local bots = require("../lib/bots")
 local panel = require("../blocks/panel")
 local tf = require("../lib/textfield")
@@ -876,33 +877,33 @@ test("M5 panel history paginates beyond 150 sessions, lazily loads heads, and re
 			},
 		}
 
-		-- Collapsed: shows 4 items and loads only 4 heads.
-		local v0 = { texts = {}, hist = 0, keys = {} }
-		collect(panel.view(state, state.cx).main, v0)
-		assert(v0.hist == 4, "expected 4 collapsed history rows, got " .. tostring(v0.hist))
-		assert(head_batches[1] == 4, "expected 4 heads loaded when collapsed, got " .. tostring(head_batches[1]))
+		-- H2: the sidebar carries no history rows and loads no heads until the dialog opens.
+		local v_side = { texts = {}, hist = 0, keys = {} }
+		collect(panel.view(state, state.cx).main, v_side)
+		assert(v_side.hist == 0, "sidebar must show no history rows, got " .. tostring(v_side.hist))
+		assert(#head_batches == 0, "sidebar must not load history heads")
 
-		-- Expand page 1: 155 total - 2 open = 153 displayable -> page 1 shows 150.
-		action("toggle-older", "test")
+		-- Dialog page 1: 155 total - 2 open = 153 displayable -> page 1 shows 150 and loads 150 heads.
+		action("open-history", "test")
 		local v1 = { texts = {}, hist = 0, keys = {} }
-		collect(panel.view(state, state.cx).main, v1)
+		collect(panel.view(state, state.cx).layer, v1)
 		assert(v1.hist == 150, "expected 150 history rows on page 1, got " .. tostring(v1.hist))
 		assert(table.find(v1.texts, "1 / 2 · 153 条") ~= nil, "missing page 1 indicator")
-		assert(head_batches[2] == 146, "expected 146 newly loaded heads on page 1, got " .. tostring(head_batches[2]))
+		assert(head_batches[1] == 150, "expected 150 heads loaded on page 1, got " .. tostring(head_batches[1]))
 
 		-- Switch to page 2: shows remaining 3 items!
 		action("hist-page", "test\t2")
 		local v2 = { texts = {}, hist = 0, keys = {} }
-		collect(panel.view(state, state.cx).main, v2)
+		collect(panel.view(state, state.cx).layer, v2)
 		assert(v2.hist == 3, "expected 3 history rows on page 2, got " .. tostring(v2.hist))
 		assert(table.find(v2.texts, "2 / 2 · 153 条") ~= nil, "missing page 2 indicator")
-		assert(head_batches[3] == 3, "expected 3 newly loaded heads on page 2, got " .. tostring(head_batches[3]))
+		assert(head_batches[2] == 3, "expected 3 newly loaded heads on page 2, got " .. tostring(head_batches[2]))
 
 		-- Switching bot resets page back to 1.
 		action("select", "other")
 		action("select", "test")
 		local v3 = { texts = {}, hist = 0, keys = {} }
-		collect(panel.view(state, state.cx).main, v3)
+		collect(panel.view(state, state.cx).layer, v3)
 		assert(v3.hist == 150 and table.find(v3.texts, "1 / 2 · 153 条") ~= nil, "switching bot must reset hist page")
 
 		-- Changing search resets page back to 1.
@@ -913,14 +914,14 @@ test("M5 panel history paginates beyond 150 sessions, lazily loads heads, and re
 			state.cx
 		)
 		local v4 = { texts = {}, hist = 0, keys = {} }
-		collect(panel.view(state, state.cx).main, v4)
+		collect(panel.view(state, state.cx).layer, v4)
 		assert(v4.hist == 150, "search edit must reset hist page")
 
 		-- Page 2 resume-session and del-session locate the 151st+ record from h.list.
 		action("clear-search")
 		action("hist-page", "test\t2")
 		local v_p2 = { texts = {}, hist = 0, keys = {} }
-		collect(panel.view(state, state.cx).main, v_p2)
+		collect(panel.view(state, state.cx).layer, v_p2)
 		local p2_sid: string? = nil
 		for _, k in v_p2.keys do
 			if string.sub(k, 1, 5) == "hist:" then
@@ -981,7 +982,7 @@ test("M5 partial head load timeout keeps unread sessions visible and loaded=fals
 		cb({ status = 124, stdout = out, stderr = "timeout" })
 	end
 	local ok, err = pcall(function()
-		local state = mock_panel()
+		local state, action = mock_panel()
 		mock.kv["window_state:mock"] = {
 			session = 9,
 			panels = { ["1"] = 9 },
@@ -1018,7 +1019,8 @@ test("M5 partial head load timeout keeps unread sessions visible and loaded=fals
 			return out
 		end
 
-		-- First render kicks off partial head load.
+		-- Opening the history dialog kicks off the partial head load.
+		action("open-history", "test")
 		panel.view(state, state.cx)
 		local recs = state.hist.list
 		-- sid-a completed; sid-b was truncated on timeout; sid-c was never returned.
@@ -1030,7 +1032,7 @@ test("M5 partial head load timeout keeps unread sessions visible and loaded=fals
 		assert(state.hist.loaded[recs[3].path] == nil)
 
 		-- Re-render keeps all 3 visible (none falsely hidden as empty).
-		local keys = hist_keys(panel.view(state, state.cx).main)
+		local keys = hist_keys(panel.view(state, state.cx).layer)
 		assert(#keys == 3, "expected all 3 rows visible after partial timeout, got " .. tostring(#keys))
 	end)
 	tern.process.run = orig_run
