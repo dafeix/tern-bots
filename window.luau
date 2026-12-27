@@ -1381,7 +1381,14 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 	if require_owner then
 		local ok_peek, peek = pcall(function() return tern.json.decode(tern.fs.read(path, 1048576)) end)
 		if not ok_peek or type(peek) ~= "table" then return end
-		if peek.op ~= "peers" and peek.op ~= "say" and peek.op ~= "ask" and peek.op ~= "close" and peek.op ~= "gc" then
+		if
+			peek.op ~= "peers"
+			and peek.op ~= "say"
+			and peek.op ~= "ask"
+			and peek.op ~= "close"
+			and peek.op ~= "gc"
+			and peek.op ~= "profile"
+		then
 			return
 		end
 		if type(peek.anchor) == "number" and not find_pane(cx, peek.anchor) then return end
@@ -1834,6 +1841,75 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 				count = #closed,
 			})
 			return
+		end
+		if request.op == "profile" then
+			local sub = request.sub
+			if sub == "list" then
+				local plist, perr = bots.profile_list()
+				if perr then error(perr, 0) end
+				local active_p = select(1, bots.active_profile())
+				local out_list = {}
+				for _, p in plist do
+					table.insert(out_list, {
+						id = p.id,
+						name = p.name,
+						note = p.note,
+						active = p.active,
+						soft_readonly = tern.json.array(bots.soft_readonly_bots(p.id)),
+					})
+				end
+				respond({
+					ok = true,
+					active = if active_p then active_p.id else nil,
+					active_name = if active_p then active_p.name else nil,
+					profiles = tern.json.array(out_list),
+				})
+				return
+			elseif sub == "use" then
+				local target_id = if type(request.id) == "string"
+						and request.id ~= ""
+						and request.id ~= "none"
+					then request.id
+					else nil
+				local res = bots.use_profile(target_id)
+				sync_live_snapshot(cx)
+				tern.chrome.refresh()
+				respond({
+					ok = true,
+					active = if res.active then res.active.id else nil,
+					active_name = if res.active then res.active.name else nil,
+					soft_readonly = tern.json.array(res.soft_readonly),
+				})
+				return
+			elseif sub == "save" then
+				local pname = if type(request.name) == "string" then request.name else ""
+				local pid = if type(request.id) == "string" and request.id ~= "" then request.id else nil
+				local pnote = if type(request.note) == "string" and request.note ~= "" then request.note else nil
+				local activate = request.activate ~= false
+				local saved_id, active_p, soft = bots.save_profile(pid, pname, pnote, activate)
+				sync_live_snapshot(cx)
+				tern.chrome.refresh()
+				respond({
+					ok = true,
+					id = saved_id,
+					active = if active_p then active_p.id else nil,
+					active_name = if active_p then active_p.name else nil,
+					soft_readonly = tern.json.array(soft),
+				})
+				return
+			elseif sub == "delete" then
+				if type(request.id) ~= "string" or request.id == "" then error("delete 须提供预设 ID", 0) end
+				bots.delete_profile(request.id)
+				sync_live_snapshot(cx)
+				tern.chrome.refresh()
+				respond({
+					ok = true,
+					deleted = request.id,
+				})
+				return
+			else
+				error("未知 profile 子命令：" .. tostring(sub), 0)
+			end
 		end
 		local tasks = request.tasks
 		if request.op ~= "dispatch" or type(tasks) ~= "table" or #tasks == 0 or #tasks > 8 then
@@ -3202,6 +3278,8 @@ tern.route.link(function(link: any, cx: WindowCx)
 		if not ok3 then cx:toast("error", "整理记忆失败", tostring(err3)) end
 	elseif payload.op == "sync_schedule" then
 		ensure_auto_tidy_schedule()
+	elseif payload.op == "sync_live" then
+		sync_live_snapshot(cx)
 	elseif payload.op == "bind_here" and type(payload.bot) == "string" then
 		local cwd = focused_cwd(cx)
 		if cwd then

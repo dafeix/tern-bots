@@ -31,6 +31,8 @@ local ADD_DIR_FIELD = "adddir"
 local MCPS_FIELD = "mcps"
 local SKILL_NAME_FIELD = "skillname"
 local SKILL_BODY_FIELD = "skillbody"
+local PROFILE_NAME_FIELD = "profilename"
+local PROFILE_NOTE_FIELD = "profilenote"
 -- No `name:`: Pi then names the skill after its folder, so two new skills never collide.
 local NEW_SKILL_TEXT = "---\ndescription: \n---\n\n# Steps\n"
 local function is_field(ev_id: string?, suffix: string): boolean
@@ -1026,8 +1028,15 @@ local function reload_bots(s: any, periodic: boolean?, catalog: bots.SkillCatalo
 			blobs[m.name] = entry.blob
 		end
 	end
-	local changed = not window_state.equal(s.bots, items) or not window_state.equal(s.blobs, blobs)
+	local plist, perr = bots.profile_list()
+	local active_p = if perr then nil else select(1, bots.active_profile())
+	local changed = not window_state.equal(s.bots, items)
+		or not window_state.equal(s.blobs, blobs)
+		or not window_state.equal(s.profiles, plist)
+		or not window_state.equal(s.active_profile, active_p)
+		or s.profile_error ~= perr
 	s.bots, s.blobs, s.avatar_cache, s.watcher = items, blobs, cache, watcher
+	s.profiles, s.active_profile, s.profile_error = plist, active_p, perr
 	if not periodic then
 		s.hist = nil
 	elseif s.hist then
@@ -1420,6 +1429,47 @@ local function open_settings_dialog(s: any, bot_name: string)
 end
 
 -- One-off Agent/model pick for a new session; bot.json stays untouched.
+local function apply_profile_switch(s: any, id: string?, window_arg: string?)
+	local ok, res = pcall(bots.use_profile, id)
+	if not ok then
+		s.cx:toast("error", "切换预设失败", tostring(res))
+		return
+	end
+	reload_bots(s)
+	dispatch_window(s, { op = "sync_live" }, window_arg)
+	local title = if res.active then "已切换预设 · " .. res.active.name else "已停用预设"
+	local detail = if #res.soft_readonly > 0
+		then table.concat(res.soft_readonly, "、")
+			.. " 在当前 Agent 下为软只读；仅对新会话生效，运行中会话不受影响"
+		else "仅对新会话生效，运行中会话不受影响"
+	s.cx:toast("info", title, detail)
+end
+
+local function open_profile_save_dialog(s: any)
+	s.dialog = {
+		kind = "profile-save",
+		name = tf.new(""),
+		note = tf.new(""),
+		rows = bots.resolve_profile_matrix(nil),
+		err = nil,
+	}
+	set_focus(s, PROFILE_NAME_FIELD)
+end
+
+local function open_profile_manage_dialog(s: any, selected_id: string?)
+	reload_bots(s)
+	local chosen = selected_id
+	if not chosen and s.active_profile then chosen = s.active_profile.id end
+	if not chosen and s.profiles and #s.profiles > 0 then chosen = s.profiles[1].id end
+	s.dialog = {
+		kind = "profile-manage",
+		selected = chosen,
+		rows = if chosen then bots.resolve_profile_matrix(chosen) else bots.resolve_profile_matrix(""),
+		err = s.profile_error,
+	}
+	set_focus(s, nil)
+end
+
 local function open_launch_dialog(s: any, bot_name: string, where: string)
 	local json, config_error = bots.read_json(bot_name)
 	if config_error then
@@ -1452,6 +1502,30 @@ end
 local function close_dialog(s: any)
 	s.dialog = nil
 	set_focus(s, nil)
+end
+
+local function submit_profile_save_dialog(s: any)
+	local d = s.dialog
+	if not d or d.kind ~= "profile-save" then return end
+	local name = string.gsub(d.name.text, "^%s*(.-)%s*$", "%1")
+	local note = string.gsub(d.note.text, "^%s*(.-)%s*$", "%1")
+	if name == "" then
+		d.err = "请输入预设名称（如：公司 · 备用、个人 · 省流）"
+		return
+	end
+	local ok, saved_id, active_p, soft = pcall(bots.save_profile, nil, name, if note ~= "" then note else nil, true)
+	if not ok then
+		d.err = tostring(saved_id)
+		return
+	end
+	reload_bots(s)
+	dispatch_window(s, { op = "sync_live" }, nil)
+	close_dialog(s)
+	local label = if active_p then active_p.name else name
+	local detail = if soft and #soft > 0
+		then "已保存并启用（" .. table.concat(soft, "、") .. " 为软只读）"
+		else "已保存并启用（ID：" .. tostring(saved_id) .. "）"
+	s.cx:toast("info", "预设已保存 · " .. label, detail)
 end
 
 local function submit_launch_dialog(s: any)
@@ -3079,6 +3153,190 @@ local function build_layer(s: any): any?
 				btn("", "dlg-close", { key = "end", variant = "ghost", size = "sm", icon = "x", title = "关闭" }),
 			}),
 		})
+	elseif d.kind == "profile-save" then
+		local matrix_rows: { any } = {}
+		for _, r in (d.rows or {}) do
+			local model_text = r.model or "Agent 默认"
+			if r.fallback_model then
+				model_text ..= "  →  " .. r.fallback_model
+			end
+			table.insert(
+				matrix_rows,
+				ui.el("div", { key = "pm:" .. r.bot, class = "tb-pm-row" }, {
+					ui.el("span", { class = "tb-pm-bot", text = r.bot }),
+					ui.el("span", { class = "tb-pm-agent", text = bots.AGENT_LABELS[r.agent] or r.agent }),
+					ui.el("span", { class = "tb-pm-model", text = model_text, title = model_text }),
+					if r.read_only_mode == "hard"
+						then ui.el("span", { class = "tb-pm-ro hard", text = "只读" })
+						elseif r.read_only_mode == "soft" then ui.el(
+							"span",
+							{ class = "tb-pm-ro soft", text = "软只读" }
+						)
+						else nil,
+				})
+			)
+		end
+		local body: { any } = {}
+		if d.err then table.insert(body, ui.el("div", { class = "tb-err", text = d.err })) end
+		table.insert(
+			body,
+			ui.el("div", { key = "pnf", class = "tb-field" }, {
+				ui.el("span", {
+					class = "tb-label",
+					text = "预设名称（将保存当前全部 Bot 的 Agent 与主备模型）",
+				}),
+				ui.node("input", {
+					key = PROFILE_NAME_FIELD,
+					text = d.name.text,
+					cursor = tf.utf16(d.name),
+					placeholder = "例如：个人 · 混合 / 公司 · 备用",
+				}),
+				ui.el("span", { class = "tb-label", text = "说明（可选）" }),
+				ui.node("input", {
+					key = PROFILE_NOTE_FIELD,
+					text = d.note.text,
+					cursor = tf.utf16(d.note),
+					placeholder = "例如：Codex 只读 + AGY Helium",
+				}),
+			})
+		)
+		table.insert(
+			body,
+			ui.el("div", { key = "pm", class = "tb-field" }, {
+				ui.el("span", {
+					class = "tb-label",
+					text = "将保存的当前模型配置（共 " .. tostring(#matrix_rows) .. " 个 Bot）",
+				}),
+				ui.el("div", { class = "tb-pm-list" }, matrix_rows),
+			})
+		)
+		local foot = ui.el("div", { key = "foot", class = "tb-foot" }, {
+			ui.el("div", { class = "tb-grow" }),
+			btn("取消", "dlg-close"),
+			btn("保存并启用", "profile-save-go", { variant = "primary", icon = "check" }),
+		})
+		return ui.col({
+			ui.node("overlay", {
+				key = "dlg",
+				head = "将当前配置存为新预设",
+				icon = "sparkle",
+				size = "md",
+				modal = true,
+				["end"] = "layer.dlg.end",
+				foot = "layer.dlg.foot",
+			}, {
+				ui.node("scroll", { key = "form" }, body),
+				foot,
+				btn("", "dlg-close", { key = "end", variant = "ghost", size = "sm", icon = "x", title = "关闭" }),
+			}),
+		})
+	elseif d.kind == "profile-manage" then
+		local plist = s.profiles or {}
+		local sel_def: bots.ProfileSummary? = nil
+		local chips: { any } = {}
+		for _, p in plist do
+			if p.id == d.selected then sel_def = p end
+			table.insert(
+				chips,
+				ui.el("button", {
+					key = "pchip:" .. p.id,
+					class = "tb-tpl-chip" .. (if d.selected == p.id then " on" else ""),
+					title = if p.note ~= "" then p.note else p.id,
+					actions = { click = "profile-manage-sel=" .. p.id },
+				}, {
+					ui.el("span", { text = (if p.active then "✓ " else "") .. p.name }),
+				})
+			)
+		end
+		local matrix_rows: { any } = {}
+		for _, r in (d.rows or {}) do
+			local model_text = r.model or "Agent 默认"
+			if r.fallback_model then
+				model_text ..= "  →  " .. r.fallback_model .. (if not r.fallback_auto then " (手动)" else "")
+			end
+			table.insert(
+				matrix_rows,
+				ui.el("div", { key = "pm:" .. r.bot, class = "tb-pm-row" }, {
+					ui.el("span", { class = "tb-pm-bot", text = r.bot }),
+					ui.el("span", { class = "tb-pm-agent", text = bots.AGENT_LABELS[r.agent] or r.agent }),
+					ui.el("span", { class = "tb-pm-model", text = model_text, title = model_text }),
+					if r.read_only_mode == "hard"
+						then ui.el("span", { class = "tb-pm-ro hard", text = "物理只读" })
+						elseif r.read_only_mode == "soft" then ui.el(
+							"span",
+							{ class = "tb-pm-ro soft", text = "软只读" }
+						)
+						else nil,
+				})
+			)
+		end
+		local body: { any } = {}
+		if d.err then table.insert(body, ui.el("div", { class = "tb-err", text = d.err })) end
+		if #chips > 0 then
+			table.insert(
+				body,
+				ui.el("div", { key = "plist", class = "tb-field" }, {
+					ui.el("span", { class = "tb-label", text = "已有预设（点击查看各 Bot 生效模型）" }),
+					ui.el("div", { class = "tb-mem-tabs" }, chips),
+				})
+			)
+		else
+			table.insert(
+				body,
+				ui.el("div", {
+					class = "tb-label",
+					text = "还没有保存任何预设，点击下方「另存为新预设」即可从当前配置创建。",
+				})
+			)
+		end
+		if sel_def then
+			local meta_line = "ID: " .. sel_def.id .. (if sel_def.note ~= "" then " · " .. sel_def.note else "")
+			table.insert(
+				body,
+				ui.el("div", { key = "pinfo", class = "tb-field" }, {
+					ui.el("span", { class = "tb-label", text = meta_line }),
+					ui.el("div", { class = "tb-pm-list" }, matrix_rows),
+				})
+			)
+		end
+		local foot_kids: { any } = {
+			btn("另存为新预设…", "profile-save-open", { size = "sm", icon = "plus" }),
+		}
+		if sel_def then
+			table.insert(
+				foot_kids,
+				btn("用当前覆盖更新", "profile-manage-overwrite=" .. sel_def.id, { size = "sm" })
+			)
+			table.insert(
+				foot_kids,
+				btn("删除", "profile-manage-del=" .. sel_def.id, { size = "sm", variant = "danger" })
+			)
+		end
+		table.insert(foot_kids, ui.el("div", { class = "tb-grow" }))
+		if sel_def and not sel_def.active then
+			table.insert(
+				foot_kids,
+				btn("启用此预设", "profile-manage-use=" .. sel_def.id, { variant = "primary", icon = "check" })
+			)
+		else
+			table.insert(foot_kids, btn("关闭", "dlg-close"))
+		end
+		local foot = ui.el("div", { key = "foot", class = "tb-foot" }, foot_kids)
+		return ui.col({
+			ui.node("overlay", {
+				key = "dlg",
+				head = "管理预设",
+				icon = "sliders",
+				size = "md",
+				modal = true,
+				["end"] = "layer.dlg.end",
+				foot = "layer.dlg.foot",
+			}, {
+				ui.node("scroll", { key = "form" }, body),
+				foot,
+				btn("", "dlg-close", { key = "end", variant = "ghost", size = "sm", icon = "x", title = "关闭" }),
+			}),
+		})
 	elseif d.kind == "settings" then
 		local caps = bots.capabilities(d.agent)
 		local mcp_notice: string? = nil
@@ -3222,6 +3480,15 @@ local function build_layer(s: any): any?
 		)
 
 		local fields: { any } = {
+			if s.active_profile
+				then ui.el("div", {
+					key = "profile-note",
+					class = "tb-profile-hint",
+					text = "当前预设「"
+						.. s.active_profile.name
+						.. "」：修改 Agent 与主备模型将写入此预设，其余设置仍写入 bot.json。",
+				})
+				else nil,
 			ui.el("div", { key = "agent", class = "tb-field" }, {
 				ui.el("span", { class = "tb-label", text = "Agent（仅影响新会话）" }),
 				ui.el("div", { class = "tb-mem-tabs" }, agent_chips),
@@ -3594,11 +3861,56 @@ local panel: BlockDef<any> = {
 			})
 		end
 
-		local header = ui.el("div", { key = "nav", class = "tb-nav" }, {
-			ui.el("div", { class = "tb-heading" }, {
+		local header_left: any
+		if not cloud then
+			local active_p = s.active_profile
+			local pmenu: { any } = {}
+			for _, p in (s.profiles or {}) do
+				local pdesc = if p.note ~= "" then (p.name .. " · " .. p.note) else p.name
+				table.insert(pmenu, {
+					id = "profile-use=" .. p.id,
+					label = (if p.active then "✓ " else "  ") .. pdesc,
+					icon = "sparkle",
+				})
+			end
+			table.insert(pmenu, {
+				id = "profile-use-none",
+				label = (if not active_p then "✓ " else "  ") .. "不使用预设（bot.json）",
+				icon = "sliders",
+			})
+			table.insert(
+				pmenu,
+				{ id = "profile-save-open", label = "将当前配置存为新预设…", icon = "plus" }
+			)
+			table.insert(pmenu, { id = "profile-manage-open", label = "管理预设…", icon = "sliders" })
+			local pill_text = if s.profile_error then "预设异常" elseif active_p then active_p.name else "Bots"
+			local pill_title = if s.profile_error
+				then "profiles.json 异常：" .. s.profile_error
+				elseif active_p then ("当前预设：" .. active_p.name .. (if active_p.note ~= ""
+					then " · " .. active_p.note
+					else "") .. "（点击切换或保存新预设）")
+				else "点击切换预设或将当前配置存为预设"
+			header_left = ui.el("div", { class = "tb-heading" }, {
+				ui.el("button", {
+					key = "profile-btn",
+					class = "tb-profile-btn" .. (if s.profile_error then " err" elseif active_p then " active" else ""),
+					title = pill_title,
+					actions = { menu = pmenu },
+				}, {
+					ui.node("icon", { name = "sparkle" }),
+					ui.el("span", { class = "tb-title", text = pill_text }),
+					ui.el("span", { class = "tb-profile-caret", text = "▾" }),
+				}),
+			})
+		else
+			header_left = ui.el("div", { class = "tb-heading" }, {
 				ui.node("icon", { name = "sparkle" }),
 				ui.el("span", { class = "tb-title", text = "Bots" }),
-			}),
+			})
+		end
+
+		local header = ui.el("div", { key = "nav", class = "tb-nav" }, {
+			header_left,
 			btn("", "toggle-search", {
 				variant = if source.search_open then "on" else "ghost",
 				size = "sm",
@@ -4063,6 +4375,10 @@ local panel: BlockDef<any> = {
 				target = "layer.dlg.sform.snf.skillname"
 			elseif req == SKILL_BODY_FIELD then
 				target = "layer.dlg.sform.sbf.skillbody"
+			elseif req == PROFILE_NAME_FIELD then
+				target = "layer.dlg.form.pnf.profilename"
+			elseif req == PROFILE_NOTE_FIELD then
+				target = "layer.dlg.form.pnf.profilenote"
 			elseif req == "feishu-find" then
 				target = "layer.dlg.find.feishu-find"
 			elseif req == "feishu-alias" then
@@ -4102,6 +4418,31 @@ local panel: BlockDef<any> = {
 			elseif d.kind == "feishu-profile" then
 				local field = d.fields[s.focus]
 				return if field then tf.key(field, k, false) else true
+			elseif d.kind == "profile-save" then
+				if s.focus == PROFILE_NAME_FIELD then
+					if k.name == "tab" then
+						set_focus(s, PROFILE_NOTE_FIELD)
+						return true
+					end
+					if k.name == "enter" then
+						submit_profile_save_dialog(s)
+						return true
+					end
+					return tf.key(d.name, k, false)
+				elseif s.focus == PROFILE_NOTE_FIELD then
+					if k.name == "tab" then
+						set_focus(s, PROFILE_NAME_FIELD)
+						return true
+					end
+					if k.name == "enter" then
+						submit_profile_save_dialog(s)
+						return true
+					end
+					return tf.key(d.note, k, false)
+				end
+				return true
+			elseif d.kind == "profile-manage" then
+				return true
 			elseif d.kind == "launch" then
 				if s.focus ~= LAUNCH_FIELD then return true end
 				if k.name == "enter" then
@@ -4395,6 +4736,10 @@ local panel: BlockDef<any> = {
 				s.focus = SKILL_NAME_FIELD
 			elseif is_field(ev.id, SKILL_BODY_FIELD) then
 				s.focus = SKILL_BODY_FIELD
+			elseif is_field(ev.id, PROFILE_NAME_FIELD) then
+				s.focus = PROFILE_NAME_FIELD
+			elseif is_field(ev.id, PROFILE_NOTE_FIELD) then
+				s.focus = PROFILE_NOTE_FIELD
 			elseif s.dialog and s.dialog.kind == "feishu-add" and is_field(ev.id, "feishu-find") then
 				s.focus = "feishu-find"
 			elseif s.dialog and s.dialog.kind == "feishu-profile" then
@@ -4422,7 +4767,13 @@ local panel: BlockDef<any> = {
 				end
 			elseif is_field(ev.id, "ask") then
 				target_field = s.ask
-			elseif s.dialog and s.dialog.kind == "new" and is_field(ev.id, NEW_NAME_FIELD) then
+			elseif
+				s.dialog
+				and (
+					(s.dialog.kind == "new" and is_field(ev.id, NEW_NAME_FIELD))
+					or (s.dialog.kind == "profile-save" and is_field(ev.id, PROFILE_NAME_FIELD))
+				)
+			then
 				target_field = s.dialog.name
 			elseif
 				s.dialog
@@ -4443,6 +4794,8 @@ local panel: BlockDef<any> = {
 			elseif s.dialog and s.dialog.kind == "skills" and is_field(ev.id, SKILL_BODY_FIELD) then
 				target_field = s.dialog.body
 				multiline = true
+			elseif s.dialog and s.dialog.kind == "profile-save" and is_field(ev.id, PROFILE_NOTE_FIELD) then
+				target_field = s.dialog.note
 			elseif
 				s.dialog
 				and (
@@ -4644,6 +4997,108 @@ local panel: BlockDef<any> = {
 			if bot_name then
 				if s.new_pick then s.new_pick[bot_name] = nil end
 				open_launch_dialog(s, bot_name, where)
+			end
+		elseif act == "profile-use" and val then
+			apply_profile_switch(s, val, ev.window)
+		elseif act == "profile-use-none" then
+			apply_profile_switch(s, nil, ev.window)
+		elseif act == "profile-save-open" then
+			open_profile_save_dialog(s)
+		elseif act == "profile-save-go" and s.dialog and s.dialog.kind == "profile-save" then
+			submit_profile_save_dialog(s)
+		elseif act == "profile-manage-open" then
+			open_profile_manage_dialog(s, nil)
+		elseif act == "profile-manage-sel" and val and s.dialog and s.dialog.kind == "profile-manage" then
+			s.dialog.selected = val
+			s.dialog.rows = bots.resolve_profile_matrix(val)
+			s.dialog.err = nil
+		elseif act == "profile-manage-use" and val and s.dialog and s.dialog.kind == "profile-manage" then
+			apply_profile_switch(s, val, ev.window)
+			close_dialog(s)
+		elseif act == "profile-manage-overwrite" and val and s.dialog and s.dialog.kind == "profile-manage" then
+			local target: bots.ProfileSummary? = nil
+			for _, p in (s.profiles or {}) do
+				if p.id == val then
+					target = p
+					break
+				end
+			end
+			if target then
+				local pdef = target :: bots.ProfileSummary
+				confirm_action(
+					s,
+					"用当前配置覆盖预设？",
+					"将用当前所有 Bot 的生效模型覆盖预设「"
+						.. pdef.name
+						.. "」（"
+						.. pdef.id
+						.. "）。",
+					"确认覆盖",
+					function()
+						local ok, err = pcall(
+							bots.save_profile,
+							pdef.id,
+							pdef.name,
+							if pdef.note ~= "" then pdef.note else nil,
+							pdef.active
+						)
+						if not ok then
+							s.cx:toast("error", "覆盖预设失败", tostring(err))
+							return
+						end
+						reload_bots(s)
+						if s.dialog and s.dialog.kind == "profile-manage" then
+							s.dialog.rows = bots.resolve_profile_matrix(pdef.id)
+						end
+						s.cx:toast("info", "已更新预设", pdef.name)
+					end
+				)
+			end
+		elseif act == "profile-manage-del" and val and s.dialog and s.dialog.kind == "profile-manage" then
+			local target: bots.ProfileSummary? = nil
+			for _, p in (s.profiles or {}) do
+				if p.id == val then
+					target = p
+					break
+				end
+			end
+			if target then
+				local pdef = target :: bots.ProfileSummary
+				confirm_action(
+					s,
+					"删除预设？",
+					"删除「"
+						.. pdef.name
+						.. "」（"
+						.. pdef.id
+						.. "）不会改动任何 bot.json。"
+						.. (
+							if pdef.active
+								then "该预设当前处于启用状态，删除后将自动退回直接读取 bot.json。"
+								else ""
+						),
+					"确认删除",
+					function()
+						local ok, err = pcall(bots.delete_profile, pdef.id)
+						if not ok then
+							s.cx:toast("error", "删除预设失败", tostring(err))
+							return
+						end
+						reload_bots(s)
+						dispatch_window(s, { op = "sync_live" }, ev.window)
+						if s.dialog and s.dialog.kind == "profile-manage" then
+							local next_sel = if s.active_profile
+								then s.active_profile.id
+								elseif s.profiles and #s.profiles > 0 then s.profiles[1].id
+								else nil
+							s.dialog.selected = next_sel
+							s.dialog.rows = if next_sel
+								then bots.resolve_profile_matrix(next_sel)
+								else bots.resolve_profile_matrix("")
+						end
+						s.cx:toast("info", "已删除预设", pdef.name)
+					end
+				)
 			end
 		elseif act == "launch-agent" and val and s.dialog and s.dialog.kind == "launch" then
 			local d = s.dialog

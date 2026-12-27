@@ -3,10 +3,24 @@
 -- Used by both host.luau (sidebar block) and window.luau (commands, Carly, launcher).
 
 local tern_types = require("./tern_types")
+local profiles = require("./profiles")
 type Child = tern_types.Child
 type TimerHandle = tern_types.TimerHandle
 type WindowCx = tern_types.WindowCx
 local tern: tern_types.Api = tern
+
+export type ProfileSummary = profiles.Summary
+export type ProfileStore = profiles.Store
+export type ProfileBotRow = {
+	bot: string,
+	agent: string,
+	model: string?,
+	fallback_agent: string,
+	fallback_model: string?,
+	fallback_auto: boolean,
+	read_only_intent: boolean,
+	read_only_mode: string,
+}
 
 local HOME = tern.getenv("HOME") or ""
 local BOTS = HOME .. "/bots"
@@ -337,10 +351,112 @@ local function read_config(dir: string): (Config, string?, string?)
 	return out, err, nil
 end
 
-function bots.read_json(name: string): (Config, string?)
+function bots.read_raw_json(name: string): (Config, string?)
 	local config, err = read_config(bots.dir(name))
 	return config, err
 end
+
+local function overlay_with_store(
+	name: string,
+	raw: Config,
+	err: string?,
+	store: profiles.Store,
+	perr: string?
+): (Config, string?)
+	local combined_err = err or perr
+	local out = if not perr and store.active then profiles.resolve(store, name, raw) else raw
+	if combined_err then config_errors[out] = combined_err end
+	return out, combined_err
+end
+
+function bots.read_json(name: string): (Config, string?)
+	local raw, err = read_config(bots.dir(name))
+	local store, perr = profiles.read(bots.ROOT)
+	return overlay_with_store(name, raw, err, store, perr)
+end
+
+local function read_all_raw_bots(): { [string]: Config }
+	local out: { [string]: Config } = {}
+	for _, n in bots.list_names() do
+		local raw = read_config(bots.dir(n))
+		out[n] = raw
+	end
+	return out
+end
+
+function bots.profiles_store(): (profiles.Store, string?) return profiles.read(bots.ROOT) end
+
+function bots.profile_list(): ({ profiles.Summary }, string?)
+	local st, err = profiles.read(bots.ROOT)
+	return profiles.list(st), err
+end
+
+function bots.active_profile(): (profiles.Summary?, string?)
+	local st, err = profiles.read(bots.ROOT)
+	if err then return nil, err end
+	return profiles.active_summary(st), nil
+end
+
+function bots.soft_readonly_bots(profile_id: string?): { string }
+	local st, err = profiles.read(bots.ROOT)
+	if err then return {} end
+	return profiles.soft_readonly_bots(st, profile_id, read_all_raw_bots())
+end
+
+function bots.resolve_profile_matrix(profile_id: string?): { ProfileBotRow }
+	local st, err = profiles.read(bots.ROOT)
+	local rows: { ProfileBotRow } = {}
+	for _, n in bots.list_names() do
+		local raw = read_config(bots.dir(n))
+		local cfg = if not err and profile_id ~= "" then profiles.resolve(st, n, raw, profile_id) else raw
+		local agent = agent_for(cfg)
+		local intent = raw.readOnly == true
+		local ro_mode = if not intent then "none" elseif bots.capabilities(agent).read_only then "hard" else "soft"
+		table.insert(rows, {
+			bot = n,
+			agent = agent,
+			model = if type(cfg.model) == "string" and cfg.model ~= "" then cfg.model else nil,
+			fallback_agent = bots.fallback_agent(cfg),
+			fallback_model = bots.fallback_model(cfg),
+			fallback_auto = cfg.fallbackAuto ~= false,
+			read_only_intent = intent,
+			read_only_mode = ro_mode,
+		})
+	end
+	return rows
+end
+
+function bots.use_profile(id: string?): { active: profiles.Summary?, soft_readonly: { string } }
+	local st = profiles.set_active(bots.ROOT, id)
+	local soft = profiles.soft_readonly_bots(st, st.active, read_all_raw_bots())
+	return {
+		active = profiles.active_summary(st),
+		soft_readonly = soft,
+	}
+end
+
+function bots.save_profile(
+	id: string?,
+	name: string,
+	note: string?,
+	activate: boolean?
+): (string, profiles.Summary?, { string })
+	local st_cur, perr = profiles.read(bots.ROOT)
+	if perr then error("保存预设失败：" .. perr, 0) end
+	local snapshot: { [string]: Config } = {}
+	local raw_bots: { [string]: Config } = {}
+	for _, n in bots.list_names() do
+		local raw, rerr = read_config(bots.dir(n))
+		if rerr then error("保存预设失败：" .. n .. " 的配置损坏：" .. rerr, 0) end
+		raw_bots[n] = raw
+		snapshot[n] = if st_cur.active then profiles.resolve(st_cur, n, raw) else raw
+	end
+	local saved_id, next_st = profiles.save_snapshot(bots.ROOT, id, name, note, snapshot, activate)
+	local soft = profiles.soft_readonly_bots(next_st, saved_id, raw_bots)
+	return saved_id, profiles.active_summary(next_st), soft
+end
+
+function bots.delete_profile(id: string): profiles.Store return profiles.delete(bots.ROOT, id) end
 
 -- Enforces dispatch boundaries for a bot-originated dispatch:
 --   1. Cannot dispatch to itself or an ancestor bot in the active chain (prevents cycles).
@@ -395,11 +511,34 @@ local function write_config_copy(path: string, text: string)
 end
 
 function bots.write_json(name: string, patch: { [string]: any }): boolean
+	local model_patch: { [string]: any } = {}
+	local base_patch: { [string]: any } = {}
+	for k, v in patch do
+		if profiles.is_model_key(k) then
+			model_patch[k] = v
+		else
+			base_patch[k] = v
+		end
+	end
 	local dir = bots.dir(name)
 	local main, journal = dir .. "/bot.json", dir .. "/" .. JOURNAL
 	local cur, read_err, recovery = read_config(dir)
 	if read_err then error("保存配置失败：" .. read_err, 0) end
-	for k, v in patch do
+	local route_to_profile = false
+	if next(model_patch) ~= nil then
+		local st, perr = profiles.read(bots.ROOT)
+		if perr then error("保存配置失败：" .. perr, 0) end
+		if st.active ~= nil then
+			route_to_profile = true
+		else
+			for k, v in model_patch do
+				base_patch[k] = v
+			end
+		end
+	end
+	if route_to_profile then profiles.patch_bot(bots.ROOT, name, model_patch) end
+	if next(base_patch) == nil then return true end
+	for k, v in base_patch do
 		if v == tern.json.null then
 			cur[k] = nil
 		else
@@ -1022,10 +1161,12 @@ end
 function bots.list(catalog_opt: SkillCatalog?): { BotMeta }
 	local out: { BotMeta } = {}
 	local catalog = catalog_opt
+	local store, perr = profiles.read(bots.ROOT)
 	for _, name in bots.list_names() do
-		local json, err = bots.read_json(name)
+		local raw, err = read_config(bots.dir(name))
+		local json, combined_err = overlay_with_store(name, raw, err, store, perr)
 		if not catalog and bots.read_skill_config(json).mode ~= "inherit" then catalog = bots.scan_skill_catalog() end
-		table.insert(out, bot_meta(name, json, err, catalog))
+		table.insert(out, bot_meta(name, json, combined_err, catalog))
 	end
 	return out
 end

@@ -11,6 +11,7 @@ Usage:
   botctl.sh log [--thread ID] [--parent PANE] [--limit N]
   botctl.sh close <pane...> [--force]
   botctl.sh gc [--idle-sec N] [--bot 名字]
+  botctl.sh profile list | use <id|none> | save <id> <name> [--note "..."] [--no-activate] | delete <id>
   botctl.sh dispatch [--async] < tasks.json
   botctl.sh status <job_id>
   botctl.sh wait <job_id> [timeout_sec]
@@ -21,7 +22,8 @@ peers / say / ask / log / close / gc:
   ask   喊话并等待本轮回复返回（默认 120s，支持 10-600s）；
   log   查看 ~/bots/.intercom/log.jsonl 统一对讲流水（零开销，不唤醒 Bot）；
   close 主动关闭指定 dispatch 分块（保护手动会话；非空闲需 --force）；
-  gc    清理空闲达到 N 秒（默认 0）的后台停靠 dispatch 分块。
+  gc    清理空闲达到 N 秒（默认 0）的后台停靠 dispatch 分块；
+  profile 管理 ~/bots/profiles.json 预设（叠加层，不覆盖各 bot.json；仅对新会话生效）。
 
 tasks.json:
   {"timeout":秒(10-3600，默认115),"async":false,"tasks":[{"bot":"名字","cwd":"/绝对目录","prompt":"…","pane":可选复用分块ID,"keep_pane":false,"model":"可选","fallback_model":"可选"}]}
@@ -54,6 +56,11 @@ force_flag=false
 close_panes=()
 gc_idle_sec=0
 gc_bot=""
+profile_sub=""
+profile_id=""
+profile_name=""
+profile_note=""
+profile_activate=true
 
 case $op in
   list)
@@ -163,6 +170,34 @@ PY
       esac
     done
     ;;
+  profile)
+    [[ $# -ge 1 ]] || usage
+    profile_sub=$1
+    shift
+    case $profile_sub in
+      list)
+        [[ $# == 0 ]] || usage
+        ;;
+      use|delete)
+        [[ $# == 1 ]] || usage
+        profile_id=$1
+        ;;
+      save)
+        [[ $# -ge 2 ]] || usage
+        profile_id=$1
+        profile_name=$2
+        shift 2
+        while [[ $# -gt 0 ]]; do
+          case $1 in
+            --note) [[ $# -ge 2 ]] || usage; profile_note=$2; shift 2 ;;
+            --no-activate) profile_activate=false; shift ;;
+            *) usage ;;
+          esac
+        done
+        ;;
+      *) usage ;;
+    esac
+    ;;
   dispatch)
     while [[ $# -gt 0 ]]; do
       case $1 in
@@ -196,7 +231,7 @@ esac
 
 umask 077
 use_ic_queue=false
-if [[ $op == peers || $op == say || $op == ask || $op == close || $op == gc ]]; then
+if [[ $op == peers || $op == say || $op == ask || $op == close || $op == gc || $op == profile ]]; then
   use_ic_queue=true
   mkdir -p "$HOME/bots/.ic-queue"
   chmod 700 "$HOME/bots/.ic-queue"
@@ -250,6 +285,13 @@ elif [[ $op == gc ]]; then
   jq -nc --argjson idle_sec "$gc_idle_sec" --arg bot "$gc_bot" \
     --arg pane "${TERN_PANE-}" \
     '{op:"gc",idle_sec:$idle_sec,bot:(if $bot == "" then null else $bot end),anchor:(if $pane == "" then null else ($pane | tonumber) end)} | del(.bot | select(. == null)) | del(.anchor | select(. == null))' \
+    > "$request_dir/request.json"
+elif [[ $op == profile ]]; then
+  timeout=30
+  jq -nc --arg sub "$profile_sub" --arg id "$profile_id" --arg name "$profile_name" \
+    --arg note "$profile_note" --argjson activate "$profile_activate" \
+    --arg pane "${TERN_PANE-}" \
+    '{op:"profile",sub:$sub,id:(if $id == "" then null else $id end),name:(if $name == "" then null else $name end),note:(if $note == "" then null else $note end),activate:$activate,anchor:(if $pane == "" then null else ($pane | tonumber) end)} | del(.id | select(. == null)) | del(.name | select(. == null)) | del(.note | select(. == null)) | del(.anchor | select(. == null))' \
     > "$request_dir/request.json"
 else
   gen_job_id=$(python3 -B "$job_store" uuid)

@@ -1,0 +1,283 @@
+--!strict
+local mock = require("./mock_tern")
+-- selene: allow(incorrect_standard_library_use)
+tern = mock.api
+local bots = require("../lib/bots")
+local profiles = require("../lib/profiles")
+
+local ROOT = "/mock home/bots"
+local PROFILES_FILE = ROOT .. "/profiles.json"
+local PROFILES_JOURNAL = ROOT .. "/.profiles.json.journal"
+local passed = 0
+
+local function add_bot(name: string, cfg: { [string]: any })
+	local dir = ROOT .. "/" .. name
+	mock.directories[ROOT] = mock.directories[ROOT] or {}
+	table.insert(mock.directories[ROOT], name)
+	mock.directories[dir] = { "SOUL.md", "MEMORY.md", "bot.json" }
+	mock.files[dir .. "/SOUL.md"] = "# " .. name .. "\n测试角色"
+	mock.files[dir .. "/MEMORY.md"] = "# Memory\n"
+	cfg.name = name
+	mock.files[dir .. "/bot.json"] = mock.encode(cfg) .. "\n"
+end
+
+local function test(name: string, run: () -> ())
+	mock.reset()
+	mock.directories[ROOT] = {}
+	add_bot("嘎子", {
+		agent = "omp",
+		model = "envision/gpt-6.2-sol",
+		fallbackModel = "envision_xbpm/gpt-6.3-astra",
+		role = "统筹",
+	})
+	add_bot("翠花", {
+		agent = "omp",
+		model = "envision/glm-5.3",
+		fallbackModel = "envision_xbpm/deepseek-v4-pro",
+		readOnly = true,
+		role = "审查",
+	})
+	add_bot("铁柱", {
+		agent = "omp",
+		model = "envision_xbpm/gpt-6.2-sol",
+		fallbackModel = "envision/gpt-6.2-sol",
+		role = "实现",
+	})
+	local ok, why = pcall(run)
+	assert(ok, name .. ": " .. tostring(why))
+	passed += 1
+	print("ok - " .. name)
+end
+
+test("missing profiles.json keeps existing bot.json behavior intact", function()
+	local st, err = bots.profiles_store()
+	assert(err == nil)
+	assert(st.active == nil)
+	assert(#st.order == 0)
+	local gz, gerr = bots.read_json("嘎子")
+	assert(gerr == nil)
+	assert(gz.agent == "omp")
+	assert(gz.model == "envision/gpt-6.2-sol")
+	assert(gz.fallbackModel == "envision_xbpm/gpt-6.3-astra")
+end)
+
+test("defaults and overrides overlay without mutating bot.json and clear stale fallbacks", function()
+	mock.files[PROFILES_FILE] = mock.encode({
+		version = 1,
+		active = "personal-mix",
+		order = { "personal-mix", "personal-agy" },
+		profiles = {
+			["personal-mix"] = {
+				name = "个人 · 混合",
+				note = "Codex 只读 + AGY Helium",
+				defaults = {
+					agent = "agy",
+					model = "gemini-helium-high",
+					fallbackModel = "gemini-helium-medium",
+				},
+				overrides = {
+					["嘎子"] = {
+						agent = "omp",
+						model = "aiclient2api-codex/gpt-6.2-sol",
+						fallbackAgent = "agy",
+						fallbackModel = "gemini-helium-high",
+					},
+					["翠花"] = {
+						agent = "omp",
+						model = "aiclient2api-codex/gpt-6.2-sol",
+					},
+				},
+			},
+			["personal-agy"] = {
+				name = "个人 · 全 AGY",
+				defaults = { agent = "agy", model = "gemini-helium-high" },
+				overrides = {
+					["嘎子"] = { agent = "omp", model = "aiclient2api-codex/gpt-6.2-sol" },
+				},
+			},
+		},
+	})
+
+	local gz = bots.read_json("嘎子")
+	assert(gz.agent == "omp")
+	assert(gz.model == "aiclient2api-codex/gpt-6.2-sol")
+	assert(gz.fallbackAgent == "agy")
+	assert(gz.fallbackModel == "gemini-helium-high")
+	assert(gz.role == "统筹")
+
+	-- 翠花 overrides primary without fallback -> clears both raw fallback AND defaults.fallbackModel
+	local ch = bots.read_json("翠花")
+	assert(ch.agent == "omp")
+	assert(ch.model == "aiclient2api-codex/gpt-6.2-sol")
+	assert(ch.fallbackModel == nil)
+	assert(ch.fallbackAgent == nil)
+	assert(ch.readOnly == true)
+
+	-- 铁柱 inherits defaults
+	local tz = bots.read_json("铁柱")
+	assert(tz.agent == "agy")
+	assert(tz.model == "gemini-helium-high")
+	assert(tz.fallbackModel == "gemini-helium-medium")
+
+	-- Raw bot.json stays completely untouched
+	local raw_tz = bots.read_raw_json("铁柱")
+	assert(raw_tz.agent == "omp")
+	assert(raw_tz.model == "envision_xbpm/gpt-6.2-sol")
+end)
+
+test("soft read-only degrades under AGY and auto-restores physical read-only under OMP", function()
+	mock.files[PROFILES_FILE] = mock.encode({
+		version = 1,
+		active = "personal-agy",
+		order = { "personal-agy", "personal-mix" },
+		profiles = {
+			["personal-agy"] = {
+				name = "个人 · 全 AGY",
+				defaults = { agent = "agy", model = "gemini-helium-high" },
+			},
+			["personal-mix"] = {
+				name = "个人 · 混合",
+				defaults = { agent = "agy", model = "gemini-helium-high" },
+				overrides = {
+					["翠花"] = { agent = "omp", model = "aiclient2api-codex/gpt-6.2-sol" },
+				},
+			},
+		},
+	})
+
+	-- Under personal-agy: 翠花 has readOnly intent in bot.json, degrades to soft read-only and still launches on AGY
+	local soft = bots.soft_readonly_bots("personal-agy")
+	assert(#soft == 1 and soft[1] == "翠花")
+	local meta_agy = bots.get_meta("翠花")
+	assert(meta_agy.agent == "agy")
+	assert(meta_agy.read_only == false)
+	local cmd_agy, _, actual_agy = bots.build_command("翠花", nil, "审一下", nil, 1)
+	assert(actual_agy == "agy")
+	assert(string.find(cmd_agy, "--model 'gemini-helium-high'", 1, true) ~= nil)
+
+	-- Switch to personal-mix: 翠花 returns to OMP and physical read-only automatically revives
+	local res = bots.use_profile("personal-mix")
+	assert(res.active and res.active.id == "personal-mix")
+	assert(#res.soft_readonly == 0)
+	local meta_omp = bots.get_meta("翠花")
+	assert(meta_omp.agent == "omp")
+	assert(meta_omp.read_only == true)
+	local cmd_omp, _, actual_omp = bots.build_command("翠花", nil, "审一下", nil, 1)
+	assert(actual_omp == "omp")
+	assert(string.find(cmd_omp, "--tools ", 1, true) ~= nil)
+	assert(string.find(cmd_omp, "--model 'aiclient2api-codex/gpt-6.2-sol'", 1, true) ~= nil)
+end)
+
+test("write_json routes model keys to active profile and non-model keys to bot.json", function()
+	mock.files[PROFILES_FILE] = mock.encode({
+		version = 1,
+		active = "personal-mix",
+		order = { "personal-mix" },
+		profiles = {
+			["personal-mix"] = {
+				name = "个人 · 混合",
+				defaults = { agent = "agy", model = "gemini-helium-high" },
+			},
+		},
+	})
+
+	bots.write_json("铁柱", {
+		model = "gemini-neon-high",
+		autoTidy = true,
+	})
+
+	-- Effective config sees both changes
+	local eff = bots.read_json("铁柱")
+	assert(eff.model == "gemini-neon-high")
+	assert(eff.autoTidy == true)
+
+	-- Raw bot.json got autoTidy, NOT the profile model override
+	local raw = bots.read_raw_json("铁柱")
+	assert(raw.autoTidy == true)
+	assert(raw.model == "envision_xbpm/gpt-6.2-sol")
+
+	-- Deactivating profile restores raw model and routes subsequent writes to bot.json
+	bots.use_profile(nil)
+	local back = bots.read_json("铁柱")
+	assert(back.model == "envision_xbpm/gpt-6.2-sol")
+	bots.write_json("铁柱", { model = "envision/gpt-6.2-sol" })
+	assert(bots.read_raw_json("铁柱").model == "envision/gpt-6.2-sol")
+end)
+
+test("save_profile snapshot, overwrite preserving order, and delete active profile", function()
+	local id1, active1, soft1 = bots.save_profile(nil, "公司 · Envision", "双网关", true)
+	assert(profiles.is_valid_id(id1))
+	assert(active1 and active1.id == id1 and active1.name == "公司 · Envision")
+	assert(#soft1 == 0)
+
+	local id2 = bots.save_profile("custom-agy", "个人测试", "备注", false)
+	assert(id2 == "custom-agy")
+	local plist = bots.profile_list()
+	assert(#plist == 2 and plist[1].id == id1 and plist[2].id == "custom-agy")
+	assert(plist[1].active == true and plist[2].active == false)
+
+	-- Overwrite existing id keeps order
+	bots.save_profile(id1, "公司 · 新名", "新备注", true)
+	local plist2 = bots.profile_list()
+	assert(#plist2 == 2 and plist2[1].id == id1 and plist2[1].name == "公司 · 新名")
+
+	-- Deleting active profile falls back cleanly to nil (raw bot.json)
+	bots.delete_profile(id1)
+	local active_after = bots.active_profile()
+	assert(active_after == nil)
+	local plist3 = bots.profile_list()
+	assert(#plist3 == 1 and plist3[1].id == "custom-agy")
+end)
+
+test("corrupt profiles.json surfaces error and recovers from journal when main is missing", function()
+	mock.files[PROFILES_FILE] = "{not valid json"
+	local _, perr = bots.profiles_store()
+	assert(perr ~= nil)
+	local _, berr = bots.read_json("嘎子")
+	assert(berr ~= nil)
+	local ok_write = pcall(bots.write_json, "嘎子", { model = "envision/gpt-6.2-sol" })
+	assert(not ok_write)
+
+	-- Journal recovery when main is absent
+	mock.files[PROFILES_FILE] = nil
+	mock.files[PROFILES_JOURNAL] = mock.encode({
+		version = 1,
+		active = "recovered",
+		order = { "recovered" },
+		profiles = {
+			recovered = {
+				name = "恢复预设",
+				defaults = { agent = "agy", model = "gemini-helium-high" },
+			},
+		},
+	})
+	local st, jerr = bots.profiles_store()
+	assert(jerr == nil)
+	assert(st.active == "recovered")
+	assert(bots.read_json("嘎子").agent == "agy")
+end)
+
+test("invalid profile id, agent, or model are rejected", function()
+	assert(not profiles.is_valid_id("../evil"))
+	assert(not profiles.is_valid_id(""))
+	assert(profiles.is_valid_id("personal-mix_1"))
+
+	local ok_bad_id = pcall(bots.save_profile, "bad id!", "测试", nil, true)
+	assert(not ok_bad_id)
+
+	mock.files[PROFILES_FILE] = mock.encode({
+		version = 1,
+		active = "bad",
+		order = { "bad" },
+		profiles = {
+			bad = {
+				name = "坏预设",
+				defaults = { agent = "unknown-agent" },
+			},
+		},
+	})
+	local _, err_agent = bots.profiles_store()
+	assert(err_agent ~= nil)
+end)
+
+print(string.format("profiles_test: %d passed", passed))
