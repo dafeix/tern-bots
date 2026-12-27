@@ -62,4 +62,98 @@ assert(not policy.batch("close-others", original, "/a", "helper"))
 assert(policy.batch("close-others", original, "/a", "another"))
 assert(not policy.batch("stop-all", changed({ state = "working", owned = false }), "/a", nil))
 assert(policy.model("test/v1.2:dev") and not policy.model("--unsafe") and not policy.model("x\ncmd"))
+
+-- explicit pane reuse validation
+local base_meta: any = {
+	bot = "铁柱",
+	dispatch = true,
+	launched_model = "gemini-helium-high",
+	policy = { agent = "agy", readOnly = false, model = "gemini-helium-high" },
+}
+local base_live: any = {
+	pane = 42,
+	bot = "铁柱",
+	cwd = "/repo",
+	state = "idle",
+	state_ts = 1000,
+	owned = true,
+	parked = true,
+	pinned = false,
+	busy = false,
+	launched_model = "gemini-helium-high",
+}
+local ok_reuse, reuse_err = policy.can_reuse_pane(base_live, base_meta, {
+	bot = "铁柱",
+	cwd = "/repo",
+	agent = "agy",
+	readOnly = false,
+	model = "gemini-helium-high",
+	reserved = false,
+})
+assert(ok_reuse and reuse_err == nil, "idle matching dispatch pane is reusable")
+assert(
+	not policy.can_reuse_pane(base_live, base_meta, { bot = "翠花", cwd = "/repo", agent = "agy", readOnly = false })
+)
+assert(
+	not policy.can_reuse_pane(base_live, base_meta, { bot = "铁柱", cwd = "/other", agent = "agy", readOnly = false })
+)
+assert(
+	not policy.can_reuse_pane(base_live, base_meta, { bot = "铁柱", cwd = "/repo", agent = "omp", readOnly = false })
+)
+assert(
+	not policy.can_reuse_pane(base_live, base_meta, { bot = "铁柱", cwd = "/repo", agent = "pi", readOnly = false })
+)
+assert(
+	not policy.can_reuse_pane(base_live, base_meta, { bot = "铁柱", cwd = "/repo", agent = "agy", readOnly = true })
+)
+assert(
+	not policy.can_reuse_pane(
+		base_live,
+		base_meta,
+		{ bot = "铁柱", cwd = "/repo", agent = "agy", readOnly = false, model = "other-model" }
+	)
+)
+assert(
+	not policy.can_reuse_pane(
+		base_live,
+		base_meta,
+		{ bot = "铁柱", cwd = "/repo", agent = "agy", readOnly = false, reserved = true }
+	)
+)
+local working_live = table.clone(base_live)
+working_live.state = "working"
+assert(
+	not policy.can_reuse_pane(
+		working_live,
+		base_meta,
+		{ bot = "铁柱", cwd = "/repo", agent = "agy", readOnly = false }
+	)
+)
+
+-- idle GC validation
+assert(policy.can_gc_idle(base_live, base_meta, 4600, 3600, 99, nil), "parked idle dispatch past TTL is GC-eligible")
+assert(not policy.can_gc_idle(base_live, base_meta, 4599, 3600, 99, nil), "below TTL is not GC-eligible")
+assert(
+	policy.can_gc_idle(base_live, base_meta, 1005, 0, 99, "铁柱"),
+	"idle_sec=0 with matching bot filter GC-eligible"
+)
+assert(not policy.can_gc_idle(base_live, base_meta, 1005, 0, 99, "翠花"), "mismatched bot filter skipped")
+assert(not policy.can_gc_idle(base_live, base_meta, 9999, 3600, 42, nil), "focused pane never GC'd")
+local manual_meta = table.clone(base_meta)
+manual_meta.dispatch = false
+assert(not policy.can_gc_idle(base_live, manual_meta, 9999, 0, 99, nil), "non-dispatch pane never GC'd")
+local unparked_live = table.clone(base_live)
+unparked_live.parked = false
+assert(not policy.can_gc_idle(unparked_live, base_meta, 9999, 0, 99, nil), "visible unparked pane never GC'd")
+
+-- explicit close validation
+assert(policy.can_explicit_close(base_live, base_meta, 99, false), "idle dispatch pane can be explicitly closed")
+assert(not policy.can_explicit_close(base_live, manual_meta, 99, true), "manual pane protected even with --force")
+assert(not policy.can_explicit_close(base_live, base_meta, 42, true), "focused pane protected even with --force")
+assert(not policy.can_explicit_close(working_live, base_meta, 99, false), "working pane blocked without --force")
+assert(policy.can_explicit_close(working_live, base_meta, 99, true), "working dispatch pane allowed with --force")
+local pinned_live = table.clone(base_live)
+pinned_live.pinned = true
+assert(not policy.can_explicit_close(pinned_live, base_meta, 99, true), "pinned pane protected even with --force")
+
 print("PASS team session selection, ownership, wait, expiry, manual restore, pinning and batch isolation")

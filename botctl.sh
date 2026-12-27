@@ -9,19 +9,24 @@ Usage:
   botctl.sh say <bot|pane> <message|-> [--thread ID] [--cross-tab] [--cc-parent]
   botctl.sh ask <bot|pane> <message|-> [--timeout SEC] [--thread ID] [--cross-tab] [--cc-parent]
   botctl.sh log [--thread ID] [--parent PANE] [--limit N]
+  botctl.sh close <pane...> [--force]
+  botctl.sh gc [--idle-sec N] [--bot 名字]
   botctl.sh dispatch [--async] < tasks.json
   botctl.sh status <job_id>
   botctl.sh wait <job_id> [timeout_sec]
 
-peers / say / ask / log (同标签与家族实时对讲):
+peers / say / ask / log / close / gc:
   peers 列出当前标签页与同父派单家族（--all 为当前窗口全部）活着的 Bot 分块；
   say   异步喊话给对方热会话，不新开也不关分块，不改变停靠状态；
   ask   喊话并等待本轮回复返回（默认 120s，支持 10-600s）；
-  log   查看 ~/bots/.intercom/log.jsonl 统一对讲流水（零开销，不唤醒 Bot）。
+  log   查看 ~/bots/.intercom/log.jsonl 统一对讲流水（零开销，不唤醒 Bot）；
+  close 主动关闭指定 dispatch 分块（保护手动会话；非空闲需 --force）；
+  gc    清理空闲达到 N 秒（默认 0）的后台停靠 dispatch 分块。
 
 tasks.json:
-  {"timeout":秒(10-3600，默认115),"async":false,"tasks":[{"bot":"名字","cwd":"/绝对目录","prompt":"…","keep_pane":false,"model":"可选","fallback_model":"可选"}]}
-  派单成功且结果已保存后，自动关闭仍在后台停靠的分块；keep_pane:true 保留分块。
+  {"timeout":秒(10-3600，默认115),"async":false,"tasks":[{"bot":"名字","cwd":"/绝对目录","prompt":"…","pane":可选复用分块ID,"keep_pane":false,"model":"可选","fallback_model":"可选"}]}
+  传 pane 可显式复用同 Bot/同目录/同策略的空闲热分块（保留上下文）；省略则干净新开。
+  派单成功且结果已保存后，自动关闭仍在后台停靠的分块（重载不失忆）；keep_pane:true 保留分块。
   status 读取成功返回 0（不代表任务成功）；wait 返回 0 成功、3 批次已结束但有非成功项、124 本次等待超时。
   无效、缺失或无法读取的记录返回 1；等待超时不重派，以 JSON 的 state/done 为准。
 EOF
@@ -45,6 +50,10 @@ ic_timeout=120
 log_thread=""
 log_parent=""
 log_limit=20
+force_flag=false
+close_panes=()
+gc_idle_sec=0
+gc_bot=""
 
 case $op in
   list)
@@ -126,6 +135,34 @@ PY
       ic_message=$(cat)
     fi
     ;;
+  close)
+    while [[ $# -gt 0 ]]; do
+      case $1 in
+        --force) force_flag=true; shift ;;
+        *)
+          if [[ $1 =~ ^[0-9]+$ ]]; then
+            close_panes+=("$1"); shift
+          else
+            usage
+          fi
+          ;;
+      esac
+    done
+    [[ ${#close_panes[@]} -gt 0 ]] || usage
+    ;;
+  gc)
+    while [[ $# -gt 0 ]]; do
+      case $1 in
+        --idle-sec)
+          [[ $# -ge 2 && $2 =~ ^[0-9]+$ ]] || usage
+          gc_idle_sec=$((10#$2)); shift 2 ;;
+        --bot)
+          [[ $# -ge 2 ]] || usage
+          gc_bot=$2; shift 2 ;;
+        *) usage ;;
+      esac
+    done
+    ;;
   dispatch)
     while [[ $# -gt 0 ]]; do
       case $1 in
@@ -159,7 +196,7 @@ esac
 
 umask 077
 use_ic_queue=false
-if [[ $op == peers || $op == say || $op == ask ]]; then
+if [[ $op == peers || $op == say || $op == ask || $op == close || $op == gc ]]; then
   use_ic_queue=true
   mkdir -p "$HOME/bots/.ic-queue"
   chmod 700 "$HOME/bots/.ic-queue"
@@ -200,6 +237,19 @@ elif [[ $op == say || $op == ask ]]; then
     --argjson cc_parent "$cc_parent_flag" \
     --argjson to "$ic_timeout" \
     '{op:$op,target:$target,prompt:$prompt,cross_tab:$cross_tab,cc_parent:$cc_parent,thread:(if $thread == "" then null else $thread end),anchor:(if $pane == "" then null else ($pane | tonumber) end),timeout:(if $op == "ask" then $to else null end)} | del(.thread | select(. == null)) | del(.anchor | select(. == null)) | del(.timeout | select(. == null))' \
+    > "$request_dir/request.json"
+elif [[ $op == close ]]; then
+  timeout=30
+  panes_json=$(printf '%s\n' "${close_panes[@]}" | jq -s 'map(tonumber)')
+  jq -nc --argjson panes "$panes_json" --argjson force "$force_flag" \
+    --arg pane "${TERN_PANE-}" \
+    '{op:"close",panes:$panes,force:$force,anchor:(if $pane == "" then null else ($pane | tonumber) end)} | del(.anchor | select(. == null))' \
+    > "$request_dir/request.json"
+elif [[ $op == gc ]]; then
+  timeout=30
+  jq -nc --argjson idle_sec "$gc_idle_sec" --arg bot "$gc_bot" \
+    --arg pane "${TERN_PANE-}" \
+    '{op:"gc",idle_sec:$idle_sec,bot:(if $bot == "" then null else $bot end),anchor:(if $pane == "" then null else ($pane | tonumber) end)} | del(.bot | select(. == null)) | del(.anchor | select(. == null))' \
     > "$request_dir/request.json"
 else
   gen_job_id=$(python3 -B "$job_store" uuid)

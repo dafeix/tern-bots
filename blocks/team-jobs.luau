@@ -180,6 +180,11 @@ function jobs.event(cx: any, pane: number, event: string): boolean
 	return true
 end
 
+function jobs.has_active(pane: number): boolean
+	local tr = tracks[pane]
+	return tr ~= nil and not tr.terminal
+end
+
 function jobs.reconcile(cx: any)
 	if not next(tracks) then return end
 	local byPane = {}
@@ -294,6 +299,8 @@ function jobs.launch(
 			bot = task.bot,
 			cwd = task.cwd or bots.dir(task.bot),
 			model = task.model or config.model,
+			explicit_model = task.model,
+			reuse_pane = task.pane,
 			agent = agent,
 			keep_pane = task.keep_pane == true,
 			read_only = config.readOnly == true and bots.capabilities(agent).read_only,

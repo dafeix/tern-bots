@@ -406,11 +406,31 @@ local function close_dispatch_when_ready(pane: number)
 	end)
 end
 
+local IDLE_GC_SEC = 3600
+
 local function dispatch_result_saved(pane: number, saved: boolean)
 	local entry = dispatch_close[pane]
+	if not entry and saved then
+		local meta = owner(pane)
+		if meta and meta.auto_close == true then
+			local restored = table.clone(meta)
+			restored.pane = pane
+			restored.finished = true
+			restored.saved = true
+			restored.deadline = meta.auto_close_deadline
+			restored.keep_file = meta.auto_close_keep_file
+			dispatch_close[pane] = restored
+			entry = restored
+		end
+	end
 	if not entry then return end
 	if not saved then
 		dispatch_close[pane] = nil
+		local meta = owner(pane)
+		if meta and meta.auto_close then
+			meta.auto_close, meta.auto_close_keep_file, meta.auto_close_deadline = nil, nil, nil
+			save_owner(pane, meta)
+		end
 		return
 	end
 	entry.saved = true
@@ -1075,63 +1095,6 @@ local function name_tag(name: string): string
 	end
 	return string.format("%08x", h)
 end
-local function park_dispatch(
-	cx: WindowCx,
-	pane: number,
-	anchor: number?,
-	keep: boolean?,
-	deadline: number?,
-	id: string?
-)
-	if anchor then register_parent_pane(pane, anchor) end
-	local meta = owner(pane)
-	if not meta then return end
-	local ok, parked = pcall(function() return cx.layout:park(pane) end)
-	if ok and parked then dispatch_parked_intent[pane] = true end
-	if ok and parked and not keep then
-		local entry = table.clone(meta)
-		entry.pane, entry.finished, entry.saved = pane, false, false
-		entry.deadline = deadline
-		entry.keep_file = if id then bots.ROOT .. "/.jobs/" .. id .. ".keep-panes" else nil
-		dispatch_close[pane] = entry
-	end
-end
-
-jobs.init({
-	session = current_session_id,
-	sync = sync_live_snapshot,
-	anchor = function(cx, anchor) return not anchor or find_pane(cx, anchor) ~= nil end,
-	matches = function(tr)
-		local meta = owner(tr.pane)
-		return meta and meta.identity == tr.identity and meta.bot == tr.bot and meta.job_id == tr.id
-	end,
-	saved = dispatch_result_saved,
-	start = function(cx, t, prompt, anchor, tr)
-		local pane, _, sid = start_bot(
-			cx,
-			t.bot,
-			prompt,
-			t.cwd,
-			nil,
-			anchor,
-			t.reply_file,
-			nil,
-			true,
-			{ identity = t.identity, model = t.model, job_id = tr.id },
-			tr
-		)
-		park_dispatch(
-			cx,
-			pane,
-			anchor,
-			t.keep_pane,
-			if tr.deadline then tern.now() + 1000 * (tr.deadline - os.time()) else nil,
-			tr.id
-		)
-		return sid
-	end,
-})
-
 local function enforce_keep_parked(cx: WindowCx, pane: number, expected_token: number)
 	if ic_keep_parked[pane] ~= expected_token then return end
 	local info = find_pane(cx, pane)
@@ -1150,6 +1113,174 @@ local function preserve_parked_after_ask(cx: WindowCx, pane: number)
 		tern.timer(delay_ms, function(now_cx) enforce_keep_parked((now_cx or cx) :: WindowCx, pane, token) end)
 	end
 end
+
+local function gc_idle_dispatches(cx: WindowCx, idle_sec: number, bot_filter: string?): { number }
+	local closed: { number } = {}
+	local now_sec = os.time()
+	local focused = cx.session:focused()
+	for _, e in collect_live_bots(cx) do
+		local meta = owner(e.pane)
+		if not jobs.has_active(e.pane) and policy.can_gc_idle(e, meta, now_sec, idle_sec, focused, bot_filter) then
+			if pcall(function() cx.layout:close(e.pane) end) then table.insert(closed, e.pane) end
+		end
+	end
+	if #closed > 0 then sync_live_snapshot(cx) end
+	return closed
+end
+
+local function reuse_bot(
+	cx: WindowCx,
+	pane: number,
+	name: string,
+	prompt: string,
+	cwd_override: string?,
+	split_anchor: number?,
+	launch: any?,
+	tracker: any?
+): (number, string, string?)
+	if not bots.is_bot(name) then error("no bot named " .. name, 0) end
+	local target_cwd = if type(cwd_override) == "string" and cwd_override ~= "" then cwd_override else bots.dir(name)
+	local config, err = bots.read_json(name)
+	if err then error(err, 0) end
+	local agent = config.agent or "omp"
+	if jobs.has_active(pane) then
+		error("目标分块 #" .. tostring(pane) .. " 仍有未完成的任务，无法复用", 0)
+	end
+	local live = live_entry(cx, pane)
+	local meta = owner(pane)
+	local ok_reuse, why = policy.can_reuse_pane(live, meta, {
+		bot = name,
+		cwd = target_cwd,
+		agent = agent,
+		readOnly = config.readOnly == true,
+		model = launch and launch.explicit_model,
+		reserved = reserved[pane] == true or ic_reserved[pane] ~= nil,
+	})
+	if not ok_reuse then error(why or "目标分块不可复用", 0) end
+	local expected_policy = {
+		agent = agent,
+		readOnly = config.readOnly,
+		mcps = config.mcps,
+		skills = config.skills,
+		addDirs = config.addDirs,
+		model = config.model,
+	}
+	if not state.equal(meta.policy, expected_policy) then
+		error("目标分块配置策略已变更（MCP/技能/目录/默认模型不同），请省略 pane 新开", 0)
+	end
+	local was_parked = (live and live.parked == true) or dispatch_parked_intent[pane] == true
+	if tracker then
+		tracker.attempted = true
+		tracker.pane = pane
+	end
+	reserved[pane] = true
+	local ask_ok, ask_err = pcall(function() cx.agents:ask(pane, prompt) end)
+	if not ask_ok then
+		reserved[pane] = nil
+		error("向复用分块投递任务失败：" .. tostring(ask_err), 0)
+	end
+	if was_parked then preserve_parked_after_ask(cx, pane) end
+	dispatch_close[pane] = nil
+	local next_meta = table.clone(meta)
+	next_meta.identity = if launch and launch.identity then launch.identity else bots.new_session_id()
+	next_meta.job_id = launch and launch.job_id
+	next_meta.dispatch = true
+	next_meta.ancestors = if tracker and tracker.ancestors then tracker.ancestors else next_meta.ancestors
+	next_meta.depth = if tracker and tracker.depth then tracker.depth else next_meta.depth
+	next_meta.auto_close = nil
+	next_meta.auto_close_keep_file = nil
+	next_meta.auto_close_deadline = nil
+	if not save_owner(pane, next_meta) then cx:toast("error", "无法持久记录分块归属", name) end
+	if split_anchor then register_parent_pane(pane, split_anchor) end
+	return pane, agent, next_meta.sid
+end
+
+local function park_dispatch(
+	cx: WindowCx,
+	pane: number,
+	anchor: number?,
+	keep: boolean?,
+	deadline: number?,
+	id: string?,
+	preserve_layout: boolean?
+)
+	if anchor then register_parent_pane(pane, anchor) end
+	local meta = owner(pane)
+	if not meta then return end
+	local info = find_pane(cx, pane)
+	local parked = info ~= nil and info.parked == true
+	if not preserve_layout and not parked then
+		local ok, did_park = pcall(function() return cx.layout:park(pane) end)
+		parked = ok and did_park == true
+	end
+	if parked then dispatch_parked_intent[pane] = true end
+	if parked and not keep then
+		local keep_file = if id then bots.ROOT .. "/.jobs/" .. id .. ".keep-panes" else nil
+		local entry = table.clone(meta)
+		entry.pane, entry.finished, entry.saved = pane, false, false
+		entry.deadline = deadline
+		entry.keep_file = keep_file
+		dispatch_close[pane] = entry
+		meta.auto_close = true
+		meta.auto_close_keep_file = keep_file
+		meta.auto_close_deadline = deadline
+		save_owner(pane, meta)
+	elseif meta.auto_close then
+		meta.auto_close, meta.auto_close_keep_file, meta.auto_close_deadline = nil, nil, nil
+		save_owner(pane, meta)
+	end
+end
+
+jobs.init({
+	session = current_session_id,
+	sync = sync_live_snapshot,
+	anchor = function(cx, anchor) return not anchor or find_pane(cx, anchor) ~= nil end,
+	matches = function(tr)
+		local meta = owner(tr.pane)
+		return meta and meta.identity == tr.identity and meta.bot == tr.bot and meta.job_id == tr.id
+	end,
+	saved = dispatch_result_saved,
+	start = function(cx, t, prompt, anchor, tr)
+		local pane, sid
+		local reused = t.reuse_pane ~= nil
+		if reused then
+			pane, _, sid = reuse_bot(
+				cx,
+				t.reuse_pane,
+				t.bot,
+				prompt,
+				t.cwd,
+				anchor,
+				{ identity = t.identity, model = t.model, explicit_model = t.explicit_model, job_id = tr.id },
+				tr
+			)
+		else
+			pane, _, sid = start_bot(
+				cx,
+				t.bot,
+				prompt,
+				t.cwd,
+				nil,
+				anchor,
+				t.reply_file,
+				nil,
+				true,
+				{ identity = t.identity, model = t.model, job_id = tr.id },
+				tr
+			)
+		end
+		park_dispatch(
+			cx,
+			pane,
+			anchor,
+			t.keep_pane,
+			if tr.deadline then tern.now() + 1000 * (tr.deadline - os.time()) else nil,
+			tr.id,
+			reused
+		)
+		return sid
+	end,
+})
 
 local function schedule_intercom_prune(cx: WindowCx)
 	if ic_prune_timer then
@@ -1238,7 +1369,9 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 	if require_owner then
 		local ok_peek, peek = pcall(function() return tern.json.decode(tern.fs.read(path, 1048576)) end)
 		if not ok_peek or type(peek) ~= "table" then return end
-		if peek.op ~= "peers" and peek.op ~= "say" and peek.op ~= "ask" then return end
+		if peek.op ~= "peers" and peek.op ~= "say" and peek.op ~= "ask" and peek.op ~= "close" and peek.op ~= "gc" then
+			return
+		end
 		if type(peek.anchor) == "number" and not find_pane(cx, peek.anchor) then return end
 	end
 	if not pcall(tern.fs.write, claim_path, cx:window_key()) then return end
@@ -1633,6 +1766,63 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 			if not wait_started then finish_ask(cx, nil, wait_sync_err) end
 			return
 		end
+		if request.op == "close" then
+			local panes_req = request.panes
+			if type(panes_req) ~= "table" or #panes_req == 0 then error("close 须提供至少一个分块 ID", 0) end
+			local force = request.force == true
+			local focused = cx.session:focused()
+			local closed = {}
+			local skipped = {}
+			local seen: { [number]: boolean } = {}
+			for _, pid in panes_req do
+				if type(pid) ~= "number" or math.floor(pid) ~= pid or pid <= 0 then
+					table.insert(skipped, { pane = pid, error = "无效分块 ID" })
+				elseif not seen[pid] then
+					seen[pid] = true
+					local live = live_entry(cx, pid)
+					local meta = owner(pid)
+					if not force and jobs.has_active(pid) then
+						table.insert(
+							skipped,
+							{ pane = pid, error = "分块仍有未完成任务（强制关闭请加 --force）" }
+						)
+					else
+						local ok_close, why = policy.can_explicit_close(live, meta, focused, force)
+						if not ok_close then
+							table.insert(skipped, { pane = pid, error = why or "不允许关闭该分块" })
+						else
+							local ok_run, close_err = pcall(function() cx.layout:close(pid) end)
+							if ok_run then
+								table.insert(closed, pid)
+							else
+								table.insert(skipped, { pane = pid, error = tostring(close_err) })
+							end
+						end
+					end
+				end
+			end
+			if #closed > 0 then sync_live_snapshot(cx) end
+			respond({
+				ok = #skipped == 0,
+				closed = tern.json.array(closed),
+				skipped = tern.json.array(skipped),
+			})
+			return
+		end
+		if request.op == "gc" then
+			local idle_sec = if request.idle_sec == nil then 0 else request.idle_sec
+			if type(idle_sec) ~= "number" or idle_sec < 0 or math.floor(idle_sec) ~= idle_sec then
+				error("idle_sec 须为非负整数", 0)
+			end
+			local bot_filter = if type(request.bot) == "string" and request.bot ~= "" then request.bot else nil
+			local closed = gc_idle_dispatches(cx, idle_sec, bot_filter)
+			respond({
+				ok = true,
+				closed = tern.json.array(closed),
+				count = #closed,
+			})
+			return
+		end
 		local tasks = request.tasks
 		if request.op ~= "dispatch" or type(tasks) ~= "table" or #tasks == 0 or #tasks > 8 then
 			error("每批必须提供 1–8 项任务", 0)
@@ -1647,6 +1837,7 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 			error("找不到发起派单的 Tern 分块", 0)
 		end
 		local dispatcher = if anchor ~= nil then bot_of_pane(cx, anchor) else nil
+		local seen_reuse_panes: { [number]: boolean } = {}
 		for _, task in tasks do
 			if type(task) ~= "table" or type(task.bot) ~= "string" or not bots.is_bot(task.bot) then
 				error("任务须指定已存在的 Bot：" .. tostring(type(task) == "table" and task.bot or task), 0)
@@ -1656,6 +1847,15 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 			end
 			if task.keep_pane ~= nil and type(task.keep_pane) ~= "boolean" then
 				error("任务 keep_pane 须为布尔值：" .. task.bot, 0)
+			end
+			if task.pane ~= nil then
+				if type(task.pane) ~= "number" or math.floor(task.pane) ~= task.pane or task.pane <= 0 then
+					error("任务 pane 须为正整数分块 ID：" .. task.bot, 0)
+				end
+				if seen_reuse_panes[task.pane] then
+					error("同一批次不能将多个任务复用到同一个分块 #" .. tostring(task.pane), 0)
+				end
+				seen_reuse_panes[task.pane] = true
 			end
 			if
 				task.cwd ~= nil
@@ -1701,10 +1901,25 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 						error("同步任务仅支持单次 model；备用模型请用异步派单")
 					end
 					local file = prefix .. "pi-" .. i .. ".json"
-					local pane, agent =
-						start_bot(lcx, task.bot, task.prompt, task.cwd, nil, anchor, file, nil, true, task)
+					local pane, agent
+					local reused = task.pane ~= nil
+					if reused then
+						pane, agent = reuse_bot(
+							lcx,
+							task.pane,
+							task.bot,
+							task.prompt,
+							task.cwd,
+							anchor,
+							{ explicit_model = task.model, model = task.model },
+							nil
+						)
+					else
+						pane, agent =
+							start_bot(lcx, task.bot, task.prompt, task.cwd, nil, anchor, file, nil, true, task)
+					end
 					result.pane = pane
-					park_dispatch(lcx, pane, anchor, task.keep_pane, deadline, nil)
+					park_dispatch(lcx, pane, anchor, task.keep_pane, deadline, nil, reused)
 					await_reply(
 						lcx,
 						pane,
@@ -2494,9 +2709,10 @@ end
 refresh_snapshot()
 
 local function sweep_launches()
-	tern.timer(60000, function()
+	tern.timer(60000, function(cx)
 		cleanup_expired_state()
 		bots.cleanup_launch_files()
+		if cx then gc_idle_dispatches(cx, IDLE_GC_SEC, nil) end
 		sweep_launches()
 	end)
 end
@@ -2512,6 +2728,11 @@ end)
 
 tern.on("focus", function(ev: { pane: number, tab: number }, cx: WindowCx)
 	dispatch_close[ev.pane] = nil
+	local fmeta = owner(ev.pane)
+	if fmeta and fmeta.auto_close then
+		fmeta.auto_close, fmeta.auto_close_keep_file, fmeta.auto_close_deadline = nil, nil, nil
+		save_owner(ev.pane, fmeta)
+	end
 	if parked_home[ev.pane] and return_strays(cx, cx.session:panes(), cx.session:tabs()) then
 		queue_snapshot(cx)
 		return
