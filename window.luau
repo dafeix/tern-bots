@@ -13,6 +13,7 @@ local folder_tail = session_state.folder_tail
 local ic_store = intercom.new_store()
 local ic_prune_timer: any = nil
 local ic_reserved: { [number]: { token: string, saw_busy: boolean, timed_out: boolean } } = {}
+local sync_reserved: { [number]: string } = {}
 local ic_keep_parked: { [number]: number } = {}
 local dispatch_parked_intent: { [number]: boolean } = {}
 
@@ -35,7 +36,13 @@ local function release_ic_lock(pane: number, token: string)
 	local lock = ic_reserved[pane]
 	if lock and lock.token == token then
 		ic_reserved[pane] = nil
-		reserved[pane] = nil
+		if not sync_reserved[pane] then reserved[pane] = nil end
+	end
+end
+local function release_sync_lock(pane: number, token: string)
+	if sync_reserved[pane] == token then
+		sync_reserved[pane] = nil
+		if not ic_reserved[pane] then reserved[pane] = nil end
 	end
 end
 local function owner(pane: number): any
@@ -51,6 +58,15 @@ local function save_owner(pane: number, item: any): boolean
 	local ok = pcall(tern.kv.set, "team-pane:" .. pane, item)
 	if ok then owners[pane] = item end
 	return ok
+end
+local function cancel_auto_close(pane: number)
+	dispatch_close[pane] = nil
+	local meta = owner(pane)
+	if meta and meta.auto_close then
+		local updated = table.clone(meta)
+		updated.auto_close, updated.auto_close_keep_file, updated.auto_close_deadline = nil, nil, nil
+		save_owner(pane, updated)
+	end
 end
 local function sum_git_stat(stat: { number }?): (number, number)
 	if type(stat) ~= "table" then return 0, 0 end
@@ -242,6 +258,8 @@ end
 local function forget_pane(pane: number)
 	if owner(pane) then save_owner(pane, nil) end
 	reserved[pane] = nil
+	ic_reserved[pane] = nil
+	sync_reserved[pane] = nil
 	ic_keep_parked[pane] = nil
 	dispatch_parked_intent[pane] = nil
 	dispatch_close[pane] = nil
@@ -362,7 +380,7 @@ local function collect_live_bots(
 					parked = is_parked[a.pane],
 					pinned = meta and meta.pinned == true,
 					dispatch = meta and meta.dispatch == true,
-					busy = reserved[a.pane] == true or ic_reserved[a.pane] ~= nil,
+					busy = reserved[a.pane] == true or ic_reserved[a.pane] ~= nil or sync_reserved[a.pane] ~= nil,
 					reusable = owned and not meta.dispatch and not meta.resumed and not a.delivery_error,
 					saved = entry and entry.saved and entry.finished and (not entry.keep_file or not tern.fs.exists(
 						entry.keep_file
@@ -400,7 +418,7 @@ local function close_dispatch_when_ready(pane: number)
 		if not ok then
 			entry.queued = false
 			entry.failures = (entry.failures or 0) + 1
-			if entry.failures >= 3 then dispatch_close[pane] = nil end
+			if entry.failures >= 3 then cancel_auto_close(pane) end
 			if entry.failures == 1 then cx:toast("error", "自动关闭失败，仍保留分块", tostring(pane)) end
 		end
 	end)
@@ -425,12 +443,7 @@ local function dispatch_result_saved(pane: number, saved: boolean)
 	end
 	if not entry then return end
 	if not saved then
-		dispatch_close[pane] = nil
-		local meta = owner(pane)
-		if meta and meta.auto_close then
-			meta.auto_close, meta.auto_close_keep_file, meta.auto_close_deadline = nil, nil, nil
-			save_owner(pane, meta)
-		end
+		cancel_auto_close(pane)
 		return
 	end
 	entry.saved = true
@@ -691,7 +704,7 @@ local function sync_live_snapshot(cx: WindowCx, verify: boolean?)
 		end
 	end
 	for _, pane in panes do
-		if not pane.parked then dispatch_close[pane.pane] = nil end
+		if not pane.parked then cancel_auto_close(pane.pane) end
 	end
 	local feishu = feishu_panes(panes, agents, tracked_feishu_panes())
 	local feishu_by_pane: { [number]: boolean } = {}
@@ -1154,7 +1167,7 @@ local function reuse_bot(
 		agent = agent,
 		readOnly = config.readOnly == true,
 		model = launch and launch.explicit_model,
-		reserved = reserved[pane] == true or ic_reserved[pane] ~= nil,
+		reserved = reserved[pane] == true or ic_reserved[pane] ~= nil or sync_reserved[pane] ~= nil,
 	})
 	if not ok_reuse then error(why or "目标分块不可复用", 0) end
 	local expected_policy = {
@@ -1221,13 +1234,13 @@ local function park_dispatch(
 		entry.deadline = deadline
 		entry.keep_file = keep_file
 		dispatch_close[pane] = entry
-		meta.auto_close = true
-		meta.auto_close_keep_file = keep_file
-		meta.auto_close_deadline = deadline
-		save_owner(pane, meta)
+		local updated = table.clone(meta)
+		updated.auto_close = true
+		updated.auto_close_keep_file = keep_file
+		updated.auto_close_deadline = deadline
+		save_owner(pane, updated)
 	elseif meta.auto_close then
-		meta.auto_close, meta.auto_close_keep_file, meta.auto_close_deadline = nil, nil, nil
-		save_owner(pane, meta)
+		cancel_auto_close(pane)
 	end
 end
 
@@ -1878,7 +1891,8 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 			local results = {}
 			local remaining = #tasks
 			local deadline = tern.now() + timeout_ms
-			local function finish(i, result)
+			local function finish(i, result, lock_pane: number?, lock_token: string?)
+				if lock_pane and lock_token then release_sync_lock(lock_pane, lock_token) end
 				if results[i] then return end
 				results[i] = result
 				remaining -= 1
@@ -1896,6 +1910,8 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 			for i, task in tasks do
 				if not alive() then return end
 				local result: any = { bot = task.bot }
+				local sync_token = token .. ":" .. tostring(i)
+				local locked_pane: number? = nil
 				local started, err = pcall(function()
 					if not policy.model(task.model) or task.fallback_model then
 						error("同步任务仅支持单次 model；备用模型请用异步派单")
@@ -1918,23 +1934,23 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 						pane, agent =
 							start_bot(lcx, task.bot, task.prompt, task.cwd, nil, anchor, file, nil, true, task)
 					end
+					locked_pane = pane
+					sync_reserved[pane] = sync_token
+					reserved[pane] = true
 					result.pane = pane
 					park_dispatch(lcx, pane, anchor, task.keep_pane, deadline, nil, reused)
-					await_reply(
-						lcx,
-						pane,
-						if agent == "pi" then file else nil,
-						timeout_ms,
-						alive,
-						function(reply, problem2)
-							result.reply, result.error = reply, problem2
-							finish(i, result)
-						end
-					)
+					await_reply(lcx, pane, if agent == "pi" then file else nil, timeout_ms, function()
+						if alive() then return true end
+						release_sync_lock(pane, sync_token)
+						return false
+					end, function(reply, problem2)
+						result.reply, result.error = reply, problem2
+						finish(i, result, pane, sync_token)
+					end)
 				end)
 				if not started then
 					result.error = tostring(err)
-					finish(i, result)
+					finish(i, result, locked_pane, sync_token)
 				end
 			end
 			sync_live_snapshot(lcx)
@@ -2064,7 +2080,7 @@ poll_ic_queue()
 local function focus_bot_pane(cx: WindowCx, pane: number): boolean
 	for _, p in cx.session:panes() do
 		if p.pane == pane then
-			dispatch_close[pane] = nil
+			cancel_auto_close(pane)
 			ic_keep_parked[pane] = nil
 			dispatch_parked_intent[pane] = nil
 			if p.parked then
@@ -2727,12 +2743,7 @@ tern.on("unload", function(cx: WindowCx?)
 end)
 
 tern.on("focus", function(ev: { pane: number, tab: number }, cx: WindowCx)
-	dispatch_close[ev.pane] = nil
-	local fmeta = owner(ev.pane)
-	if fmeta and fmeta.auto_close then
-		fmeta.auto_close, fmeta.auto_close_keep_file, fmeta.auto_close_deadline = nil, nil, nil
-		save_owner(ev.pane, fmeta)
-	end
+	cancel_auto_close(ev.pane)
 	if parked_home[ev.pane] and return_strays(cx, cx.session:panes(), cx.session:tabs()) then
 		queue_snapshot(cx)
 		return
@@ -2822,8 +2833,12 @@ end
 
 tern.on("agent_state", function(ev: AgentStateEvent, cx: WindowCx)
 	local entry = dispatch_close[ev.pane]
-	if entry and (ev.new == "waiting_input" or ev.new == "exited" or (ev.new == "working" and entry.finished)) then
-		dispatch_close[ev.pane] = nil
+	local ameta = owner(ev.pane)
+	if
+		(entry or (ameta and ameta.auto_close))
+		and (ev.new == "waiting_input" or ev.new == "exited" or (ev.new == "working" and entry and entry.finished))
+	then
+		cancel_auto_close(ev.pane)
 	end
 	jobs.event(cx, ev.pane, ev.new)
 	if ev.new == "idle" then close_dispatch_when_ready(ev.pane) end
@@ -2840,14 +2855,14 @@ end)
 tern.on("agent_finished", function(ev: AgentFinishedEvent, cx: WindowCx)
 	local map = read_live_map()
 	local bot = map[tostring(ev.pane)]
-	if not ic_reserved[ev.pane] then reserved[ev.pane] = nil end
+	if not ic_reserved[ev.pane] and not sync_reserved[ev.pane] then reserved[ev.pane] = nil end
 	local managed = jobs.event(cx, ev.pane, ev.result)
 	local entry = dispatch_close[ev.pane]
 	if ev.result == "done" and entry then
 		entry.finished = true
 		close_dispatch_when_ready(ev.pane)
 	elseif ev.result ~= "done" then
-		dispatch_close[ev.pane] = nil
+		cancel_auto_close(ev.pane)
 	end
 	if bot and ev.result == "done" and not managed then
 		if cx.session:focused() ~= ev.pane then
@@ -2888,7 +2903,7 @@ team_actions.init({
 	focus = focus_bot_pane,
 	sync = sync_live_snapshot,
 	entries = collect_live_bots,
-	disarm = function(pane) dispatch_close[pane] = nil end,
+	disarm = cancel_auto_close,
 	mark = function(pane, session)
 		local parked = parked_sessions()
 		parked[tostring(pane)] = session

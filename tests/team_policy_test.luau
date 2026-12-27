@@ -91,6 +91,16 @@ local ok_reuse, reuse_err = policy.can_reuse_pane(base_live, base_meta, {
 	reserved = false,
 })
 assert(ok_reuse and reuse_err == nil, "idle matching dispatch pane is reusable")
+local non_dispatch_meta = table.clone(base_meta)
+non_dispatch_meta.dispatch = false
+assert(
+	not policy.can_reuse_pane(
+		base_live,
+		non_dispatch_meta,
+		{ bot = "铁柱", cwd = "/repo", agent = "agy", readOnly = false }
+	),
+	"non-dispatch manual pane must never be reused by dispatch"
+)
 assert(
 	not policy.can_reuse_pane(base_live, base_meta, { bot = "翠花", cwd = "/repo", agent = "agy", readOnly = false })
 )

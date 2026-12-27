@@ -59,6 +59,7 @@ end
 function policy.can_reuse_pane(live: any, meta: any, req: any): (boolean, string?)
 	if not live or not meta then return false, "找不到可复用的目标分块或归属记录" end
 	if not live.owned then return false, "目标分块归属当前窗口/会话不明确，已拒绝复用" end
+	if meta.dispatch ~= true then return false, "仅允许复用 dispatch 派单分块，已保护非派单会话" end
 	if live.bot ~= req.bot or meta.bot ~= req.bot then
 		return false,
 			"目标分块属于 " .. tostring(live.bot) .. "，与任务目标 " .. tostring(req.bot) .. " 不一致"
