@@ -3907,8 +3907,8 @@ local panel: BlockDef<any> = {
 				{ id = "profile-save-open", label = "将当前配置存为新预设…", icon = "plus" }
 			)
 			table.insert(pmenu, { id = "profile-manage-open", label = "管理预设…", icon = "sliders" })
-			local pill_text = if s.profile_error then "预设异常" elseif active_p then active_p.name else "Bots"
-			local pill_title = if s.profile_error
+			local profile_text = if s.profile_error then "预设异常" elseif active_p then active_p.name else "Bots"
+			local profile_title = if s.profile_error
 				then "profiles.json 异常：" .. s.profile_error
 				elseif active_p then ("当前预设：" .. active_p.name .. (if active_p.note ~= ""
 					then " · " .. active_p.note
@@ -3917,19 +3917,20 @@ local panel: BlockDef<any> = {
 			header_left = ui.el("div", { class = "tb-heading" }, {
 				ui.el("button", {
 					key = "profile-btn",
-					class = "tb-profile-btn"
-						.. (if s.profile_error then " err" elseif active_p then " active" else "")
-						.. (if s.profile_menu_open then " open" else ""),
-					title = pill_title,
+					class = "tb-profile-btn" .. (if s.profile_error then " err" else "") .. (if s.profile_menu_open
+						then " open"
+						else ""),
+					title = profile_title,
 					actions = { click = "profile-toggle", menu = pmenu },
 				}, {
-					ui.node("icon", { name = "sparkle" }),
-					ui.el("span", { class = "tb-title", text = pill_text }),
+					ui.el("span", { class = "tb-title", text = profile_text }),
 					ui.el("span", { class = "tb-profile-caret", text = if s.profile_menu_open then "▴" else "▾" }),
 				}),
 			})
 			if s.profile_menu_open then
-				local pop_kids: { any } = {}
+				local pop_kids: { any } = {
+					ui.el("div", { key = "ppop-title", class = "tb-profile-pop-title", text = "切换预设" }),
+				}
 				if s.profile_error then
 					table.insert(pop_kids, ui.el("div", { class = "tb-err", text = s.profile_error }))
 				end
@@ -3942,13 +3943,13 @@ local panel: BlockDef<any> = {
 							title = if p.note ~= "" then p.note else p.id,
 							actions = { click = "profile-use=" .. p.id },
 						}, {
-							ui.el("span", { class = "tb-profile-check", text = if p.active then "✓" else "" }),
 							ui.el("div", { class = "tb-profile-item-main" }, {
 								ui.el("span", { class = "tb-profile-item-name", text = p.name }),
 								if p.note ~= ""
 									then ui.el("span", { class = "tb-profile-item-note", text = p.note })
 									else nil,
 							}),
+							if p.active then ui.el("span", { class = "tb-profile-check", text = "✓" }) else nil,
 						})
 					)
 				end
@@ -3959,10 +3960,10 @@ local panel: BlockDef<any> = {
 						class = "tb-profile-item" .. (if not active_p then " on" else ""),
 						actions = { click = "profile-use-none" },
 					}, {
-						ui.el("span", { class = "tb-profile-check", text = if not active_p then "✓" else "" }),
 						ui.el("div", { class = "tb-profile-item-main" }, {
 							ui.el("span", { class = "tb-profile-item-name", text = "不使用预设（bot.json）" }),
 						}),
+						if not active_p then ui.el("span", { class = "tb-profile-check", text = "✓" }) else nil,
 					})
 				)
 				table.insert(
