@@ -24,11 +24,21 @@ bash botctl.sh wait <job_id> 600
 
 任务项可选 `model` 仅本次使用；异步的 `fallback_model` 只在手动重试时可选，不改默认值，不填时取 Bot 的备用模型。`status` 返回 0 表示读到记录；`wait` 返回 0 全成功、3 已结束但含非成功项、124 本次等待超时，1 表示记录不存在或不可读。异步不填 `timeout` 不设执行截止时间，显式指定为 10–3600 秒；等待超时不终止任务。成功且结果保存后才尝试关闭停靠的后台分块；`keep_pane`、手动恢复、固定、待确认或无法核实结果时保留。不要在任务或回复中提供密钥。
 
+### Bot 长期记忆
+
+AGY 使用 Tern 的内置 ACP 聊天，请在设置中开启「以 ACP 聊天打开 Agent 命令」。关闭后运行的是原生终端界面，无法通过 ACP 接入记忆。
+
+OMP、Pi、AGY 从 Bots 启动或恢复时使用同一个 Bot 的 `feige-<名字>` 库（`bot.json` 的 `hindsightBank` 可覆盖）。Pi 1.8 和 AGY 经 Node 22+ 访问本机 Hindsight `127.0.0.1:8888`。需要认证时给启动环境设置 `TERN_BOT_HINDSIGHT_ENV`，指向含 `HINDSIGHT_API_TENANT_API_KEY` 的私有文件。不要把密钥填进 `bot.json`。召回内容会随请求交给所选模型；正常完成的问答按轮异步提交，不回填旧历史。服务不可用时继续聊天，本轮记忆可能缺失。
+
+Pi 需要单独注册支持 `PI_ACP_PI_COMMAND` 的 RPC 适配器。执行 `npm install --prefix "$HOME/.local/share/tern-bots/pi-acp" --ignore-scripts --save-exact pi-acp@0.0.36`，在 Tern 的自定义 Agent 新增 ID `tern-bot-pi`，命令填插件目录下 `lib/pi-acp-bot.sh` 的绝对路径，不加参数。该入口按 Bot 和工作区隔离会话索引，Pi 仍用本人的账号和模型。普通 `pi` 的设置不变；内嵌 SDK 的 `openma-pi-acp` 不会执行 Bot 的启动脚本。
+
 ## Development & Checks
 Requires `luau`, `lune`, `stylua`, `selene`, `shellcheck`, and Python 3.10+:
 
 ```sh
 ./scripts/check.sh
+node --test tests/agy_memory_test.mjs  # Node 22+
+python3 -B tests/pi_memory_test.py  # Pi 1.8.0
 ```
 
 ## 飞书智能体

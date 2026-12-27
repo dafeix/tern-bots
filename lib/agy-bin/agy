@@ -1,0 +1,11 @@
+#!/bin/bash
+# Only shadow agy for Tern's built-in ACP launch, never for the agent's tools.
+set -eu
+here=$(dirname "$0")
+case ":$PATH:" in
+  *":$here:"*) PATH=":$PATH:"; PATH=${PATH/":$here:"/:}; export PATH=${PATH:1:${#PATH}-2} ;;
+esac
+if [[ ${1-} == acp && -n ${TERN_BOT_HINDSIGHT_BANK-} ]]; then
+  exec node "$here/../agy-bot.mjs" agy "$@"
+fi
+exec agy "$@"

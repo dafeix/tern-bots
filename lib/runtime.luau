@@ -195,11 +195,12 @@ function runtime.snapshot(meta: bots.BotMeta, cwd: string?): ({ Row }, string?)
 	local readable = ok and not problem and type(json) == "table"
 	local rows = config_rows(meta, readable and json.readOnly == true)
 	local bank = if readable then json.hindsightBank else nil
-	local standard = readable and meta.agent == "omp" and (bank == nil or bank == "")
+	local supported = meta.agent == "omp" or meta.agent == "pi" or meta.agent == "agy"
+	local standard = readable and supported and (bank == nil or bank == "")
 	local expected = if standard then "feige-" .. meta.name else nil
 	table.insert(rows, {
 		label = "Hindsight 启动配置",
-		value = if meta.agent ~= "omp"
+		value = if not supported
 			then "当前 Agent 没有团队 Hindsight 启动覆盖"
 			elseif type(bank) == "string" and bank ~= "" then "已指定自定义库（标识已脱敏）"
 			elseif expected then "启动指定库 " .. expected .. "（不代表会话已连接）"

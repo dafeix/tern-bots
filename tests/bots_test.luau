@@ -94,12 +94,14 @@ for _, agent in { "omp", "pi", "claude", "codex", "agy" } do
 			check_add_dirs(command)
 		elseif agent == "pi" then
 			local tracked = assert(id)
-			contains(command, "tern acp pi --prompt " .. QUOTED_PROMPT)
+			contains(command, "tern acp tern-bot-pi --prompt " .. QUOTED_PROMPT)
+			contains(command, "TERN_BOT_HINDSIGHT_BANK='feige-test'")
 			contains(command, "PI_ACP_PI_COMMAND='/mock plugin/lib/pi-bot.sh'")
 			contains(command, "TERN_BOT_SESSION_ID='" .. tracked .. "'")
 			check_prompt_file(command, "TERN_BOT_PROMPT_FILE=")
 			contains(command, "TERN_BOT_SESSION_DIR='" .. HOME .. "/sessions/s-42/pi'")
-			contains(command, "PI_ACP_SESSION_DIR='" .. HOME .. "/sessions/s-42/pi'")
+			contains(command, "PI_CODING_AGENT_DIR='" .. HOME .. "/sessions/s-42/pi-acp'")
+			contains(assert(mock.files[HOME .. "/sessions/s-42/pi-acp/settings.json"]), HOME .. "/sessions/s-42/pi")
 			contains(command, "TERN_BOT_SKILL_DIR='" .. HOME .. "/skills'")
 			contains(command, "TERN_BOT_REPLY_FILE='/mock reply'")
 			assert(mock.directories[HOME .. "/sessions/s-42/pi"])
@@ -109,7 +111,8 @@ for _, agent in { "omp", "pi", "claude", "codex", "agy" } do
 		else
 			assert(id == nil)
 			if agent == "agy" then
-				assert(command:sub(1, 52) == "tern acp --typed=agy --dangerously-skip-permissions ")
+				contains(command, "tern acp --typed=agy --dangerously-skip-permissions ")
+				contains(command, "TERN_BOT_HINDSIGHT_BANK='feige-test'")
 				contains(command, " --agent 'tern-bot-test' -i " .. QUOTED_PROMPT)
 				excludes(command, " --prompt ")
 				excludes(command, "test persona")
@@ -153,6 +156,11 @@ test("omp bank defaults to feige-<name>, hindsightBank overrides it", function()
 	local command = bots.build_command("test", nil, nil, nil, 42)
 	local overlay = assert(string.match(command, "TERN_BOT_HINDSIGHT_CONFIG='([^']+)'"))
 	contains(assert(mock.files[overlay]), 'bankId: "shared-中文"')
+	for _, agent in { "pi", "agy" } do
+		local resumed = bots.build_command("test", SID, nil, nil, 42, agent)
+		contains(resumed, "TERN_BOT_HINDSIGHT_BANK='shared-中文'")
+		excludes(resumed, "feige-test")
+	end
 end)
 
 test("resume preserves id and agent without leaking settings from another agent", function()
@@ -164,7 +172,7 @@ test("resume preserves id and agent without leaking settings from another agent"
 	excludes(omp, " --thinking ")
 	local pi, pi_id, pi_agent = bots.build_command("test", SID, nil, nil, 42, "pi")
 	assert(pi_id == SID and pi_agent == "pi")
-	contains(pi, "tern acp pi --resume '" .. SID .. "'")
+	contains(pi, "tern acp tern-bot-pi --resume '" .. SID .. "'")
 	excludes(pi, "TERN_BOT_SESSION_ID=")
 	excludes(pi, " --model ")
 end)

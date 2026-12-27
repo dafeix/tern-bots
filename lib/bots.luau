@@ -1475,6 +1475,7 @@ function bots.build_command(
 	local cmd = if agent == "omp"
 		then "omp"
 		elseif agent == "agy" then "tern acp --typed=agy --dangerously-skip-permissions"
+		elseif agent == "pi" then "tern acp tern-bot-pi"
 		else "tern acp " .. agent
 	local resolved_skills = bots.resolve_skills(name, cwd, json)
 	local skill_dir = if resolved_skills.mode == "inherit" then resolved_skills.paths[1] else nil
@@ -1492,12 +1493,18 @@ function bots.build_command(
 	local tracked_sid: string? = nil
 	local prompt_file = if agent == "omp" or agent == "pi" then launch_file("launch-prompts", ".md") else nil
 	if prompt_file then tern.fs.write(prompt_file, prompt_text(name, nil, nil)) end
+	local bank = if type(json.hindsightBank) == "string" and json.hindsightBank ~= ""
+		then json.hindsightBank
+		else "feige-" .. name
+	if agent == "pi" or agent == "agy" then
+		cmd = "TERN_BOT_HINDSIGHT_BANK="
+			.. bots.shq(bank)
+			.. " TERN_BOT_HINDSIGHT_MISSION="
+			.. bots.shq(bots.RETAIN_MISSION)
+			.. " "
+			.. cmd
+	end
 	if agent == "omp" then
-		-- Each Bot keeps its own Hindsight bank (hindsightBank overrides the feige-<name> default).
-		-- Credentials and endpoint normally come from OMP's global configuration.
-		local bank = if type(json.hindsightBank) == "string" and json.hindsightBank ~= ""
-			then json.hindsightBank
-			else "feige-" .. name
 		local overlay = launch_file("launch-prompts", ".yml")
 		local text = "memory:\n  backend: hindsight\nhindsight:\n  scoping: global\n  bankId: "
 			.. tern.json.encode(bank)
@@ -1537,8 +1544,13 @@ function bots.build_command(
 		end
 	elseif agent == "pi" then
 		-- pi-acp spawns Pi through this wrapper, which installs the Bot's system prompt and session dir.
-		local pi_sessions = bots.sessions_dir(name, tern_session_id) .. "/pi"
+		local session_dir = bots.sessions_dir(name, tern_session_id)
+		local pi_sessions = session_dir .. "/pi"
 		tern.fs.mkdir(pi_sessions)
+		-- pi-acp discovers --resume targets from its own settings, not Pi's --session-dir flag.
+		local index = session_dir .. "/pi-acp"
+		tern.fs.mkdir(index)
+		tern.fs.write(index .. "/settings.json", tern.json.encode({ sessionDir = pi_sessions, quietStartup = true }))
 		tracked_sid = sid or bots.new_session_id()
 		cmd = "PI_ACP_PI_COMMAND="
 			.. bots.shq(tern.plugin.dir .. "/lib/pi-bot.sh")
@@ -1546,8 +1558,8 @@ function bots.build_command(
 			.. bots.shq(prompt_file :: string)
 			.. " TERN_BOT_SESSION_DIR="
 			.. bots.shq(pi_sessions)
-			.. " PI_ACP_SESSION_DIR="
-			.. bots.shq(pi_sessions)
+			.. ' TERN_BOT_PI_USER_DIR="${PI_CODING_AGENT_DIR-}" PI_CODING_AGENT_DIR='
+			.. bots.shq(index)
 			.. " "
 			.. cmd
 		if sid then
@@ -1572,6 +1584,7 @@ function bots.build_command(
 			cmd ..= " --prompt " .. bots.shq(prompt)
 		end
 	elseif agent == "agy" then
+		cmd = "PATH=" .. bots.shq(tern.plugin.dir .. "/lib/agy-bin") .. ':"$PATH" ' .. cmd
 		cmd ..= " --agent " .. bots.shq(write_agy_agent(name, resolved_skills, skill_dir))
 		if sid then
 			cmd ..= " --conversation " .. bots.shq(sid)

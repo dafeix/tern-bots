@@ -114,6 +114,7 @@ write_config({ agent = "pi", mcps = {}, dispatchAllow = {} })
 meta = bots.get_meta("fixture")
 text = mock.encode(diagnostic.snapshot(meta, nil))
 has(text, "已配置空列表")
+has(text, "启动指定库 feige-fixture")
 has(text, "无允许目标")
 has(text, "继承的技能来源、遮蔽和缺失由 Agent 决定，未知")
 write_config({ agent = "claude", model = "sonnet", readOnly = true, dispatchAllow = "*" })
@@ -180,8 +181,9 @@ print("ok - localhost-only, credential-free request and bounded status projectio
 
 s = setup()
 s.runtime_hindsight_health_url = endpoint
-write_config({ agent = "pi" })
+write_config({ agent = "agy", hindsightBank = "PRIVATE_BANK" })
 meta = bots.get_meta("fixture")
+has(mock.encode(diagnostic.snapshot(meta, nil)), "已指定自定义库（标识已脱敏）")
 runtime.refresh(s, meta)
 timers[1]()
 s.tern_session_id = 2
