@@ -5,12 +5,17 @@
 local M = {}
 
 M.MAX_HOPS = 8
+M.PAIR_WINDOW_MS = 60000
+M.PAIR_MAX_MSGS = 12
 M.ACTIVITY_TTL_MS = 18000
 M.WAIT_TTL_MS = 120000
 M.PREVIEW_MAX_BYTES = 72
 M.THREAD_TTL_MS = 600000
 
 export type Activity = {
+	req_id: string,
+	session: number?,
+	tab: number?,
 	dir: "out" | "in",
 	peer: string,
 	pane: number,
@@ -25,6 +30,7 @@ export type Activity = {
 
 export type ThreadState = {
 	participants: { [string]: boolean },
+	participant_panes: { [number]: boolean },
 	hops: number,
 	updated_at: number,
 }
@@ -35,10 +41,17 @@ export type PeerCandidate = {
 	bot: string,
 	state: string?,
 	parked: boolean?,
+	dispatch: boolean?,
+	busy: boolean?,
 	cwd: string?,
 	model: string?,
 	agent: string?,
 }
+
+function M.is_valid_thread_id(id: string?): boolean
+	if type(id) ~= "string" or #id == 0 or #id > 32 then return false end
+	return string.match(id, "^[A-Za-z0-9_-]+$") ~= nil
+end
 
 -- Trim UTF-8 string cleanly to at most max_bytes without splitting a multi-byte character.
 function M.preview(text: string, max_bytes: number?): string
@@ -85,51 +98,65 @@ function M.pick_target(
 	peers: { PeerCandidate },
 	target: string,
 	anchor_pane: number?,
-	anchor_tab: number?
+	anchor_tab: number?,
+	allow_cross_tab: boolean?
 ): (PeerCandidate?, string?)
 	local trimmed = string.gsub(string.gsub(target, "^%s+", ""), "%s+$", "")
 	if trimmed == "" then return nil, "目标不能为空（请传 Bot 名或分块编号）" end
+	local cross_tab = allow_cross_tab == true
 	local as_num = tonumber(trimmed)
 	if as_num and math.floor(as_num) == as_num then
 		if anchor_pane and as_num == anchor_pane then return nil, "不能给自己发对讲消息" end
 		for _, p in peers do
 			if p.pane == as_num then
 				if p.parked then return nil, "目标分块正在后台停靠，无法对讲" end
+				if p.dispatch then
+					return nil, "目标分块是后台派单任务，请改用 status/wait 或等其结束"
+				end
+				if not cross_tab and anchor_tab ~= nil and p.tab ~= anchor_tab then
+					return nil,
+						"目标分块不在当前标签页；同标签协作请先分屏，跨标签请显式加 --cross-tab"
+				end
 				return p, nil
 			end
 		end
 		return nil, "当前窗口找不到可对讲的 Bot 分块 #" .. trimmed
 	end
+	if anchor_tab == nil and not cross_tab then
+		return nil,
+			"缺少发起分块的标签页信息，无法按名字定位同标签目标（请用 --cross-tab 或在 Tern 分块内执行）"
+	end
 	local same_tab: { PeerCandidate } = {}
 	local other_tab: { PeerCandidate } = {}
 	for _, p in peers do
-		if p.bot == trimmed and not p.parked and p.pane ~= anchor_pane then
+		if p.bot == trimmed and not p.parked and not p.dispatch and p.pane ~= anchor_pane then
 			if anchor_tab ~= nil and p.tab == anchor_tab then
 				table.insert(same_tab, p)
-			else
+			elseif cross_tab then
 				table.insert(other_tab, p)
 			end
 		end
 	end
 	local pool = if #same_tab > 0 then same_tab else other_tab
 	if #pool == 0 then
+		if anchor_tab ~= nil and not cross_tab then
+			return nil,
+				"当前标签页没有在线的 "
+					.. trimmed
+					.. " 分块；可先分屏打开，或显式加 --cross-tab"
+		end
 		return nil, "找不到在线的 " .. trimmed .. " 分块（请先打开该 Bot 或改用 botctl.sh dispatch）"
 	end
-	if #same_tab == 0 and anchor_tab ~= nil then
-		return nil,
-			"当前标签页没有在线的 "
-				.. trimmed
-				.. " 分块；可先分屏打开，或直接用分块编号指定"
-	end
-	-- Prefer idle peers over working peers, then avoid waiting_input, then lowest pane ID.
-	local function rank(st: string?): number
-		if st == "idle" then return 1 end
-		if st == "working" then return 2 end
-		if st == "waiting_input" then return 3 end
-		return 4
+	-- Prefer idle non-busy peers over working peers, then lowest pane ID.
+	local function rank(p: PeerCandidate): number
+		if p.state == "idle" and not p.busy then return 1 end
+		if p.state == "idle" then return 2 end
+		if p.state == "working" then return 3 end
+		if p.state == "waiting_input" then return 4 end
+		return 5
 	end
 	table.sort(pool, function(a: PeerCandidate, b: PeerCandidate)
-		local ra, rb = rank(a.state), rank(b.state)
+		local ra, rb = rank(a), rank(b)
 		if ra ~= rb then return ra < rb end
 		return a.pane < b.pane
 	end)
@@ -139,7 +166,12 @@ end
 function M.new_store()
 	local activity: { [string]: Activity } = {}
 	local threads: { [string]: ThreadState } = {}
+	local pair_times: { [string]: { number } } = {}
 	local seq = 0
+
+	local function pair_key(from_pane: number?, to_pane: number): string
+		return tostring(from_pane or 0) .. "->" .. tostring(to_pane)
+	end
 
 	local function prune(now_ms: number): boolean
 		local changed = false
@@ -152,48 +184,77 @@ function M.new_store()
 		for tid, th in threads do
 			if th.updated_at + M.THREAD_TTL_MS <= now_ms then threads[tid] = nil end
 		end
+		for key, list in pair_times do
+			local kept: { number } = {}
+			for _, ts in list do
+				if now_ms - ts < M.PAIR_WINDOW_MS then table.insert(kept, ts) end
+			end
+			pair_times[key] = if #kept > 0 then kept else nil
+		end
 		return changed
 	end
 
 	local function check_hop(
 		thread_id: string?,
-		_sender_key: string,
-		_target_key: string,
+		sender_key: string,
+		target_key: string,
+		from_pane: number?,
+		to_pane: number,
 		now_ms: number
 	): (boolean, string?, number?, string?)
 		prune(now_ms)
-		local tid = if thread_id and thread_id ~= "" then thread_id else nil
-		if tid then
-			local th = threads[tid]
-			if th then
-				local next_hop = th.hops + 1
-				if next_hop > M.MAX_HOPS then
-					return false,
-						nil,
-						nil,
-						"已达到对讲跳数上限（"
-							.. tostring(M.MAX_HOPS)
-							.. " 跳），请人工介入或新开话题"
-				end
-				return true, tid, next_hop, nil
-			end
-		else
-			seq += 1
-			tid = M.new_thread_id(now_ms, seq)
+		-- Independent per-pair sliding-window limiter stops spamming by rotating/omitting thread IDs.
+		local pk = pair_key(from_pane, to_pane)
+		local recent = pair_times[pk]
+		if recent and #recent >= M.PAIR_MAX_MSGS then
+			return false,
+				nil,
+				nil,
+				"对讲过于频繁（60 秒内已达 "
+					.. tostring(M.PAIR_MAX_MSGS)
+					.. " 条），请稍候或人工介入"
 		end
-		-- New thread starts at hop 1.
-		return true, tid, 1, nil
+		if thread_id ~= nil and thread_id ~= "" then
+			if not M.is_valid_thread_id(thread_id) then
+				return false, nil, nil, "thread ID 仅允许字母、数字、_ 或 -（最长 32 位）"
+			end
+			local th = threads[thread_id]
+			if not th then
+				return false,
+					nil,
+					nil,
+					"话题 #" .. thread_id .. " 不存在或已过期；请省略 --thread 发起新话题"
+			end
+			local sender_ok = th.participants[sender_key] == true
+				and (from_pane == nil or th.participant_panes[from_pane] == true)
+			local target_ok = th.participants[target_key] == true and th.participant_panes[to_pane] == true
+			if not sender_ok or not target_ok then
+				return false, nil, nil, "分块不属于话题 #" .. thread_id .. " 的参与双方，已拒绝续话"
+			end
+			local next_hop = th.hops + 1
+			if next_hop > M.MAX_HOPS then
+				return false,
+					nil,
+					nil,
+					"已达到对讲跳数上限（"
+						.. tostring(M.MAX_HOPS)
+						.. " 跳），请人工介入或新开话题"
+			end
+			return true, thread_id, next_hop, nil
+		end
+		seq += 1
+		return true, M.new_thread_id(now_ms, seq), 1, nil
 	end
 
-	local function is_reply(thread_id: string?, sender_key: string, target_key: string, now_ms: number): boolean
-		prune(now_ms)
-		if not thread_id or thread_id == "" then return false end
-		local th = threads[thread_id]
-		if not th then return false end
-		return th.participants[sender_key] == true and th.participants[target_key] == true
+	local function next_req_id(): string
+		seq += 1
+		return "req" .. tostring(seq)
 	end
 
 	local function record(opts: {
+		req_id: string?,
+		session: number?,
+		tab: number?,
 		from_bot: string?,
 		from_pane: number?,
 		to_bot: string,
@@ -203,21 +264,34 @@ function M.new_store()
 		text: string,
 		now_ms: number,
 		ttl_ms: number?,
-	})
+	}): string
+		local req_id = opts.req_id or next_req_id()
 		local ttl = opts.ttl_ms or M.ACTIVITY_TTL_MS
 		local snippet = M.preview(opts.text)
 		local th = threads[opts.thread_id]
 		if not th then
-			th = { participants = {}, hops = 0, updated_at = opts.now_ms }
+			th = { participants = {}, participant_panes = {}, hops = 0, updated_at = opts.now_ms }
 			threads[opts.thread_id] = th
 		end
 		if opts.from_bot then th.participants[opts.from_bot] = true end
 		th.participants[opts.to_bot] = true
+		if opts.from_pane then th.participant_panes[opts.from_pane] = true end
+		th.participant_panes[opts.to_pane] = true
 		if opts.hop > th.hops then th.hops = opts.hop end
 		th.updated_at = opts.now_ms
+		local pk = pair_key(opts.from_pane, opts.to_pane)
+		local list = pair_times[pk]
+		if not list then
+			list = {}
+			pair_times[pk] = list
+		end
+		table.insert(list, opts.now_ms)
 		local exp = opts.now_ms + ttl
 		if opts.from_bot and opts.from_pane then
 			activity[opts.from_bot] = {
+				req_id = req_id,
+				session = opts.session,
+				tab = opts.tab,
 				dir = "out",
 				peer = opts.to_bot,
 				pane = opts.from_pane,
@@ -231,6 +305,9 @@ function M.new_store()
 			}
 		end
 		activity[opts.to_bot] = {
+			req_id = req_id,
+			session = opts.session,
+			tab = opts.tab,
 			dir = "in",
 			peer = opts.from_bot or "终端",
 			pane = opts.to_pane,
@@ -242,30 +319,51 @@ function M.new_store()
 			at = opts.now_ms,
 			expires_at = exp,
 		}
+		return req_id
 	end
 
-	local function clear_thread(thread_id: string)
+	local function clear_request(req_id: string): boolean
+		local changed = false
 		for bot, item in activity do
-			if item.thread == thread_id then activity[bot] = nil end
+			if item.req_id == req_id then
+				activity[bot] = nil
+				changed = true
+			end
 		end
+		return changed
 	end
 
-	local function snapshot(now_ms: number): { [string]: Activity }
+	local function next_expiry(now_ms: number): number?
+		local soonest: number? = nil
+		for _, item in activity do
+			if item.expires_at > now_ms then
+				if soonest == nil or item.expires_at < soonest then soonest = item.expires_at end
+			end
+		end
+		return soonest
+	end
+
+	local function snapshot(now_ms: number, session_id: number?): { [string]: Activity }
 		prune(now_ms)
 		local out: { [string]: Activity } = {}
 		for bot, item in activity do
-			out[bot] = {
-				dir = item.dir,
-				peer = item.peer,
-				pane = item.pane,
-				peer_pane = item.peer_pane,
-				thread = item.thread,
-				hop = item.hop,
-				max_hops = item.max_hops,
-				text = item.text,
-				at = item.at,
-				expires_at = item.expires_at,
-			}
+			if session_id == nil or item.session == nil or item.session == session_id then
+				out[bot] = {
+					req_id = item.req_id,
+					session = item.session,
+					tab = item.tab,
+					dir = item.dir,
+					peer = item.peer,
+					pane = item.pane,
+					peer_pane = item.peer_pane,
+					thread = item.thread,
+					hop = item.hop,
+					max_hops = item.max_hops,
+					text = item.text,
+					at = item.at,
+					expires_at = item.expires_at,
+				}
+			end
 		end
 		return out
 	end
@@ -273,9 +371,9 @@ function M.new_store()
 	return {
 		prune = prune,
 		check_hop = check_hop,
-		is_reply = is_reply,
 		record = record,
-		clear_thread = clear_thread,
+		clear_request = clear_request,
+		next_expiry = next_expiry,
 		snapshot = snapshot,
 	}
 end

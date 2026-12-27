@@ -6,8 +6,8 @@ usage() {
 Usage:
   botctl.sh list
   botctl.sh peers [--all]
-  botctl.sh say <bot|pane> <message|-> [--thread ID]
-  botctl.sh ask <bot|pane> <message|-> [--timeout SEC] [--thread ID]
+  botctl.sh say <bot|pane> <message|-> [--thread ID] [--cross-tab]
+  botctl.sh ask <bot|pane> <message|-> [--timeout SEC] [--thread ID] [--cross-tab]
   botctl.sh dispatch [--async] < tasks.json
   botctl.sh status <job_id>
   botctl.sh wait <job_id> [timeout_sec]
@@ -32,6 +32,7 @@ shift
 
 async_flag=false
 all_flag=false
+cross_tab_flag=false
 job_id_arg=""
 wait_timeout=600
 ic_target=""
@@ -61,6 +62,8 @@ case $op in
         --thread)
           [[ $# -ge 2 ]] || usage
           ic_thread=$2; shift 2 ;;
+        --cross-tab)
+          cross_tab_flag=true; shift ;;
         --timeout)
           [[ $op == ask && $# -ge 2 ]] || usage
           ic_timeout=$2; shift 2 ;;
@@ -116,7 +119,11 @@ elif [[ $op == peers ]]; then
     > "$request_dir/request.json"
 elif [[ $op == say || $op == ask ]]; then
   if [[ $op == ask ]]; then
-    if ! [[ $ic_timeout =~ ^[0-9]+$ ]] || (( ic_timeout < 10 || ic_timeout > 600 )); then
+    if ! [[ $ic_timeout =~ ^[0-9]+$ ]]; then
+      printf '{"error":"timeout 须为 10–600 秒"}\n'; exit 1
+    fi
+    ic_timeout=$((10#$ic_timeout))
+    if (( ic_timeout < 10 || ic_timeout > 600 )); then
       printf '{"error":"timeout 须为 10–600 秒"}\n'; exit 1
     fi
     timeout=$ic_timeout
@@ -129,8 +136,9 @@ elif [[ $op == say || $op == ask ]]; then
     --arg prompt "$ic_message" \
     --arg thread "$ic_thread" \
     --arg pane "${TERN_PANE-}" \
+    --argjson cross_tab "$cross_tab_flag" \
     --argjson to "$ic_timeout" \
-    '{op:$op,target:$target,prompt:$prompt,thread:(if $thread == "" then null else $thread end),anchor:(if $pane == "" then null else ($pane | tonumber) end),timeout:(if $op == "ask" then $to else null end)} | del(.thread | select(. == null)) | del(.anchor | select(. == null)) | del(.timeout | select(. == null))' \
+    '{op:$op,target:$target,prompt:$prompt,cross_tab:$cross_tab,thread:(if $thread == "" then null else $thread end),anchor:(if $pane == "" then null else ($pane | tonumber) end),timeout:(if $op == "ask" then $to else null end)} | del(.thread | select(. == null)) | del(.anchor | select(. == null)) | del(.timeout | select(. == null))' \
     > "$request_dir/request.json"
 else
   gen_job_id=$(python3 -B "$job_store" uuid)

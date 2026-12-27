@@ -344,6 +344,7 @@ local function render_member(s: any, m: any, p: any): any
 	end
 	local ic = p.intercom
 	local ic_dir = if ic and ic.dir == "out" then "out" elseif ic then "in" else nil
+	local urgent_state = st == "waiting_input" or st == "exited"
 	table.insert(kids, render_avatar_wrap(s, m, p.live, p.docked, ic))
 	local top: { any } = { ui.el("span", { class = "tb-row-name", text = m.name }) }
 	if p.badge then table.insert(top, p.badge) end
@@ -360,7 +361,7 @@ local function render_member(s: any, m: any, p: any): any
 			})
 		)
 	end
-	local sub_node: any? = if ic_dir
+	local sub_node: any? = if ic_dir and not urgent_state
 		then ui.el("span", {
 			class = "tb-ic-pill " .. ic_dir,
 			text = (if ic_dir == "out" then "→ " else "← ")
@@ -3832,7 +3833,12 @@ local panel: BlockDef<any> = {
 					)
 					elseif clean_about ~= "" then clean_about
 					else "（未写人设）"
-				local ic = if type(s.intercom) == "table" then s.intercom[m.name] else nil
+				local raw_ic = if type(s.intercom) == "table" then s.intercom[m.name] else nil
+				local ic = if raw_ic
+						and live_entry
+						and (raw_ic.pane == live_entry.pane or raw_ic.pane == nil)
+					then raw_ic
+					else nil
 				local meta_tag: any? = nil
 				if ic and (ic.dir == "out" or ic.dir == "in") then
 					meta_tag = ui.el("span", {

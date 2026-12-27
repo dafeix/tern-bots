@@ -12,6 +12,7 @@ local folder_tail = session_state.folder_tail
 
 local ic_store = intercom.new_store()
 local ic_prune_timer: any = nil
+local ic_reserved: { [number]: boolean } = {}
 
 local KIND = "tern-bots.panel"
 local SIDEBAR_RATIO = 0.24
@@ -645,6 +646,17 @@ local function sync_live_snapshot(cx: WindowCx, verify: boolean?)
 	end
 	local tsid = current_session_id(cx)
 	local focused = cx.session:focused()
+	local agent_state: { [number]: string } = {}
+	for _, a in agents do
+		agent_state[a.pane] = a.state
+	end
+	for pane_id in ic_reserved do
+		local st = agent_state[pane_id]
+		if st == nil or st == "idle" or st == "exited" then
+			ic_reserved[pane_id] = nil
+			reserved[pane_id] = nil
+		end
+	end
 	for _, pane in panes do
 		if not pane.parked then dispatch_close[pane.pane] = nil end
 	end
@@ -657,7 +669,7 @@ local function sync_live_snapshot(cx: WindowCx, verify: boolean?)
 		session = tsid,
 		panels = panel_sessions(panes, tabs),
 		live = tern.json.array(collect_live_bots(cx, tsid, panes, tabs, agents)),
-		intercom = ic_store.snapshot(tern.now()),
+		intercom = ic_store.snapshot(tern.now(), tsid),
 		nav = tern.json.array(collect_window_nav(tsid, panes, tabs, agents, focused, feishu_by_pane)),
 		feishu = feishu,
 		focused_pane = focused,
@@ -1106,15 +1118,20 @@ jobs.init({
 	end,
 })
 
-local function schedule_intercom_prune(cx: WindowCx, delay_ms: number)
+local function schedule_intercom_prune(cx: WindowCx)
 	if ic_prune_timer then
 		ic_prune_timer:cancel()
 		ic_prune_timer = nil
 	end
-	local ms = math.max(500, delay_ms)
-	ic_prune_timer = tern.timer(ms, function(now_cx)
+	local now_ms = tern.now()
+	local soonest = ic_store.next_expiry(now_ms)
+	if not soonest then return end
+	local delay = math.max(200, soonest - now_ms + 50)
+	ic_prune_timer = tern.timer(delay, function(now_cx)
 		ic_prune_timer = nil
-		sync_live_snapshot(now_cx or cx)
+		local active_cx = (now_cx or cx) :: WindowCx
+		sync_live_snapshot(active_cx)
+		schedule_intercom_prune(active_cx)
 	end)
 end
 
@@ -1169,9 +1186,15 @@ tern.route.open(function(req, cx)
 			local anchor_info = if type(anchor) == "number" then find_pane(cx, anchor) else nil
 			local anchor_tab = if anchor_info then anchor_info.tab else nil
 			local include_all = request.all == true
+			if not include_all and anchor_tab == nil then
+				error(
+					"缺少发起分块的标签页信息，无法列出同标签对讲对象；查看全窗口请加 --all",
+					0
+				)
+			end
 			local list = {}
 			for _, e in collect_live_bots(cx) do
-				if not e.parked and (include_all or anchor_tab == nil or e.tab == anchor_tab) then
+				if not e.parked and not e.dispatch and (include_all or e.tab == anchor_tab) then
 					local meta = bots.read_json(e.bot)
 					table.insert(list, {
 						pane = e.pane,
@@ -1180,6 +1203,7 @@ tern.route.open(function(req, cx)
 						agent = if meta and type(meta.agent) == "string" then meta.agent else "omp",
 						model = e.model or e.launched_model,
 						state = e.state,
+						busy = e.busy == true,
 						cwd = e.cwd,
 						is_self = anchor ~= nil and e.pane == anchor,
 					})
@@ -1194,6 +1218,7 @@ tern.route.open(function(req, cx)
 		end
 		if request.op == "say" or request.op == "ask" then
 			local is_ask = request.op == "ask"
+			local allow_cross_tab = request.cross_tab == true
 			local anchor = request.anchor
 			if anchor ~= nil and (type(anchor) ~= "number" or not find_pane(cx, anchor)) then
 				error("找不到发起对讲的 Tern 分块", 0)
@@ -1218,11 +1243,14 @@ tern.route.open(function(req, cx)
 					bot = e.bot,
 					state = e.state,
 					parked = e.parked,
+					dispatch = e.dispatch,
+					busy = e.busy,
 					cwd = e.cwd,
 					model = e.model or e.launched_model,
 				})
 			end
-			local target, pick_err = intercom.pick_target(candidates, request.target, anchor, anchor_tab)
+			local target, pick_err =
+				intercom.pick_target(candidates, request.target, anchor, anchor_tab, allow_cross_tab)
 			if not target then error(pick_err or "找不到目标分块", 0) end
 			if target.state == "waiting_input" then
 				respond({
@@ -1237,19 +1265,64 @@ tern.route.open(function(req, cx)
 				})
 				return
 			end
+			if target.busy then
+				respond({
+					error = "目标分块 "
+						.. target.bot
+						.. " (#"
+						.. tostring(target.pane)
+						.. ") 正被其他请求占用，请稍后再试",
+					state = "busy",
+					pane = target.pane,
+					bot = target.bot,
+				})
+				return
+			end
+			if is_ask and target.state ~= "idle" then
+				respond({
+					error = "目标分块 "
+						.. target.bot
+						.. " (#"
+						.. tostring(target.pane)
+						.. ") 当前非空闲（"
+						.. tostring(target.state)
+						.. "）；ask 仅发送给空闲分块，避免回复串台",
+					state = target.state,
+					pane = target.pane,
+					bot = target.bot,
+				})
+				return
+			end
 			local now_ms = tern.now()
 			local hop_ok, thread_id, hop, hop_err = ic_store.check_hop(
 				if type(request.thread) == "string" then request.thread else nil,
 				from_label,
 				target.bot,
+				anchor,
+				target.pane,
 				now_ms
 			)
 			if not hop_ok or not thread_id or not hop then error(hop_err or "已达到对讲跳数上限", 0) end
 			local formatted =
 				intercom.format_message(from_label, anchor, thread_id, hop, intercom.MAX_HOPS, request.prompt, is_ask)
-			local ttl = if is_ask then math.floor((timeout or 120) * 1000) else intercom.ACTIVITY_TTL_MS
-			cx.agents:ask(target.pane, formatted)
-			ic_store.record({
+			local tsid = current_session_id(cx)
+			local wait_ms = math.floor((timeout or 120) * 1000)
+			local ttl = if is_ask then wait_ms else intercom.ACTIVITY_TTL_MS
+			if is_ask then
+				reserved[target.pane] = true
+				ic_reserved[target.pane] = true
+			end
+			local ask_ok, ask_err = pcall(function() cx.agents:ask(target.pane, formatted) end)
+			if not ask_ok then
+				if is_ask then
+					reserved[target.pane] = nil
+					ic_reserved[target.pane] = nil
+				end
+				error(tostring(ask_err), 0)
+			end
+			local req_id = ic_store.record({
+				session = tsid,
+				tab = target.tab,
 				from_bot = from_bot,
 				from_pane = anchor,
 				to_bot = target.bot,
@@ -1261,7 +1334,7 @@ tern.route.open(function(req, cx)
 				ttl_ms = ttl,
 			})
 			sync_live_snapshot(cx)
-			schedule_intercom_prune(cx, ttl + 100)
+			schedule_intercom_prune(cx)
 			if not is_ask then
 				respond({
 					ok = true,
@@ -1274,15 +1347,22 @@ tern.route.open(function(req, cx)
 				})
 				return
 			end
-			local wait_ms = math.floor((timeout or 120) * 1000)
-			cx.agents:wait(target.pane, { timeout = wait_ms }):next(function(reply, wait_err, wcx)
-				if not tern.fs.exists(path) then return end
+			local settled = false
+			local function finish_ask(wcx: WindowCx?, reply: string?, wait_err: any?)
+				if settled then return end
+				settled = true
 				local active_cx = (wcx or cx) :: WindowCx
 				local done_ms = tern.now()
+				ic_store.clear_request(req_id)
 				if type(reply) == "string" and string.find(reply, "%S") then
-					local r_ok, r_tid, r_hop = ic_store.check_hop(thread_id, target.bot, from_label, done_ms)
+					reserved[target.pane] = nil
+					ic_reserved[target.pane] = nil
+					local r_ok, r_tid, r_hop =
+						ic_store.check_hop(thread_id, target.bot, from_label, target.pane, anchor or 0, done_ms)
 					if r_ok and r_tid and r_hop then
 						ic_store.record({
+							session = tsid,
+							tab = target.tab,
 							from_bot = target.bot,
 							from_pane = target.pane,
 							to_bot = from_bot or "终端",
@@ -1295,29 +1375,51 @@ tern.route.open(function(req, cx)
 						})
 					end
 					sync_live_snapshot(active_cx)
-					schedule_intercom_prune(active_cx, intercom.ACTIVITY_TTL_MS + 100)
-					respond({
-						ok = true,
-						thread = thread_id,
-						hop = hop,
-						max_hops = intercom.MAX_HOPS,
-						from = from_label,
-						to = target.bot,
-						pane = target.pane,
-						reply = reply,
-					})
+					schedule_intercom_prune(active_cx)
+					if tern.fs.exists(path) then
+						respond({
+							ok = true,
+							thread = thread_id,
+							hop = hop,
+							max_hops = intercom.MAX_HOPS,
+							from = from_label,
+							to = target.bot,
+							pane = target.pane,
+							reply = reply,
+						})
+					end
 				else
-					ic_store.clear_thread(thread_id)
+					-- Release only if the target pane is no longer working; otherwise sync_live_snapshot releases it when idle.
+					local still_busy = false
+					for _, a in active_cx.agents:list() do
+						if a.pane == target.pane and (a.state == "working" or a.state == "waiting_input") then
+							still_busy = true
+							break
+						end
+					end
+					if not still_busy then
+						reserved[target.pane] = nil
+						ic_reserved[target.pane] = nil
+					end
 					sync_live_snapshot(active_cx)
-					respond({
-						error = if wait_err then tostring(wait_err) else "等待对讲回复超时",
-						thread = thread_id,
-						hop = hop,
-						pane = target.pane,
-						bot = target.bot,
-					})
+					schedule_intercom_prune(active_cx)
+					if tern.fs.exists(path) then
+						respond({
+							error = if wait_err then tostring(wait_err) else "等待对讲回复超时",
+							thread = thread_id,
+							hop = hop,
+							pane = target.pane,
+							bot = target.bot,
+						})
+					end
 				end
+			end
+			local wait_started, wait_sync_err = pcall(function()
+				cx.agents
+					:wait(target.pane, { timeout = wait_ms })
+					:next(function(reply, wait_err, wcx) finish_ask(wcx :: WindowCx?, reply, wait_err) end)
 			end)
+			if not wait_started then finish_ask(cx, nil, wait_sync_err) end
 			return
 		end
 		local tasks = request.tasks
