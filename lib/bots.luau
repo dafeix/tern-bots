@@ -397,6 +397,31 @@ function bots.active_profile(): (profiles.Summary?, string?)
 	return profiles.active_summary(st), nil
 end
 
+function bots.has_model_key(patch: { [string]: any }): boolean
+	for k in patch do
+		if profiles.is_model_key(k) then return true end
+	end
+	return false
+end
+
+function bots.profile_list_detail(): (
+	{ { summary: profiles.Summary, soft_readonly: { string } } },
+	profiles.Summary?,
+	string?
+)
+	local st, err = profiles.read(bots.ROOT)
+	if err then return {}, nil, err end
+	local raw_bots = read_all_raw_bots()
+	local out: { { summary: profiles.Summary, soft_readonly: { string } } } = {}
+	for _, p in profiles.list(st) do
+		table.insert(out, {
+			summary = p,
+			soft_readonly = profiles.soft_readonly_bots(st, p.id, raw_bots),
+		})
+	end
+	return out, profiles.active_summary(st), nil
+end
+
 function bots.soft_readonly_bots(profile_id: string?): { string }
 	local st, err = profiles.read(bots.ROOT)
 	if err then return {} end
@@ -524,37 +549,51 @@ function bots.write_json(name: string, patch: { [string]: any }): boolean
 	local main, journal = dir .. "/bot.json", dir .. "/" .. JOURNAL
 	local cur, read_err, recovery = read_config(dir)
 	if read_err then error("保存配置失败：" .. read_err, 0) end
-	local route_to_profile = false
+	local profile_plan: profiles.WritePlan? = nil
 	if next(model_patch) ~= nil then
 		local st, perr = profiles.read(bots.ROOT)
 		if perr then error("保存配置失败：" .. perr, 0) end
 		if st.active ~= nil then
-			route_to_profile = true
+			profile_plan = profiles.prepare_patch_bot(bots.ROOT, name, model_patch)
 		else
 			for k, v in model_patch do
 				base_patch[k] = v
 			end
 		end
 	end
-	if route_to_profile then profiles.patch_bot(bots.ROOT, name, model_patch) end
-	if next(base_patch) == nil then return true end
-	for k, v in base_patch do
-		if v == tern.json.null then
-			cur[k] = nil
-		else
-			cur[k] = v
+	local bot_text: string? = nil
+	if next(base_patch) ~= nil then
+		for k, v in base_patch do
+			if v == tern.json.null then
+				cur[k] = nil
+			else
+				cur[k] = v
+			end
+		end
+		cur.name = name
+		local ok, encoded = pcall(tern.json.encode, cur)
+		if not ok or type(encoded) ~= "string" then error("保存配置失败：bot.json 无法编码", 0) end
+		local text = encoded .. "\n"
+		if #text > MAX_CONFIG_BYTES then error("保存配置失败：bot.json 超过 64 KiB", 0) end
+		bot_text = text
+	end
+	-- Both files have passed validation, encoding, and size checks in memory before any disk write.
+	if bot_text then
+		-- Restore the only valid copy before touching the journal again.
+		if recovery then write_config_copy(main, recovery) end
+		write_config_copy(journal, bot_text)
+		write_config_copy(main, bot_text)
+		pcall(tern.fs.remove, journal)
+	end
+	if profile_plan then
+		local ok_p, perr = pcall(profiles.commit_plan, profile_plan)
+		if not ok_p then
+			if bot_text then
+				error("部分配置已写入（bot.json 已保存，预设写入失败）：" .. tostring(perr), 0)
+			end
+			error(tostring(perr), 0)
 		end
 	end
-	cur.name = name
-	local ok, encoded = pcall(tern.json.encode, cur)
-	if not ok or type(encoded) ~= "string" then error("保存配置失败：bot.json 无法编码", 0) end
-	local text = encoded .. "\n"
-	if #text > MAX_CONFIG_BYTES then error("保存配置失败：bot.json 超过 64 KiB", 0) end
-	-- Restore the only valid copy before touching the journal again.
-	if recovery then write_config_copy(main, recovery) end
-	write_config_copy(journal, text)
-	write_config_copy(main, text)
-	pcall(tern.fs.remove, journal)
 	return true
 end
 

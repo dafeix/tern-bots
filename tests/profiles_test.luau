@@ -257,10 +257,100 @@ test("corrupt profiles.json surfaces error and recovers from journal when main i
 	assert(bots.read_json("嘎子").agent == "agy")
 end)
 
-test("invalid profile id, agent, or model are rejected", function()
+test("partial model patch preserves existing fallbackModel and fallbackAgent in active profile", function()
+	mock.files[PROFILES_FILE] = mock.encode({
+		version = 1,
+		active = "personal-mix",
+		order = { "personal-mix" },
+		profiles = {
+			["personal-mix"] = {
+				name = "个人 · 混合",
+				defaults = { agent = "agy", model = "gemini-helium-high" },
+				overrides = {
+					["嘎子"] = {
+						agent = "omp",
+						model = "aiclient2api-codex/gpt-6.2-sol",
+						fallbackAgent = "agy",
+						fallbackModel = "gemini-helium-high",
+					},
+				},
+			},
+		},
+	})
+	bots.write_json("嘎子", { model = "aiclient2api-codex/gpt-6.3-astra" })
+	local eff = bots.read_json("嘎子")
+	assert(eff.model == "aiclient2api-codex/gpt-6.3-astra")
+	assert(eff.fallbackAgent == "agy")
+	assert(eff.fallbackModel == "gemini-helium-high")
+
+	-- Explicit tern.json.null removes fallback as expected
+	bots.write_json("嘎子", { fallbackModel = tern.json.null, fallbackAgent = tern.json.null })
+	local eff2 = bots.read_json("嘎子")
+	assert(eff2.fallbackModel == nil)
+	assert(eff2.fallbackAgent == nil)
+end)
+
+test("split write rejects oversized bot.json before touching profiles.json", function()
+	mock.files[PROFILES_FILE] = mock.encode({
+		version = 1,
+		active = "personal-mix",
+		order = { "personal-mix" },
+		profiles = {
+			["personal-mix"] = {
+				name = "个人 · 混合",
+				defaults = { agent = "agy", model = "gemini-helium-high" },
+			},
+		},
+	})
+	local before_profiles = mock.files[PROFILES_FILE]
+	local huge = string.rep("x", 70000)
+	local ok = pcall(bots.write_json, "铁柱", {
+		model = "gemini-neon-high",
+		role = huge,
+	})
+	assert(not ok)
+	-- profiles.json must remain untouched when bot.json fails size validation
+	assert(mock.files[PROFILES_FILE] == before_profiles)
+	assert(bots.read_json("铁柱").model == "gemini-helium-high")
+end)
+
+test("schema error in valid JSON does not silently fall back to old journal, and limits are enforced", function()
+	-- Valid JSON with invalid schema must fail and NOT silently recover an older journal
+	mock.files[PROFILES_FILE] = mock.encode({ version = 99, profiles = {} })
+	mock.files[PROFILES_JOURNAL] = mock.encode({
+		version = 1,
+		active = "old",
+		order = { "old" },
+		profiles = { old = { name = "旧预设", defaults = { agent = "agy" } } },
+	})
+	local _, verr = bots.profiles_store()
+	assert(verr ~= nil)
+
+	-- Exceeding 256 KiB is rejected
+	mock.files[PROFILES_JOURNAL] = nil
+	mock.files[PROFILES_FILE] = string.rep(" ", 262145)
+	local _, big_err = bots.profiles_store()
+	assert(big_err ~= nil)
+
+	-- Exceeding 32 profiles is rejected
+	local many: { [string]: any } = {}
+	for i = 1, 33 do
+		many["p" .. tostring(i)] = { name = "预设 " .. tostring(i) }
+	end
+	mock.files[PROFILES_FILE] = mock.encode({ version = 1, profiles = many })
+	local _, count_err = bots.profiles_store()
+	assert(count_err ~= nil)
+end)
+
+test("invalid profile id, reserved 'none', agent, or model are rejected", function()
 	assert(not profiles.is_valid_id("../evil"))
 	assert(not profiles.is_valid_id(""))
+	assert(not profiles.is_valid_id("none"))
+	assert(not profiles.is_valid_id("NONE"))
 	assert(profiles.is_valid_id("personal-mix_1"))
+
+	local ok_none = pcall(bots.save_profile, "none", "测试", nil, true)
+	assert(not ok_none)
 
 	local ok_bad_id = pcall(bots.save_profile, "bad id!", "测试", nil, true)
 	assert(not ok_bad_id)

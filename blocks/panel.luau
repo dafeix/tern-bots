@@ -1167,6 +1167,8 @@ local function has_unsaved_changes(d: any): boolean
 		return d.mem.text ~= d.original or d.new_topic.text ~= ""
 	elseif d.kind == "skills" then
 		return d.body ~= nil and (d.body.text ~= d.original or (not d.active and d.new_name.text ~= ""))
+	elseif d.kind == "profile-save" then
+		return d.name.text ~= "" or d.note.text ~= ""
 	elseif d.kind == "settings" then
 		local original = d.original
 		return d.agent ~= original.agent
@@ -1386,6 +1388,7 @@ local function dispatch_draft(value: any): (string, { string })
 end
 
 local function open_settings_dialog(s: any, bot_name: string)
+	local active_p, profile_err = bots.active_profile()
 	local json, config_error = bots.read_json(bot_name)
 	local meta = bots.get_meta(bot_name, nil, json)
 	local dispatch_mode, dispatch_targets = dispatch_draft(json.dispatchAllow)
@@ -1408,6 +1411,7 @@ local function open_settings_dialog(s: any, bot_name: string)
 		thinking = meta.thinking or "",
 		original = meta,
 		original_json = json,
+		original_profile_id = if not profile_err and active_p then active_p.id else false,
 		config_error = config_error,
 		add_dirs = table.clone(meta.add_dirs),
 		new_dir = tf.new(""),
@@ -1446,12 +1450,13 @@ local function apply_profile_switch(s: any, id: string?, window_arg: string?)
 end
 
 local function open_profile_save_dialog(s: any)
+	reload_bots(s)
 	s.dialog = {
 		kind = "profile-save",
 		name = tf.new(""),
 		note = tf.new(""),
 		rows = bots.resolve_profile_matrix(nil),
-		err = nil,
+		err = s.profile_error,
 	}
 	set_focus(s, PROFILE_NAME_FIELD)
 end
@@ -1791,6 +1796,14 @@ local function submit_settings_dialog(s: any)
 	end
 	local function save()
 		local saved = write_document(s, function()
+			if bots.has_model_key(patch) then
+				local cur_p, perr = bots.active_profile()
+				if perr then return false, perr end
+				local cur_pid: any = if cur_p then cur_p.id else false
+				if cur_pid ~= d.original_profile_id then
+					return false, "激活的预设已变化，请重新打开设置后再编辑。"
+				end
+			end
 			local current, err = bots.read_json(d.bot)
 			if err then return false, err end
 			for key in patch do
@@ -3158,7 +3171,12 @@ local function build_layer(s: any): any?
 		for _, r in (d.rows or {}) do
 			local model_text = r.model or "Agent 默认"
 			if r.fallback_model then
-				model_text ..= "  →  " .. r.fallback_model
+				local fb_prefix = if r.fallback_agent ~= r.agent
+					then (bots.AGENT_LABELS[r.fallback_agent] or r.fallback_agent) .. " · "
+					else ""
+				model_text ..= "  →  " .. fb_prefix .. r.fallback_model .. (if not r.fallback_auto
+					then " (手动)"
+					else "")
 			end
 			table.insert(
 				matrix_rows,
@@ -3252,7 +3270,12 @@ local function build_layer(s: any): any?
 		for _, r in (d.rows or {}) do
 			local model_text = r.model or "Agent 默认"
 			if r.fallback_model then
-				model_text ..= "  →  " .. r.fallback_model .. (if not r.fallback_auto then " (手动)" else "")
+				local fb_prefix = if r.fallback_agent ~= r.agent
+					then (bots.AGENT_LABELS[r.fallback_agent] or r.fallback_agent) .. " · "
+					else ""
+				model_text ..= "  →  " .. fb_prefix .. r.fallback_model .. (if not r.fallback_auto
+					then " (手动)"
+					else "")
 			end
 			table.insert(
 				matrix_rows,

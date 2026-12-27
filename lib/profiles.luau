@@ -70,7 +70,11 @@ export type Summary = {
 function profiles.is_model_key(key: string): boolean return MODEL_KEY_SET[key] == true end
 
 function profiles.is_valid_id(id: any): boolean
-	return type(id) == "string" and #id >= 1 and #id <= 32 and string.match(id, "^[A-Za-z0-9][A-Za-z0-9_-]*$") ~= nil
+	return type(id) == "string"
+		and #id >= 1
+		and #id <= 32
+		and string.lower(id) ~= "none"
+		and string.match(id, "^[A-Za-z0-9][A-Za-z0-9_-]*$") ~= nil
 end
 
 function profiles.slug_from_name(name: string, existing: { [string]: any }): string
@@ -275,7 +279,13 @@ local function write_copy(path: string, text: string)
 	if tern.fs.read(path, MAX_BYTES + 1) ~= text then error("预设写入校验失败：" .. path, 0) end
 end
 
-local function write_store(root: string, store: Store, recovery: string?)
+export type WritePlan = {
+	root: string,
+	text: string,
+	recovery: string?,
+}
+
+local function encode_store(store: Store): string
 	local payload: { [string]: any } = {
 		version = 1,
 		active = store.active,
@@ -286,12 +296,21 @@ local function write_store(root: string, store: Store, recovery: string?)
 	if not ok or type(encoded) ~= "string" then error("无法编码 profiles.json", 0) end
 	local text = encoded .. "\n"
 	if #text > MAX_BYTES then error("profiles.json 超过 256 KiB 上限", 0) end
+	return text
+end
+
+local function write_store_text(root: string, text: string, recovery: string?)
 	local main_path = root .. "/" .. FILE_NAME
 	local journal_path = root .. "/" .. JOURNAL_NAME
 	if recovery then write_copy(main_path, recovery) end
 	write_copy(journal_path, text)
 	write_copy(main_path, text)
 	pcall(tern.fs.remove, journal_path)
+end
+
+local function write_store(root: string, store: Store, recovery: string?)
+	local text = encode_store(store)
+	write_store_text(root, text, recovery)
 end
 
 local function apply_layer(out: { [string]: any }, layer: RoutePatch?)
@@ -457,21 +476,19 @@ function profiles.delete(root: string, id: string): Store
 	return st
 end
 
-function profiles.patch_bot(root: string, bot_name: string, model_patch: { [string]: any }): boolean
+-- Validates, merges, and encodes a per-bot patch against the active profile without writing to disk.
+-- Callers that also update bot.json can pre-validate both sides before committing either file.
+function profiles.prepare_patch_bot(root: string, bot_name: string, model_patch: { [string]: any }): WritePlan?
 	local st, err, recovery = read_store_raw(root)
 	if err then error("更新预设失败：" .. err, 0) end
 	local active_id = st.active
-	if not active_id then return false end
+	if not active_id then return nil end
 	local def = st.profiles[active_id]
-	if not def then return false end
+	if not def then return nil end
 	local overrides = if def.overrides then table.clone(def.overrides) else {}
 	local cur: { [string]: any } = {}
 	apply_layer(cur, def.defaults)
 	apply_layer(cur, overrides[bot_name])
-	if model_patch.agent ~= nil or model_patch.model ~= nil then
-		if model_patch.fallbackAgent == nil then cur.fallbackAgent = nil end
-		if model_patch.fallbackModel == nil then cur.fallbackModel = nil end
-	end
 	for _, k in profiles.MODEL_KEYS do
 		local v = model_patch[k]
 		if v == tern.json.null then
@@ -484,7 +501,20 @@ function profiles.patch_bot(root: string, bot_name: string, model_patch: { [stri
 	if verr then error("更新预设失败：" .. verr, 0) end
 	overrides[bot_name] = if route_non_empty(parsed) then parsed else nil
 	def.overrides = if next(overrides) ~= nil then overrides else nil
-	write_store(root, st, recovery)
+	local text = encode_store(st)
+	return {
+		root = root,
+		text = text,
+		recovery = recovery,
+	}
+end
+
+function profiles.commit_plan(plan: WritePlan) write_store_text(plan.root, plan.text, plan.recovery) end
+
+function profiles.patch_bot(root: string, bot_name: string, model_patch: { [string]: any }): boolean
+	local plan = profiles.prepare_patch_bot(root, bot_name, model_patch)
+	if not plan then return false end
+	profiles.commit_plan(plan)
 	return true
 end
 

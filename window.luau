@@ -1845,17 +1845,17 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 		if request.op == "profile" then
 			local sub = request.sub
 			if sub == "list" then
-				local plist, perr = bots.profile_list()
+				local items, active_p, perr = bots.profile_list_detail()
 				if perr then error(perr, 0) end
-				local active_p = select(1, bots.active_profile())
 				local out_list = {}
-				for _, p in plist do
+				for _, item in items do
+					local p = item.summary
 					table.insert(out_list, {
 						id = p.id,
 						name = p.name,
 						note = p.note,
 						active = p.active,
-						soft_readonly = tern.json.array(bots.soft_readonly_bots(p.id)),
+						soft_readonly = tern.json.array(item.soft_readonly),
 					})
 				end
 				respond({
@@ -1866,11 +1866,10 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 				})
 				return
 			elseif sub == "use" then
-				local target_id = if type(request.id) == "string"
-						and request.id ~= ""
-						and request.id ~= "none"
-					then request.id
-					else nil
+				if type(request.id) ~= "string" or request.id == "" then
+					error("use 须提供预设 ID，或传入 none 停用预设", 0)
+				end
+				local target_id = if string.lower(request.id) == "none" then nil else request.id
 				local res = bots.use_profile(target_id)
 				sync_live_snapshot(cx)
 				tern.chrome.refresh()
