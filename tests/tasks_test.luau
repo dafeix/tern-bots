@@ -692,6 +692,13 @@ test("facet counts respect non-state filters and match clicked state filter resu
 	assert(find_text(rendered, "失败 1"))
 	assert(find_text(rendered, "超时 1"))
 	assert(find_text(rendered, "失联 1"))
+
+	-- When waiting_input == 0 (no hole in Lua array), failed/timeout/lost chips must still render.
+	assert(tasks.event(s, { act = "task-filter-project=/work/b" }, noop_dispatch, noop_confirm))
+	local rendered_no_wait = tasks.render(s)
+	assert(find_text(rendered_no_wait, "失败 1"))
+	assert(find_text(rendered_no_wait, "超时 0"))
+	assert(find_text(rendered_no_wait, "失联 0"))
 end)
 
 mock.reset()

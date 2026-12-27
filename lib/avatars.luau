@@ -40,13 +40,22 @@ avatars.ICON_CHOICES = {
 
 local MAX_BYTES = 2 * 1024 * 1024
 
+local function warn_log(msg: string)
+	local log_api: any = (tern :: any).log
+	if type(log_api) == "table" and type(log_api.warn) == "function" then pcall(log_api.warn, msg) end
+end
+
 -- Cache sha256 blobs per bot+file mtime/size-less key inside a block VM.
 function avatars.load_blob(cx: BlobContext, meta: AvatarImage): string?
 	if not meta.avatar_file or not meta.avatar_mime then return nil end
 	local ok, raw = pcall(tern.fs.read, meta.avatar_file, MAX_BYTES)
-	if not ok or type(raw) ~= "string" or #raw == 0 then return nil end
+	if not ok or type(raw) ~= "string" or #raw == 0 then
+		warn_log("tern-bots avatar fs.read failed: " .. tostring(meta.avatar_file) .. " -> " .. tostring(raw))
+		return nil
+	end
 	local ok2, blob_id = pcall(function() return cx:blob(raw, meta.avatar_mime :: string) end)
 	if ok2 and type(blob_id) == "string" and blob_id ~= "" then return blob_id end
+	warn_log("tern-bots avatar cx:blob failed: " .. tostring(meta.avatar_file) .. " -> " .. tostring(blob_id))
 	return nil
 end
 

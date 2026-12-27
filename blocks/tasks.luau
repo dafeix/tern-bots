@@ -59,39 +59,30 @@ local function has_active_filters(d: any): boolean
 		or f.archive ~= "active"
 end
 
-local function stats_and_facets(d: any): (any, any)
+local function state_facets(d: any): any
 	local counts = view.facet_counts(d)
-	local function stat_chip(label: string, n: number, tone: string?): any
-		return ui.el("span", { class = "tb-stat" .. (if tone and n > 0 then " " .. tone else "") }, {
-			ui.el("span", { text = label }),
-			ui.el("span", { class = "tb-stat-n", text = tostring(n) }),
-		})
-	end
-	local stats = ui.el("div", { key = "task-stats", class = "tb-stats" }, {
-		stat_chip("运行中", counts.working, "live"),
-		stat_chip("失败", counts.failed, "err"),
-		stat_chip("超时失联", counts.abnormal, "warn"),
-		stat_chip("总数", counts.all, nil),
-	})
-	local function facet(label: string, value: string, count: number): any
+	local function facet(label: string, value: string, count: number, tone: string?): any
 		local active = d.filters.state == value
+		local cls = "tb-facet"
+			.. (if active then " on" else "")
+			.. (if tone and count > 0 and not active then " " .. tone else "")
 		return ui.el("button", {
 			key = "facet:" .. value,
-			class = "tb-facet" .. (if active then " on" else ""),
+			class = cls,
 			title = "快捷筛选：" .. label,
 			actions = { click = "task-filter-state=" .. value },
 		}, { ui.el("span", { text = label .. " " .. tostring(count) }) })
 	end
 	local facet_kids: { any } = {
-		facet("全部", "all", counts.all),
-		facet("运行中", "working", counts.working),
-		if counts.waiting_input > 0 or d.filters.state == "waiting_input"
-			then facet("待确认", "waiting_input", counts.waiting_input)
-			else nil,
-		facet("失败", "failed", counts.failed),
-		facet("超时", "timeout", counts.timeout),
-		facet("失联", "lost", counts.lost),
+		facet("全部", "all", counts.all, nil),
+		facet("运行中", "working", counts.working, "live"),
 	}
+	if counts.waiting_input > 0 or d.filters.state == "waiting_input" then
+		table.insert(facet_kids, facet("待确认", "waiting_input", counts.waiting_input, "warn"))
+	end
+	table.insert(facet_kids, facet("失败", "failed", counts.failed, "err"))
+	table.insert(facet_kids, facet("超时", "timeout", counts.timeout, "warn"))
+	table.insert(facet_kids, facet("失联", "lost", counts.lost, "warn"))
 	if has_active_filters(d) then
 		table.insert(
 			facet_kids,
@@ -103,8 +94,7 @@ local function stats_and_facets(d: any): (any, any)
 			}, { ui.el("span", { text = "清除筛选" }) })
 		)
 	end
-	local facets = ui.el("div", { key = "task-facets", class = "tb-facets" }, facet_kids)
-	return stats, facets
+	return ui.el("div", { key = "task-facets", class = "tb-facets" }, facet_kids)
 end
 
 local function filters(d: any): (any, any?)
@@ -475,9 +465,7 @@ function M.render(s: any, _btn: any?): any
 		),
 	}))
 	if not view.selected(d) then
-		local stats, facets = stats_and_facets(d)
-		add(stats)
-		add(facets)
+		add(state_facets(d))
 		local toolbar, picker = filters(d)
 		add(toolbar)
 		if picker then

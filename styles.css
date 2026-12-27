@@ -35,8 +35,13 @@
 		background: var(--tb-selection);
 		box-shadow: none;
 	}
-	.tb-tree-row.sel { background: var(--tb-selection); }
-	.tb-tree-row.sel:hover { background: var(--tb-selection); }
+	.tb-tree-row.sel {
+		background: light-dark(rgb(from var(--accent) r g b / 10%), rgb(from var(--accent) r g b / 14%));
+		box-shadow: inset 2px 0 0 var(--accent);
+	}
+	.tb-tree-row.sel:hover {
+		background: light-dark(rgb(from var(--accent) r g b / 14%), rgb(from var(--accent) r g b / 18%));
+	}
 	.tb-av-wrap {
 		position: relative;
 		flex: none;
@@ -278,8 +283,9 @@
 	.tb-tree {
 		display: flex;
 		flex-direction: column;
-		gap: 1px;
-		padding: 0 4px 6px 26px;
+		gap: 2px;
+		margin-top: 3px;
+		padding: 2px 4px 6px 26px;
 	}
 	.tb-tree-row {
 		align-self: stretch;
@@ -676,12 +682,22 @@
 	.tb-btn:hover { background: color-mix(in oklab, var(--raise) 100%, var(--ink) 6%); }
 	.tb-btn:active { background: color-mix(in oklab, var(--raise) 100%, var(--ink) 11%); }
 	.tb-btn.primary {
-		background: var(--t1);
-		color: var(--card);
-		box-shadow: 0 1px 2px rgb(0 0 0 / 16%);
+		background: light-dark(var(--accent), color-mix(in srgb, var(--accent) 30%, var(--bg, #1b2230)));
+		color: light-dark(#ffffff, var(--t1));
+		box-shadow:
+			inset 0 0 0 1px light-dark(transparent, color-mix(in srgb, var(--accent) 65%, transparent)),
+			0 1px 2px rgb(0 0 0 / 16%);
 	}
-	.tb-btn.primary .sf-icon { color: var(--card); }
-	.tb-btn.primary:hover { background: color-mix(in oklab, var(--t1) 86%, var(--card)); }
+	.tb-btn.primary .tb-btn-label,
+	.tb-btn.primary .sf-icon {
+		color: inherit;
+	}
+	.tb-btn.primary:hover {
+		background: light-dark(
+			color-mix(in oklab, var(--accent) 88%, #000),
+			color-mix(in srgb, var(--accent) 42%, var(--bg, #1b2230))
+		);
+	}
 	.tb-btn.on {
 		color: var(--accent-ink);
 		background: rgb(from var(--accent) r g b / 12%);
@@ -805,8 +821,6 @@
 	.tb-pm-list { --tb-surface: var(--card); }
 	.sf-ov-card {
 		--tb-surface: var(--card);
-		background: var(--card);
-		backdrop-filter: none;
 	}
 	.tb-dock .tb-dock-actions { align-items: center; }
 	.tb-dock .tb-dock-actions > .sf-menu { margin-left: auto; }
@@ -873,7 +887,7 @@
 		gap: 8px;
 		width: 100%;
 	}
-	.tb-foot .tb-btn { border-radius: 999px; }
+	.sf-ov-foot .tb-foot .tb-btn { border-radius: 999px; }
 	.tb-foot.wrap { flex-wrap: wrap; padding-top: 6px; }
 	.tb-inbox-rows {
 		display: flex;
@@ -1553,14 +1567,19 @@
 		gap: 4px;
 	}
 	.tb-facet {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
 		height: 22px;
 		padding: 0 8px;
 		border-radius: 999px;
 		font-size: 11px;
+		font-variant-numeric: tabular-nums;
 		border: 1px solid var(--l2);
 		background: var(--l1);
 		color: var(--t2);
 		cursor: pointer;
+		white-space: nowrap;
 	}
 	.tb-facet:hover { background: var(--l2); color: var(--t1); }
 	.tb-facet.on {
@@ -1569,6 +1588,9 @@
 		color: var(--accent-ink);
 		font-weight: 600;
 	}
+	.tb-facet.live { color: var(--accent-ink); }
+	.tb-facet.warn { color: light-dark(#9a6700, var(--warn, #e5a00d)); }
+	.tb-facet.err { color: light-dark(#cf222e, var(--err, #f85149)); }
 	.tb-inbox-row.pri-hi:not(.on) {
 		background: color-mix(in srgb, var(--err, #f85149) 8%, transparent);
 		box-shadow: inset 3px 0 0 hsl(5 70% 52%);

@@ -513,7 +513,8 @@ local function render_bot_tree(
 		for _, le in entries do
 			if ui_kit.is_active_state(le.state) then table.insert(shown_entries, le) end
 		end
-		if #shown_entries == 0 then return nil end
+		-- A single active session is already summarized on the parent Bot row; only surface collapsed children when 2+ run in parallel.
+		if #shown_entries < 2 then return nil end
 	end
 
 	for _, le in shown_entries do
@@ -1128,13 +1129,20 @@ local function reload_bots(s: any, periodic: boolean?, catalog: bots.SkillCatalo
 	for _, m in items do
 		if m.watch_failures and (watcher == nil or m.name < watcher) then watcher = m.name end
 		if m.avatar_file then
-			local entry = s.avatar_cache[m.name]
-			if not entry or entry.path ~= m.avatar_file or entry.mime ~= m.avatar_mime or now >= entry.expires then
+			local entry = if periodic then s.avatar_cache[m.name] else nil
+			if
+				not entry
+				or not entry.blob
+				or entry.path ~= m.avatar_file
+				or entry.mime ~= m.avatar_mime
+				or now >= entry.expires
+			then
+				local loaded_blob = avatars.load_blob(s.cx, m)
 				entry = {
 					path = m.avatar_file,
 					mime = m.avatar_mime,
-					blob = avatars.load_blob(s.cx, m),
-					expires = now + 5 * 60000,
+					blob = loaded_blob,
+					expires = now + (if loaded_blob then 5 * 60000 else 5000),
 				}
 			end
 			cache[m.name] = entry
@@ -4429,11 +4437,19 @@ local panel: BlockDef<any> = {
 					end
 				end
 				if meta_tag then table.insert(top_kids, meta_tag) end
-				local active = false
-				for _, entry in entries do
-					if is_exp and entry.pane == s.focused_pane then active = true end
-				end
 				local here = s.focused_cwd ~= nil and s.focused_cwd ~= bots.dir(m.name)
+				local tree_node = if is_exp
+					then render_bot_tree(s, m, entries, titles, here, false)
+					else render_bot_tree(s, m, entries, titles, here, true)
+				local active = false
+				if tree_node then
+					for _, entry in entries do
+						if entry.pane == s.focused_pane and (is_exp or ui_kit.is_active_state(entry.state)) then
+							active = true
+							break
+						end
+					end
+				end
 				local lead_locked = squad_dispatch_active and m.name == (lead_bot_ref :: bots.BotMeta).name
 				table.insert(
 					rows,
@@ -4461,9 +4477,7 @@ local panel: BlockDef<any> = {
 							then "focus-pane=" .. tostring(live_entry.pane)
 							else "select=" .. m.name,
 						menu = bot_actions(m, live_entry),
-						tree = if is_exp
-							then render_bot_tree(s, m, entries, titles, here, false)
-							else render_bot_tree(s, m, entries, titles, here, true),
+						tree = tree_node,
 					})
 				)
 			end
