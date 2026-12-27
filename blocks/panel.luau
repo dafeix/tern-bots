@@ -164,6 +164,7 @@ local function refresh_window(s: any, from_event: string?): boolean
 		window = window,
 		sid = sid,
 		live = if visible then raw.live else {},
+		intercom = if visible and type(raw.intercom) == "table" then raw.intercom else {},
 		nav = if visible then raw.nav else {},
 		feishu = if visible then raw.feishu or {} else {},
 		pane = if visible then raw.focused_pane else nil,
@@ -177,7 +178,7 @@ local function refresh_window(s: any, from_event: string?): boolean
 	end
 	s.window_state = next_state
 	s.window, s.tern_session_id = window, sid
-	s.live, s.window_nav, s.feishu_panes = live, next_state.nav, next_state.feishu
+	s.live, s.intercom, s.window_nav, s.feishu_panes = live, next_state.intercom, next_state.nav, next_state.feishu
 	s.focused_pane, s.focused_cwd, s.last_failure = next_state.pane, next_state.cwd, next_state.failure
 	return true
 end
@@ -216,7 +217,7 @@ local function state_badge(state: string, state_ts: number?): (string, string)
 	end
 	return "已退出", ""
 end
-local function render_avatar_wrap(s: any, m: any, live_entry: any?, docked: boolean?): any
+local function render_avatar_wrap(s: any, m: any, live_entry: any?, docked: boolean?, ic: any?): any
 	local st = if live_entry then live_entry.state else nil
 	local active_cls = if st == "working" then " working" elseif st == "waiting_input" then " waiting_input" else ""
 	local kids: { any } = { avatar_node(s, m, "md") }
@@ -228,6 +229,18 @@ local function render_avatar_wrap(s: any, m: any, live_entry: any?, docked: bool
 				motionKey = "disp-token:" .. (m.key or m.name),
 				class = "tb-disp-anchor",
 			}, { avatar_node(s, m, "xs") })
+		)
+	end
+	if ic then
+		local ic_dir = if ic.dir == "out" then "out" else "in"
+		table.insert(
+			kids,
+			ui.el("span", {
+				class = "tb-ic-badge " .. ic_dir,
+				title = if ic_dir == "out"
+					then ("已向 " .. tostring(ic.peer) .. " 发消息")
+					else ("收到 " .. tostring(ic.peer) .. " 的消息"),
+			})
 		)
 	end
 	if live_entry then
@@ -329,19 +342,48 @@ local function render_member(s: any, m: any, p: any): any
 				})
 		)
 	end
-	table.insert(kids, render_avatar_wrap(s, m, p.live, p.docked))
+	local ic = p.intercom
+	local ic_dir = if ic and ic.dir == "out" then "out" elseif ic then "in" else nil
+	table.insert(kids, render_avatar_wrap(s, m, p.live, p.docked, ic))
 	local top: { any } = { ui.el("span", { class = "tb-row-name", text = m.name }) }
 	if p.badge then table.insert(top, p.badge) end
 	for _, node in (p.tags or {}) :: { any } do
 		table.insert(top, node)
 	end
+	if ic_dir then
+		table.insert(
+			top,
+			ui.el("span", { class = "tb-ic-wave " .. ic_dir }, {
+				ui.el("span", { class = "tb-ic-bar b1" }),
+				ui.el("span", { class = "tb-ic-bar b2" }),
+				ui.el("span", { class = "tb-ic-bar b3" }),
+			})
+		)
+	end
+	local sub_node: any? = if ic_dir
+		then ui.el("span", {
+			class = "tb-ic-pill " .. ic_dir,
+			text = (if ic_dir == "out" then "→ " else "← ")
+				.. tostring(ic.peer or "")
+				.. (if type(ic.text) == "string" and ic.text ~= "" then ("：" .. ic.text) else ""),
+		})
+		elseif p.sub then ui.el("span", { class = p.sub_class or "tb-row-sub", text = p.sub })
+		else nil
 	table.insert(
 		kids,
 		ui.el("div", { class = "tb-row-info" }, {
 			ui.el("div", { class = "tb-row-top" }, top),
-			if p.sub then ui.el("span", { class = p.sub_class or "tb-row-sub", text = p.sub }) else nil,
+			sub_node,
 		})
 	)
+	if ic_dir then
+		table.insert(
+			kids,
+			ui.el("span", { class = "tb-ic-rail " .. ic_dir }, {
+				ui.el("span", { class = "tb-ic-comet" }),
+			})
+		)
+	end
 	if not s.multi_mode then
 		if p.switch then table.insert(kids, p.switch) end
 		table.insert(
@@ -363,6 +405,7 @@ local function render_member(s: any, m: any, p: any): any
 			elseif st == "exited" then " exited"
 			else "")
 		.. (if p.dispatched then " dispatched" else "")
+		.. (if ic_dir then (" ic-active ic-" .. ic_dir) else "")
 	return ui.el("div", {
 		key = "botw:" .. key,
 		class = "tb-bot" .. (if p.lead then " lead" else "") .. (if p.selected then " sel" else ""),
@@ -3789,8 +3832,19 @@ local panel: BlockDef<any> = {
 					)
 					elseif clean_about ~= "" then clean_about
 					else "（未写人设）"
+				local ic = if type(s.intercom) == "table" then s.intercom[m.name] else nil
 				local meta_tag: any? = nil
-				if is_dispatching then
+				if ic and (ic.dir == "out" or ic.dir == "in") then
+					meta_tag = ui.el("span", {
+						class = "tb-ic-tag " .. ic.dir,
+						text = (if ic.dir == "out" then "→ " else "← ") .. tostring(ic.peer or ""),
+						title = "同标签对讲 · "
+							.. tostring(ic.hop or 1)
+							.. "/"
+							.. tostring(ic.max_hops or 8)
+							.. " 跳",
+					})
+				elseif is_dispatching then
 					meta_tag = render_dispatch_stack(s, bots_by_name, targets, bot_dispatch_counts[m.name])
 				elseif from_bot then
 					local from_lbl = "← " .. from_bot
@@ -3856,6 +3910,7 @@ local panel: BlockDef<any> = {
 						locked = lead_locked,
 						lead = is_lead,
 						live = live_entry,
+						intercom = ic,
 						docked = docked_in_stack[m.name] == true,
 						dispatched = from_bot,
 						tags = top_kids,

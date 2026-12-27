@@ -1051,6 +1051,153 @@
 	0% { background-position: 200% 0; }
 	100% { background-position: -200% 0; }
 }
+@keyframes tb-ic-bar-a {
+	0%, 100% { transform: scaleY(0.38); }
+	50% { transform: scaleY(1); }
+}
+@keyframes tb-ic-bar-b {
+	0%, 100% { transform: scaleY(1); }
+	50% { transform: scaleY(0.35); }
+}
+@keyframes tb-ic-bar-c {
+	0%, 100% { transform: scaleY(0.55); }
+	35% { transform: scaleY(0.95); }
+	70% { transform: scaleY(0.3); }
+}
+@keyframes tb-ic-slide-r {
+	0% { transform: translateX(-110%); }
+	100% { transform: translateX(360%); }
+}
+@keyframes tb-ic-slide-l {
+	0% { transform: translateX(360%); }
+	100% { transform: translateX(-110%); }
+}
+@keyframes tb-ic-badge-pulse {
+	0%, 100% { opacity: 1; transform: scale(1); }
+	50% { opacity: 0.45; transform: scale(0.88); }
+}
+
+/* Same-tab intercom animations (B: equalizer + pill + badge, C: bottom flowing rail). */
+[data-surface="plugin.tern-bots.panel"] {
+	.tb-row.ic-active {
+		position: relative;
+	}
+	.tb-row.ic-out:not(.sel) {
+		border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+	}
+	.tb-row.ic-in:not(.sel) {
+		border-color: color-mix(in srgb, #a78bfa 45%, var(--border));
+	}
+	.tb-ic-badge {
+		position: absolute;
+		right: -2px;
+		top: -2px;
+		width: 9px;
+		height: 9px;
+		border-radius: 999px;
+		border: 1.5px solid var(--card);
+		background: var(--accent);
+		pointer-events: none;
+		animation: tb-ic-badge-pulse 1.15s ease-in-out infinite;
+	}
+	.tb-ic-badge.in {
+		background: #a78bfa;
+	}
+	.tb-ic-tag {
+		margin-left: auto;
+		flex: none;
+		padding: 1px 6px;
+		border-radius: 999px;
+		font-size: 10px;
+		font-weight: 600;
+		white-space: nowrap;
+	}
+	.tb-ic-tag.out {
+		color: var(--accent-ink);
+		background: rgb(from var(--accent) r g b / 14%);
+	}
+	.tb-ic-tag.in {
+		color: #c4b5fd;
+		background: rgb(167 139 250 / 16%);
+	}
+	.tb-ic-wave {
+		flex: none;
+		display: inline-flex;
+		align-items: center;
+		gap: 2px;
+		height: 12px;
+		margin-left: 4px;
+	}
+	.tb-ic-bar {
+		width: 2.5px;
+		height: 11px;
+		border-radius: 2px;
+		transform-origin: center bottom;
+		background: var(--accent);
+	}
+	.tb-ic-wave.in .tb-ic-bar {
+		background: #a78bfa;
+	}
+	.tb-ic-bar.b1 { animation: tb-ic-bar-a 0.78s ease-in-out infinite; }
+	.tb-ic-bar.b2 { animation: tb-ic-bar-b 0.68s ease-in-out infinite; }
+	.tb-ic-bar.b3 { animation: tb-ic-bar-c 0.88s ease-in-out infinite; }
+	.tb-ic-wave.in .tb-ic-bar.b1 { animation-duration: 1.05s; }
+	.tb-ic-wave.in .tb-ic-bar.b2 { animation-duration: 0.95s; }
+	.tb-ic-wave.in .tb-ic-bar.b3 { animation-duration: 1.18s; }
+	.tb-ic-pill {
+		display: inline-block;
+		max-width: 100%;
+		padding: 1px 7px;
+		border-radius: 999px;
+		font-size: 10.5px;
+		line-height: 15px;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.tb-ic-pill.out {
+		color: var(--accent-ink);
+		background: rgb(from var(--accent) r g b / 14%);
+	}
+	.tb-ic-pill.in {
+		color: #d8ccff;
+		background: rgb(167 139 250 / 16%);
+	}
+	.tb-ic-rail {
+		position: absolute;
+		left: 0;
+		right: 0;
+		bottom: 0;
+		height: 2.5px;
+		border-bottom-left-radius: 7px;
+		border-bottom-right-radius: 7px;
+		overflow: hidden;
+		pointer-events: none;
+		background: rgb(from var(--accent) r g b / 16%);
+	}
+	.tb-ic-rail.in {
+		background: rgb(167 139 250 / 16%);
+	}
+	.tb-ic-comet {
+		display: block;
+		width: 30%;
+		height: 100%;
+		border-radius: 999px;
+		background: linear-gradient(90deg, transparent, var(--accent), transparent);
+		animation: tb-ic-slide-r 1.35s linear infinite;
+	}
+	.tb-ic-rail.in .tb-ic-comet {
+		background: linear-gradient(90deg, transparent, #a78bfa, transparent);
+		animation: tb-ic-slide-l 1.55s linear infinite;
+	}
+}
+@media (prefers-reduced-motion: reduce) {
+	[data-surface="plugin.tern-bots.panel"] .tb-ic-badge,
+	[data-surface="plugin.tern-bots.panel"] .tb-ic-bar,
+	[data-surface="plugin.tern-bots.panel"] .tb-ic-comet {
+		animation: none;
+	}
+}
 
 /* Inbox page: one centered column that fills the pane; the draft actions stay pinned at the bottom. */
 [data-surface="plugin.tern-bots.inbox"].sf-main {

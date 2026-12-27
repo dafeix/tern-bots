@@ -5,9 +5,13 @@
 local bots = require("./lib/bots")
 local state = require("./lib/window-state")
 local session_state = require("./lib/session_state")
+local intercom = require("./lib/intercom")
 local delegate = require("./blocks/delegate-window")
 local keys = session_state.keys
 local folder_tail = session_state.folder_tail
+
+local ic_store = intercom.new_store()
+local ic_prune_timer: any = nil
 
 local KIND = "tern-bots.panel"
 local SIDEBAR_RATIO = 0.24
@@ -653,6 +657,7 @@ local function sync_live_snapshot(cx: WindowCx, verify: boolean?)
 		session = tsid,
 		panels = panel_sessions(panes, tabs),
 		live = tern.json.array(collect_live_bots(cx, tsid, panes, tabs, agents)),
+		intercom = ic_store.snapshot(tern.now()),
 		nav = tern.json.array(collect_window_nav(tsid, panes, tabs, agents, focused, feishu_by_pane)),
 		feishu = feishu,
 		focused_pane = focused,
@@ -1101,6 +1106,18 @@ jobs.init({
 	end,
 })
 
+local function schedule_intercom_prune(cx: WindowCx, delay_ms: number)
+	if ic_prune_timer then
+		ic_prune_timer:cancel()
+		ic_prune_timer = nil
+	end
+	local ms = math.max(500, delay_ms)
+	ic_prune_timer = tern.timer(ms, function(now_cx)
+		ic_prune_timer = nil
+		sync_live_snapshot(now_cx or cx)
+	end)
+end
+
 -- Local CLI bridge. Only claim explicit opens of private dispatch request files.
 tern.route.open(function(req, cx)
 	local path = req.path
@@ -1145,6 +1162,162 @@ tern.route.open(function(req, cx)
 				})
 			end
 			respond({ bots = tern.json.array(entries) })
+			return
+		end
+		if request.op == "peers" then
+			local anchor = request.anchor
+			local anchor_info = if type(anchor) == "number" then find_pane(cx, anchor) else nil
+			local anchor_tab = if anchor_info then anchor_info.tab else nil
+			local include_all = request.all == true
+			local list = {}
+			for _, e in collect_live_bots(cx) do
+				if not e.parked and (include_all or anchor_tab == nil or e.tab == anchor_tab) then
+					local meta = bots.read_json(e.bot)
+					table.insert(list, {
+						pane = e.pane,
+						tab = e.tab,
+						bot = e.bot,
+						agent = if meta and type(meta.agent) == "string" then meta.agent else "omp",
+						model = e.model or e.launched_model,
+						state = e.state,
+						cwd = e.cwd,
+						is_self = anchor ~= nil and e.pane == anchor,
+					})
+				end
+			end
+			respond({
+				anchor = anchor,
+				tab = anchor_tab,
+				peers = tern.json.array(list),
+			})
+			return
+		end
+		if request.op == "say" or request.op == "ask" then
+			local is_ask = request.op == "ask"
+			local anchor = request.anchor
+			if anchor ~= nil and (type(anchor) ~= "number" or not find_pane(cx, anchor)) then
+				error("找不到发起对讲的 Tern 分块", 0)
+			end
+			local anchor_info = if type(anchor) == "number" then find_pane(cx, anchor) else nil
+			local anchor_tab = if anchor_info then anchor_info.tab else nil
+			local from_bot = if type(anchor) == "number" then bot_of_pane(cx, anchor) else nil
+			local from_label = from_bot or "终端"
+			if type(request.target) ~= "string" then error("缺少目标（Bot 名或分块编号）", 0) end
+			if type(request.prompt) ~= "string" or not string.find(request.prompt, "%S") then
+				error("对讲消息不能为空", 0)
+			end
+			local timeout = request.timeout
+			if is_ask and timeout ~= nil and (type(timeout) ~= "number" or timeout < 10 or timeout > 600) then
+				error("timeout 须为 10–600 秒", 0)
+			end
+			local candidates: { intercom.PeerCandidate } = {}
+			for _, e in collect_live_bots(cx) do
+				table.insert(candidates, {
+					pane = e.pane,
+					tab = e.tab,
+					bot = e.bot,
+					state = e.state,
+					parked = e.parked,
+					cwd = e.cwd,
+					model = e.model or e.launched_model,
+				})
+			end
+			local target, pick_err = intercom.pick_target(candidates, request.target, anchor, anchor_tab)
+			if not target then error(pick_err or "找不到目标分块", 0) end
+			if target.state == "waiting_input" then
+				respond({
+					error = "目标分块 "
+						.. target.bot
+						.. " (#"
+						.. tostring(target.pane)
+						.. ") 正在等待人工确认，未强行打断",
+					state = "waiting_input",
+					pane = target.pane,
+					bot = target.bot,
+				})
+				return
+			end
+			local now_ms = tern.now()
+			local hop_ok, thread_id, hop, hop_err = ic_store.check_hop(
+				if type(request.thread) == "string" then request.thread else nil,
+				from_label,
+				target.bot,
+				now_ms
+			)
+			if not hop_ok or not thread_id or not hop then error(hop_err or "已达到对讲跳数上限", 0) end
+			local formatted =
+				intercom.format_message(from_label, anchor, thread_id, hop, intercom.MAX_HOPS, request.prompt, is_ask)
+			local ttl = if is_ask then math.floor((timeout or 120) * 1000) else intercom.ACTIVITY_TTL_MS
+			cx.agents:ask(target.pane, formatted)
+			ic_store.record({
+				from_bot = from_bot,
+				from_pane = anchor,
+				to_bot = target.bot,
+				to_pane = target.pane,
+				thread_id = thread_id,
+				hop = hop,
+				text = request.prompt,
+				now_ms = now_ms,
+				ttl_ms = ttl,
+			})
+			sync_live_snapshot(cx)
+			schedule_intercom_prune(cx, ttl + 100)
+			if not is_ask then
+				respond({
+					ok = true,
+					thread = thread_id,
+					hop = hop,
+					max_hops = intercom.MAX_HOPS,
+					from = from_label,
+					to = target.bot,
+					pane = target.pane,
+				})
+				return
+			end
+			local wait_ms = math.floor((timeout or 120) * 1000)
+			cx.agents:wait(target.pane, { timeout = wait_ms }):next(function(reply, wait_err, wcx)
+				if not tern.fs.exists(path) then return end
+				local active_cx = (wcx or cx) :: WindowCx
+				local done_ms = tern.now()
+				if type(reply) == "string" and string.find(reply, "%S") then
+					local r_ok, r_tid, r_hop = ic_store.check_hop(thread_id, target.bot, from_label, done_ms)
+					if r_ok and r_tid and r_hop then
+						ic_store.record({
+							from_bot = target.bot,
+							from_pane = target.pane,
+							to_bot = from_bot or "终端",
+							to_pane = anchor or 0,
+							thread_id = r_tid,
+							hop = r_hop,
+							text = reply,
+							now_ms = done_ms,
+							ttl_ms = intercom.ACTIVITY_TTL_MS,
+						})
+					end
+					sync_live_snapshot(active_cx)
+					schedule_intercom_prune(active_cx, intercom.ACTIVITY_TTL_MS + 100)
+					respond({
+						ok = true,
+						thread = thread_id,
+						hop = hop,
+						max_hops = intercom.MAX_HOPS,
+						from = from_label,
+						to = target.bot,
+						pane = target.pane,
+						reply = reply,
+					})
+				else
+					ic_store.clear_thread(thread_id)
+					sync_live_snapshot(active_cx)
+					respond({
+						error = if wait_err then tostring(wait_err) else "等待对讲回复超时",
+						thread = thread_id,
+						hop = hop,
+						pane = target.pane,
+						bot = target.bot,
+					})
+				end
+			end)
 			return
 		end
 		local tasks = request.tasks
