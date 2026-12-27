@@ -14,6 +14,7 @@ local ic_store = intercom.new_store()
 local ic_prune_timer: any = nil
 local ic_reserved: { [number]: { token: string, saw_busy: boolean, timed_out: boolean } } = {}
 local ic_keep_parked: { [number]: number } = {}
+local dispatch_parked_intent: { [number]: boolean } = {}
 
 local KIND = "tern-bots.panel"
 local SIDEBAR_RATIO = 0.24
@@ -242,6 +243,7 @@ local function forget_pane(pane: number)
 	if owner(pane) then save_owner(pane, nil) end
 	reserved[pane] = nil
 	ic_keep_parked[pane] = nil
+	dispatch_parked_intent[pane] = nil
 	dispatch_close[pane] = nil
 	pane_state_cache[pane] = nil
 	unregister_live_pane(pane)
@@ -1085,6 +1087,7 @@ local function park_dispatch(
 	local meta = owner(pane)
 	if not meta then return end
 	local ok, parked = pcall(function() return cx.layout:park(pane) end)
+	if ok and parked then dispatch_parked_intent[pane] = true end
 	if ok and parked and not keep then
 		local entry = table.clone(meta)
 		entry.pane, entry.finished, entry.saved = pane, false, false
@@ -1216,6 +1219,9 @@ tern.route.open(function(req, cx)
 		if request.op == "peers" then
 			local anchor = request.anchor
 			local anchor_info = if type(anchor) == "number" then find_pane(cx, anchor) else nil
+			if type(anchor) == "number" and dispatch_parked_intent[anchor] then
+				preserve_parked_after_ask(cx, anchor)
+			end
 			local anchor_tab = if anchor_info then anchor_info.tab else nil
 			local pmap = read_parent_map()
 			local anchor_parent = if type(anchor) == "number" then pmap[tostring(anchor)] else nil
@@ -1375,7 +1381,10 @@ tern.route.open(function(req, cx)
 				if is_ask then release_ic_lock(target.pane, req_id) end
 				error(tostring(ask_err), 0)
 			end
-			if target.parked then preserve_parked_after_ask(cx, target.pane) end
+			if target.parked or dispatch_parked_intent[target.pane] then preserve_parked_after_ask(cx, target.pane) end
+			if type(anchor) == "number" and dispatch_parked_intent[anchor] then
+				preserve_parked_after_ask(cx, anchor)
+			end
 			ic_store.record({
 				req_id = req_id,
 				session = tsid,
@@ -1667,6 +1676,7 @@ local function focus_bot_pane(cx: WindowCx, pane: number): boolean
 		if p.pane == pane then
 			dispatch_close[pane] = nil
 			ic_keep_parked[pane] = nil
+			dispatch_parked_intent[pane] = nil
 			if p.parked then
 				if parked_sessions()[tostring(pane)] ~= current_session_id(cx) then return false end
 				local ok = cx.layout:unpark(pane)
@@ -1718,6 +1728,7 @@ local function open_feishu(cx: WindowCx, sid: string, name: string, action: stri
 	if current then
 		if current.parked then
 			ic_keep_parked[current.pane] = nil
+			dispatch_parked_intent[current.pane] = nil
 			local ok, problem = cx.layout:unpark(current.pane)
 			if not ok then error(problem or "无法恢复停靠分块") end
 		end
