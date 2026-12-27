@@ -1462,9 +1462,16 @@ local function extract_pi_title(t: { [string]: any }): string?
 end
 
 -- Fills title/cwd from each file's first lines via one `head` process, then calls done().
+-- Each file emits an explicit end marker only when `head` succeeds, so mid-batch read failures
+-- or zero-exit stdout truncation can never misclassify unread files as empty sessions.
 function bots.load_session_heads(recs: { SessionRec }, done: () -> ())
 	if #recs == 0 then return end
-	local argv = { "sh", "-c", 'for f in "$@"; do printf "@@%s\\n" "$f"; head -n 25 "$f"; done', "sh" }
+	local argv = {
+		"sh",
+		"-c",
+		'for f in "$@"; do printf "@@%s\\n" "$f"; if head -n 25 "$f"; then printf "\\n@@END\\t%s\\n" "$f"; fi; done',
+		"sh",
+	}
 	for _, r in recs do
 		table.insert(argv, r.path)
 	end
@@ -1473,41 +1480,57 @@ function bots.load_session_heads(recs: { SessionRec }, done: () -> ())
 		by_path[r.path] = r
 	end
 	tern.process.run(argv, { timeout_ms = 5000 }, function(res)
+		local stdout = if type(res) == "table" and type(res.stdout) == "string" then res.stdout else ""
+		local completed_set: { [string]: boolean } = {}
 		local cur: SessionRec? = nil
 		local line_no = 0
-		for line in string.gmatch(res.stdout, "([^\n]*)\n?") do
-			local path = string.match(line, "^@@(.+)$")
-			if path then
-				cur = by_path[path]
+		-- Require a trailing newline on each parsed line so a mid-line truncation of the end marker never matches.
+		for line in string.gmatch(stdout, "([^\n]*)\n") do
+			local end_path = string.match(line, "^@@END\t(.+)$")
+			if end_path then
+				if cur and cur.path == end_path then completed_set[end_path] = true end
+				cur = nil
 				line_no = 0
-			elseif cur and line ~= "" then
-				line_no += 1
-				local ok, t = pcall(tern.json.decode, line)
-				if ok and type(t) == "table" then
-					if cur.agent == "pi" then
-						if t.type == "session" and type(t.cwd) == "string" then
-							cur.cwd = t.cwd
-						else
-							if t.type == "message" or t.type == "session_info" then cur.has_msg = true end
-							if cur.title == "" then
-								local pt = extract_pi_title(t)
-								if pt then cur.title = pt end
+			else
+				local path = string.match(line, "^@@(.+)$")
+				if path then
+					cur = by_path[path]
+					line_no = 0
+				elseif cur and line ~= "" then
+					line_no += 1
+					local ok, t = pcall(tern.json.decode, line)
+					if ok and type(t) == "table" then
+						if cur.agent == "pi" then
+							if t.type == "session" and type(t.cwd) == "string" then
+								cur.cwd = t.cwd
+							else
+								if t.type == "message" or t.type == "session_info" then cur.has_msg = true end
+								if cur.title == "" then
+									local pt = extract_pi_title(t)
+									if pt then cur.title = pt end
+								end
 							end
-						end
-					else
-						if line_no == 1 and type(t.title) == "string" then
-							cur.title = t.title
-						elseif line_no == 2 and type(t.cwd) == "string" then
-							cur.cwd = t.cwd
-						elseif line_no >= 3 then
-							cur.has_msg = true
+						else
+							if line_no == 1 and type(t.title) == "string" then
+								cur.title = t.title
+							elseif line_no == 2 and type(t.cwd) == "string" then
+								cur.cwd = t.cwd
+							elseif line_no >= 3 then
+								cur.has_msg = true
+							end
 						end
 					end
 				end
 			end
 		end
-		for _, r in recs do
-			if r.has_msg == nil then r.has_msg = r.title ~= "" end
+		for _, r: any in recs do
+			if completed_set[r.path] then
+				r.head_loaded = true
+				if r.has_msg == nil then r.has_msg = r.title ~= "" end
+			else
+				r.head_loaded = false
+				if r.has_msg == false then r.has_msg = nil end
+			end
 		end
 		done()
 	end)

@@ -398,6 +398,31 @@ local function low_count(d: any): number
 	return n
 end
 
+local function inbox_stats(d: any): any
+	local pending_n, high_n, done_n = 0, 0, 0
+	for _, row in (d.rows or {}) do
+		if row.state == "pending" then
+			pending_n += 1
+			if row.priority == 2 then
+				high_n += 1
+			end
+		else
+			done_n += 1
+		end
+	end
+	local function chip(label: string, n: number, tone: string?): any
+		return ui.el("span", { class = "tb-stat" .. (if tone and n > 0 then " " .. tone else "") }, {
+			ui.el("span", { text = label }),
+			ui.el("span", { class = "tb-stat-n", text = tostring(n) }),
+		})
+	end
+	return ui.el("div", { key = "inbox-stats", class = "tb-stats" }, {
+		chip("待处理", pending_n, "live"),
+		chip("高优", high_n, "err"),
+		chip("已处理", done_n, "ok"),
+	})
+end
+
 local function header(s: any, d: any): any
 	local p = s.delegate.summary
 	local low = low_count(d)
@@ -536,7 +561,11 @@ local function rows_box(d: any, expand: { any }?): any
 						ui.el("div", {
 							key = row.id,
 							role = "button",
-							class = "tb-inbox-row g" .. tostring(group.tint) .. (if d.id == row.id then " on" else ""),
+							class = "tb-inbox-row g" .. tostring(group.tint) .. (if row.state == "pending"
+									and row.priority == 2
+								then " pri-hi"
+								elseif row.state == "pending" and row.priority == 0 then " pri-lo"
+								else "") .. (if d.id == row.id then " on" else ""),
 							actions = { click = "delegate-row=" .. row.id },
 						}, cells)
 					)
@@ -555,7 +584,7 @@ local function body(s: any, d: any): any
 	local p = s.delegate.summary
 	local row = d.row
 	local wide = (s.cols or 0) >= (s.rows or 0) * 4 and (s.cols or 0) >= 100
-	local top: { any } = { header(s, d) }
+	local top: { any } = { inbox_stats(d), header(s, d) }
 	if d.load_error or d.error then
 		table.insert(top, ui.el("div", { key = "err", class = "tb-err", text = d.load_error or d.error }))
 	end

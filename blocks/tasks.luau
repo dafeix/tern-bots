@@ -2,6 +2,7 @@
 -- Read-only task-center presentation. Page mounting, timers and window actions stay with the host.
 local tf = require("../lib/textfield")
 local view = require("../lib/task_view")
+local ui_kit = require("../lib/ui_kit")
 local ui = tern.ui
 
 local M = {}
@@ -46,6 +47,64 @@ local function filter_label(kind: string, value: string): string
 	if kind == "state" then return view.state_label(value) end
 	if kind == "time" or kind == "archive" then return labels[value] end
 	return value
+end
+
+local function has_active_filters(d: any): boolean
+	local f = d.filters
+	return f.project ~= "all"
+		or f.dispatcher ~= "all"
+		or f.bot ~= "all"
+		or f.state ~= "all"
+		or f.time ~= "all"
+		or f.archive ~= "active"
+end
+
+local function stats_and_facets(d: any): (any, any)
+	local counts = view.facet_counts(d)
+	local function stat_chip(label: string, n: number, tone: string?): any
+		return ui.el("span", { class = "tb-stat" .. (if tone and n > 0 then " " .. tone else "") }, {
+			ui.el("span", { text = label }),
+			ui.el("span", { class = "tb-stat-n", text = tostring(n) }),
+		})
+	end
+	local stats = ui.el("div", { key = "task-stats", class = "tb-stats" }, {
+		stat_chip("运行中", counts.working, "live"),
+		stat_chip("失败", counts.failed, "err"),
+		stat_chip("超时失联", counts.abnormal, "warn"),
+		stat_chip("总数", counts.all, nil),
+	})
+	local function facet(label: string, value: string, count: number): any
+		local active = d.filters.state == value
+		return ui.el("button", {
+			key = "facet:" .. value,
+			class = "tb-facet" .. (if active then " on" else ""),
+			title = "快捷筛选：" .. label,
+			actions = { click = "task-filter-state=" .. value },
+		}, { ui.el("span", { text = label .. " " .. tostring(count) }) })
+	end
+	local facet_kids: { any } = {
+		facet("全部", "all", counts.all),
+		facet("运行中", "working", counts.working),
+		if counts.waiting_input > 0 or d.filters.state == "waiting_input"
+			then facet("待确认", "waiting_input", counts.waiting_input)
+			else nil,
+		facet("失败", "failed", counts.failed),
+		facet("超时", "timeout", counts.timeout),
+		facet("失联", "lost", counts.lost),
+	}
+	if has_active_filters(d) then
+		table.insert(
+			facet_kids,
+			ui.el("button", {
+				key = "facet-clear",
+				class = "tb-facet",
+				title = "快捷清除筛选",
+				actions = { click = "task-filter-clear" },
+			}, { ui.el("span", { text = "清除筛选" }) })
+		)
+	end
+	local facets = ui.el("div", { key = "task-facets", class = "tb-facets" }, facet_kids)
+	return stats, facets
 end
 
 local function filters(d: any): (any, any?)
@@ -369,13 +428,21 @@ function M.render(s: any, _btn: any?): any
 		table.insert(rows, task_row(row, d.checked))
 	end
 	if #rows == 0 then
+		local empty_actions: { any } = {}
+		if d.total > 0 and has_active_filters(d) then
+			table.insert(empty_actions, btn("清除筛选", "task-filter-clear", { title = "快捷清除筛选" }))
+		end
 		table.insert(
 			rows,
-			note(
-				if d.total == 0
+			ui_kit.empty_state(ui, {
+				key = "task-empty",
+				icon = if d.total == 0 then "list" else "search",
+				title = if d.total == 0
 					then (d.load_error or "暂无任务记录。")
-					else "没有符合筛选条件的任务，可清除筛选或查看已归档记录。"
-			)
+					else "没有符合筛选条件的任务",
+				description = if d.total == 0 then nil else "可清除筛选或查看已归档记录。",
+				actions = empty_actions,
+			})
 		)
 	end
 	local pager: any = ui.el("div", { key = "pager", class = "tb-toolbar" }, {
@@ -408,6 +475,9 @@ function M.render(s: any, _btn: any?): any
 		),
 	}))
 	if not view.selected(d) then
+		local stats, facets = stats_and_facets(d)
+		add(stats)
+		add(facets)
 		local toolbar, picker = filters(d)
 		add(toolbar)
 		if picker then
@@ -419,7 +489,7 @@ function M.render(s: any, _btn: any?): any
 		if d.notice then add(note(d.notice)) end
 	end
 	if d.settings then add(settings(d)) end
-	if d.error then add(note(d.error, "tb-err")) end
+	if d.error then add(ui_kit.banner(ui, "error", { key = "task-err", wrap = true, text = d.error })) end
 	if view.selected(d) then
 		add(details(d))
 	else

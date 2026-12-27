@@ -29,6 +29,7 @@ globals:
   tern.kv.set: { args: [{ type: string }, { type: any }] }
   tern.now: { args: [] }
   tern.on: { any: true }
+  tern.override: { any: true }
   tern.pane.list: { any: true }
   tern.plugin.data: { property: read-only }
   tern.plugin.dir: { property: read-only }

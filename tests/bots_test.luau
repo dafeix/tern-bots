@@ -3,8 +3,23 @@ local mock = require("./mock_tern")
 -- Lune's module loader shares injected globals with required modules.
 -- selene: allow(incorrect_standard_library_use)
 tern = mock.api
+local function mock_ui_el(tag: string, props: any?, kids: any?): any
+	return { tag = tag, props = props or {}, children = kids or {} }
+end
+local mock_api: any = mock.api
+mock_api.ui = {
+	el = mock_ui_el,
+	node = function(kind: string, props: any?, kids: any?): any
+		return { kind = kind, props = props or {}, children = kids or {} }
+	end,
+	col = function(kids: any): any return { kind = "col", props = {}, children = kids or {} } end,
+	row = function(kids: any): any return { kind = "row", props = {}, children = kids or {} } end,
+	button = function(label: string, props: any?): any return { kind = "button", label = label, props = props or {} } end,
+}
+mock_api.pane = { list = function() return {} end }
 local bots = require("../lib/bots")
 local panel = require("../blocks/panel")
+local tf = require("../lib/textfield")
 
 local HOME = "/mock home/bots/test"
 local CONFIG = HOME .. "/bot.json"
@@ -780,6 +795,295 @@ test("skill permission confirmation preserves untouched nested fields", function
 	assert(not state.dialog.skill_cfg.include_workspace)
 	contains(assert(mock.files[CONFIG]), '"include":[]')
 	contains(assert(mock.files[CONFIG]), '"note":"custom"')
+end)
+
+test("M5 panel history paginates beyond 150 sessions, lazily loads heads, and resets page", function()
+	local sdir = HOME .. "/sessions/s-7"
+	mock.directories[HOME .. "/sessions"] = { "s-7" }
+	local files: { string } = {}
+	for i = 1, 155 do
+		table.insert(files, string.format("2026-12-%02dT10-00-%02d-000Z_sid-%03d.jsonl", (i % 28) + 1, i % 60, i))
+	end
+	mock.directories[sdir] = files
+	mock.directories[sdir .. "/pi"] = {}
+	mock.directories["/mock home/bots/other"] = { "SOUL.md" }
+	mock.files["/mock home/bots/other/SOUL.md"] = "other"
+	table.insert(mock.directories["/mock home/bots"], "other")
+
+	local head_batches: { number } = {}
+	local orig_run = tern.process.run
+	tern.process.run = function(argv: { string }, _opts: any, cb: (any) -> ())
+		-- Count file paths passed after "sh" arg and emit valid OMP session heads with messages.
+		local paths = {}
+		local lines = {}
+		for i = 5, #argv do
+			table.insert(paths, argv[i])
+			table.insert(lines, "@@" .. argv[i])
+			table.insert(lines, '{"title":"会话 ' .. tostring(i - 4) .. '"}')
+			table.insert(lines, '{"cwd":"/mock home/bots/test"}')
+			table.insert(lines, '{"type":"message","role":"user"}')
+			table.insert(lines, "@@END\t" .. argv[i])
+		end
+		table.insert(head_batches, #paths)
+		cb({ status = 0, stdout = table.concat(lines, "\n") .. "\n", stderr = "" })
+	end
+
+	local function collect(node: any, out: { texts: { string }, hist: number, keys: { string } })
+		if type(node) ~= "table" then return end
+		if node.props then
+			if type(node.props.text) == "string" then table.insert(out.texts, node.props.text) end
+			if type(node.props.key) == "string" then
+				table.insert(out.keys, node.props.key)
+				if string.sub(node.props.key, 1, 5) == "hist:" then
+					out.hist += 1
+				end
+			end
+		end
+		if type(node.children) == "table" then
+			for _, c in node.children do
+				collect(c, out)
+			end
+		end
+	end
+
+	local ok, err = pcall(function()
+		local state, action = mock_panel()
+		mock.kv["window_state:mock"] = {
+			session = 7,
+			panels = { ["1"] = 7 },
+			live = {
+				{ pane = 99, bot = "test", cwd = HOME, state = "idle", sid = "sid-001" },
+				{ pane = 100, bot = "test", cwd = HOME, state = "idle", sid = "sid-002" },
+			},
+			nav = {},
+			intercom = {},
+			feishu = {},
+		}
+		state.tern_session_id = 7
+		state.sel = "test"
+		state.expanded = "test"
+		state.show_older = {}
+		state.hist_page = {}
+		state.feishu = { members = {}, selected = {} }
+		state.delegate = { summary = {} }
+		state.ask = tf.new("")
+		state.query = tf.new("")
+		state.multi = {}
+		state.live = {
+			test = {
+				{ pane = 99, bot = "test", cwd = HOME, state = "idle", sid = "sid-001" },
+				{ pane = 100, bot = "test", cwd = HOME, state = "idle", sid = "sid-002" },
+			},
+		}
+
+		-- Collapsed: shows 4 items and loads only 4 heads.
+		local v0 = { texts = {}, hist = 0, keys = {} }
+		collect(panel.view(state, state.cx).main, v0)
+		assert(v0.hist == 4, "expected 4 collapsed history rows, got " .. tostring(v0.hist))
+		assert(head_batches[1] == 4, "expected 4 heads loaded when collapsed, got " .. tostring(head_batches[1]))
+
+		-- Expand page 1: 155 total - 2 open = 153 displayable -> page 1 shows 150.
+		action("toggle-older", "test")
+		local v1 = { texts = {}, hist = 0, keys = {} }
+		collect(panel.view(state, state.cx).main, v1)
+		assert(v1.hist == 150, "expected 150 history rows on page 1, got " .. tostring(v1.hist))
+		assert(table.find(v1.texts, "1 / 2 · 153 条") ~= nil, "missing page 1 indicator")
+		assert(head_batches[2] == 146, "expected 146 newly loaded heads on page 1, got " .. tostring(head_batches[2]))
+
+		-- Switch to page 2: shows remaining 3 items!
+		action("hist-page", "test\t2")
+		local v2 = { texts = {}, hist = 0, keys = {} }
+		collect(panel.view(state, state.cx).main, v2)
+		assert(v2.hist == 3, "expected 3 history rows on page 2, got " .. tostring(v2.hist))
+		assert(table.find(v2.texts, "2 / 2 · 153 条") ~= nil, "missing page 2 indicator")
+		assert(head_batches[3] == 3, "expected 3 newly loaded heads on page 2, got " .. tostring(head_batches[3]))
+
+		-- Switching bot resets page back to 1.
+		action("select", "other")
+		action("select", "test")
+		local v3 = { texts = {}, hist = 0, keys = {} }
+		collect(panel.view(state, state.cx).main, v3)
+		assert(v3.hist == 150 and table.find(v3.texts, "1 / 2 · 153 条") ~= nil, "switching bot must reset hist page")
+
+		-- Changing search resets page back to 1.
+		action("hist-page", "test\t2")
+		panel.event(
+			state,
+			{ ev = "edit", id = "main.search", from = 0, to = 0, text = "t", cursor = 1, window = "mock" },
+			state.cx
+		)
+		local v4 = { texts = {}, hist = 0, keys = {} }
+		collect(panel.view(state, state.cx).main, v4)
+		assert(v4.hist == 150, "search edit must reset hist page")
+
+		-- Page 2 resume-session and del-session locate the 151st+ record from h.list.
+		action("clear-search")
+		action("hist-page", "test\t2")
+		local v_p2 = { texts = {}, hist = 0, keys = {} }
+		collect(panel.view(state, state.cx).main, v_p2)
+		local p2_sid: string? = nil
+		for _, k in v_p2.keys do
+			if string.sub(k, 1, 5) == "hist:" then
+				p2_sid = string.sub(k, 6)
+				break
+			end
+		end
+		assert(p2_sid ~= nil, "missing page 2 session key")
+
+		local opened_links: { string } = {}
+		local orig_kv_set = (mock.api.kv :: any).set;
+		(mock.api.kv :: any).set = function(k: string, v: any)
+			mock.kv[k] = v
+			return true
+		end
+		state.cx.open = function(_self: any, url: string) table.insert(opened_links, url) end
+		action("del-session", "test\t" .. (p2_sid :: string))
+		assert(state.confirm ~= nil, "del-session on page 2 must open confirm dialog")
+		assert(
+			string.find(state.confirm.detail, p2_sid :: string, 1, true) ~= nil
+				or string.find(state.confirm.detail, "会话", 1, true) ~= nil
+		)
+		action("confirm-cancel")
+		action("resume-session", "test\t" .. (p2_sid :: string))
+		assert(state.hist == nil, "resume-session on page 2 must clear hist cache after dispatching resume")
+		assert(#opened_links == 1, "resume-session on page 2 must dispatch window resume link")
+		local nonce = string.match(opened_links[1], "^tern%-bots://action%?n=(.+)$")
+		assert(nonce ~= nil)
+		local payload = mock.api.json.decode(mock.kv["launch:" .. (nonce :: string)])
+		assert(payload.op == "resume" and payload.bot == "test" and payload.sid == p2_sid, "wrong resume payload");
+		(mock.api.kv :: any).set = orig_kv_set
+	end)
+	tern.process.run = orig_run
+	assert(ok, err)
+end)
+
+test("M5 partial head load timeout keeps unread sessions visible and loaded=false", function()
+	local sdir = HOME .. "/sessions/s-9"
+	mock.directories[HOME .. "/sessions"] = { "s-9" }
+	mock.directories[sdir] = {
+		"2026-12-03T10-00-00-000Z_sid-a.jsonl",
+		"2026-12-02T10-00-00-000Z_sid-b.jsonl",
+		"2026-12-01T10-00-00-000Z_sid-c.jsonl",
+	}
+	mock.directories[sdir .. "/pi"] = {}
+
+	local orig_run = tern.process.run
+	-- Simulate timeout after emitting sid-a completely and truncating sid-b (sid-c never emitted).
+	tern.process.run = function(argv: { string }, _opts: any, cb: (any) -> ())
+		local p1, p2 = argv[5], argv[6]
+		local out = "@@"
+			.. p1
+			.. '\n{"title":"已读空会话"}\n{"cwd":"/mock home/bots/test"}\n@@END\t'
+			.. p1
+			.. "\n@@"
+			.. p2
+			.. '\n{"title":""}\n'
+		cb({ status = 124, stdout = out, stderr = "timeout" })
+	end
+	local ok, err = pcall(function()
+		local state = mock_panel()
+		mock.kv["window_state:mock"] = {
+			session = 9,
+			panels = { ["1"] = 9 },
+			live = {},
+			nav = {},
+			intercom = {},
+			feishu = {},
+		}
+		state.tern_session_id = 9
+		state.sel = "test"
+		state.expanded = "test"
+		state.show_older = { test = true }
+		state.hist_page = {}
+		state.feishu = { members = {}, selected = {} }
+		state.delegate = { summary = {} }
+		state.ask = tf.new("")
+		state.query = tf.new("")
+		state.multi = {}
+
+		local function hist_keys(tree: any): { string }
+			local out: { string } = {}
+			local function walk(node: any)
+				if type(node) ~= "table" then return end
+				if node.props and type(node.props.key) == "string" and string.sub(node.props.key, 1, 5) == "hist:" then
+					table.insert(out, node.props.key)
+				end
+				if type(node.children) == "table" then
+					for _, c in node.children do
+						walk(c)
+					end
+				end
+			end
+			walk(tree)
+			return out
+		end
+
+		-- First render kicks off partial head load.
+		panel.view(state, state.cx)
+		local recs = state.hist.list
+		-- sid-a completed; sid-b was truncated on timeout; sid-c was never returned.
+		assert(recs[1].head_loaded == true and recs[1].has_msg == true)
+		assert(recs[2].head_loaded == false and recs[2].has_msg == nil, "truncated rec must stay unread/visible")
+		assert(recs[3].head_loaded == false and recs[3].has_msg == nil, "missing rec must stay unread/visible")
+		assert(state.hist.loaded[recs[1].path] == true)
+		assert(state.hist.loaded[recs[2].path] == nil)
+		assert(state.hist.loaded[recs[3].path] == nil)
+
+		-- Re-render keeps all 3 visible (none falsely hidden as empty).
+		local keys = hist_keys(panel.view(state, state.cx).main)
+		assert(#keys == 3, "expected all 3 rows visible after partial timeout, got " .. tostring(#keys))
+	end)
+	tern.process.run = orig_run
+	assert(ok, err)
+end)
+
+test("M5 zero-exit mid-batch read failure and stdout truncation keep unread sessions visible", function()
+	local orig_run = tern.process.run
+	local ok, err = pcall(function()
+		-- Case 1: middle file fails `head` (no @@END marker), last file succeeds, batch exits 0.
+		local recs1: { any } = {
+			{ path = "/tmp/s1.jsonl", id = "s1", title = "", cwd = "", agent = "omp" },
+			{ path = "/tmp/s2.jsonl", id = "s2", title = "", cwd = "", agent = "omp" },
+			{ path = "/tmp/s3.jsonl", id = "s3", title = "", cwd = "", agent = "omp" },
+		}
+		tern.process.run = function(_argv: { string }, _opts: any, cb: (any) -> ())
+			local out = "@@/tmp/s1.jsonl\n"
+				.. '{"title":"首条"}\n{"cwd":"/tmp"}\n@@END\t/tmp/s1.jsonl\n'
+				.. "@@/tmp/s2.jsonl\n"
+				.. "@@/tmp/s3.jsonl\n"
+				.. '{"title":"末条"}\n{"cwd":"/tmp"}\n@@END\t/tmp/s3.jsonl\n'
+			cb({ status = 0, stdout = out, stderr = "head: /tmp/s2.jsonl: Permission denied" })
+		end
+		local done1 = false
+		bots.load_session_heads(recs1, function() done1 = true end)
+		assert(done1)
+		assert(recs1[1].head_loaded == true and recs1[1].has_msg == true)
+		assert(recs1[2].head_loaded == false and recs1[2].has_msg == nil, "failed mid-batch file must stay unread")
+		assert(recs1[3].head_loaded == true and recs1[3].has_msg == true)
+
+		-- Case 2: exit code 0, but stdout truncated mid-way through the last file (no complete @@END\n).
+		local recs2: { any } = {
+			{ path = "/tmp/a1.jsonl", id = "a1", title = "", cwd = "", agent = "omp" },
+			{ path = "/tmp/a2.jsonl", id = "a2", title = "", cwd = "", agent = "omp" },
+		}
+		tern.process.run = function(_argv: { string }, _opts: any, cb: (any) -> ())
+			local out = "@@/tmp/a1.jsonl\n"
+				.. '{"title":""}\n{"cwd":"/tmp"}\n@@END\t/tmp/a1.jsonl\n'
+				.. "@@/tmp/a2.jsonl\n"
+				.. '{"title":""}\n@@END\t/tmp/a2.jsonl' -- truncated before trailing newline
+			cb({ status = 0, stdout = out, stderr = "" })
+		end
+		local done2 = false
+		bots.load_session_heads(recs2, function() done2 = true end)
+		assert(done2)
+		assert(
+			recs2[1].head_loaded == true and recs2[1].has_msg == false,
+			"completed empty session should be marked empty"
+		)
+		assert(recs2[2].head_loaded == false and recs2[2].has_msg == nil, "stdout-truncated last file must stay unread")
+	end)
+	tern.process.run = orig_run
+	assert(ok, err)
 end)
 
 print(string.format("%d tests passed", passed))

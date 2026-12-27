@@ -650,5 +650,49 @@ test("renderer supplies filters, empty state and no actions for missing confirm 
 	assert(tasks.event(s, { act = "unknown" }, noop_dispatch, noop_confirm) == false)
 end)
 
+test("facet counts respect non-state filters and match clicked state filter results", function()
+	reset(true)
+	put(
+		"facets.json",
+		job("facets", {
+			task({ bot = "小满", cwd = "/work/a", state = "working" }),
+			task({ bot = "小满", cwd = "/work/a", state = "queued" }),
+			task({ bot = "小满", cwd = "/work/a", state = "waiting_input" }),
+			task({ bot = "小满", cwd = "/work/a", state = "failed", done = true, error = "boom" }),
+			task({ bot = "小满", cwd = "/work/a", state = "timeout", done = true }),
+			task({ bot = "小满", cwd = "/work/a", state = "lost", done = true }),
+			task({ bot = "铁柱", cwd = "/work/b", state = "working" }),
+			task({ bot = "铁柱", cwd = "/work/b", state = "failed", done = true, error = "other" }),
+		})
+	)
+	put(
+		"old-archived.json",
+		job("old-archived", {
+			task({ bot = "小满", cwd = "/work/a", state = "failed", done = true, error = "archived" }),
+		}, { updated_at = NOW / 1000 - 40 * 86400 })
+	)
+	local s = setup()
+	assert(tasks.event(s, { act = "task-filter-project=/work/a" }, noop_dispatch, noop_confirm))
+	local counts = model.facet_counts(s)
+	assert(counts.all == 6 and counts.working == 1 and counts.queued == 1 and counts.waiting_input == 1)
+	assert(counts.failed == 1 and counts.timeout == 1 and counts.lost == 1 and counts.abnormal == 2)
+
+	for _, st in { "all", "working", "waiting_input", "failed", "timeout", "lost" } do
+		assert(tasks.event(s, { act = "task-filter-state=" .. st }, noop_dispatch, noop_confirm))
+		local visible = model.visible(s)
+		assert(#visible == (counts :: any)[st], "state " .. st .. " count mismatch: " .. tostring(#visible))
+	end
+
+	-- Verify rendered facet chips match active filter counts.
+	assert(tasks.event(s, { act = "task-filter-state=all" }, noop_dispatch, noop_confirm))
+	local rendered = tasks.render(s)
+	assert(find_text(rendered, "全部 6"))
+	assert(find_text(rendered, "运行中 1"))
+	assert(find_text(rendered, "待确认 1"))
+	assert(find_text(rendered, "失败 1"))
+	assert(find_text(rendered, "超时 1"))
+	assert(find_text(rendered, "失联 1"))
+end)
+
 mock.reset()
 print("tasks tests: " .. passed .. " passed")

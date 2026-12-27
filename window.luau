@@ -22,6 +22,21 @@ local SIDEBAR_RATIO = 0.24
 local prev_focus: { [number]: number } = {}
 local last_written: { [string]: any } = {}
 local pane_state_cache: { [number]: { state: string, ts: number } } = {}
+local unread_state: { [number]: "done" | "failed" } = {}
+local widget_cache = state.new_widget_cache()
+local function update_widget_failure(tsid: number?, fail: { [string]: any }?): boolean
+	local valid_fail = if bots.is_recent_failure(fail) then fail else nil
+	local watcher = if valid_fail then bots.watcher_bot() else nil
+	return state.widget_set_failure(widget_cache, tsid, valid_fail, watcher, bots.is_recent_failure)
+end
+local function patch_widget_live_state(
+	pane: number,
+	new_state: string?,
+	unread: ("done" | "failed")?,
+	clear_unread: boolean
+): boolean
+	return state.widget_patch_pane(widget_cache, pane, new_state, unread, clear_unread, bots.is_recent_failure)
+end
 local git_cache: { [string]: { at: number, pending: boolean?, data: { branch: string, files: number, adds: number, dels: number }? } } =
 	{}
 local GIT_CACHE_TTL = 8
@@ -155,6 +170,7 @@ export type LiveBotEntry = {
 	cwd: string,
 	state: string,
 	state_ts: number?,
+	unread: string?,
 	git: { branch: string, files: number, adds: number, dels: number }?,
 	last_message: string?,
 	sid: string?,
@@ -264,6 +280,7 @@ local function forget_pane(pane: number)
 	dispatch_parked_intent[pane] = nil
 	dispatch_close[pane] = nil
 	pane_state_cache[pane] = nil
+	unread_state[pane] = nil
 	unregister_live_pane(pane)
 	local k = tostring(pane)
 	local pmap = read_parent_map()
@@ -281,28 +298,29 @@ local function forget_pane(pane: number)
 		kv_set(PARKED_SESSIONS_KV, parked)
 	end
 end
-local function find_pane(cx: WindowCx, id: number?): PaneInfo?
+local function find_pane(cx: WindowCx, id: number?, all_panes: { PaneInfo }?): PaneInfo?
 	if id == nil then return nil end
-	for _, p in cx.session:panes() do
+	for _, p in (all_panes or cx.session:panes()) do
 		if p.pane == id then return p end
 	end
 	return nil
 end
 
-local function focused_cwd(cx: WindowCx): string?
-	local f = cx.session:focused()
+local function focused_cwd(cx: WindowCx, all_panes: { PaneInfo }?, focused_override: number?): string?
+	local f = if focused_override ~= nil then focused_override else cx.session:focused()
 	if not f then return nil end
-	local p = find_pane(cx, f)
+	local panes = all_panes or cx.session:panes()
+	local p = find_pane(cx, f, panes)
 	if p and type(p.cwd) == "string" and p.cwd ~= "" and p.block ~= KIND then return p.cwd end
 	-- If sidebar is currently focused, check the previous focused pane or active tab's other panes
 	local pf = prev_focus[f]
 	if pf then
-		local pp = find_pane(cx, pf)
+		local pp = find_pane(cx, pf, panes)
 		if p and pp and p.tab == pp.tab and type(pp.cwd) == "string" and pp.cwd ~= "" then return pp.cwd end
 	end
 	local tab = if p then p.tab else nil
 	if tab then
-		for _, op in cx.session:panes() do
+		for _, op in panes do
 			if op.tab == tab and op.pane ~= f and op.block ~= KIND and type(op.cwd) == "string" and op.cwd ~= "" then
 				return op.cwd
 			end
@@ -362,6 +380,7 @@ local function collect_live_bots(
 					st_rec = { state = a.state, ts = now_ts }
 					pane_state_cache[a.pane] = st_rec
 				end
+				if a.state == "working" then unread_state[a.pane] = nil end
 				local preview = if type(a.last_message) == "string" and a.last_message ~= ""
 					then string.gsub(string.sub(a.last_message, 1, 140), "%s+", " ")
 					else nil
@@ -372,6 +391,7 @@ local function collect_live_bots(
 					cwd = a.cwd,
 					state = a.state,
 					state_ts = st_rec.ts,
+					unread = unread_state[a.pane],
 					git = read_git_info(cx, a.cwd),
 					last_message = preview,
 					sid = sids[k],
@@ -710,21 +730,28 @@ local function sync_live_snapshot(cx: WindowCx, verify: boolean?)
 	for _, info in feishu do
 		feishu_by_pane[info.pane] = true
 	end
+	local live_entries = collect_live_bots(cx, tsid, panes, tabs, agents)
+	-- Clone live entries so snapshot writes (last_written) and widget_cache never share mutable tables.
+	local snapshot_live = state.clone_entries(live_entries)
 	local snapshot = {
 		session = tsid,
 		panels = panel_sessions(panes, tabs),
-		live = tern.json.array(collect_live_bots(cx, tsid, panes, tabs, agents)),
+		live = tern.json.array(snapshot_live),
 		intercom = ic_store.snapshot(tern.now(), tsid),
 		nav = tern.json.array(collect_window_nav(tsid, panes, tabs, agents, focused, feishu_by_pane)),
 		feishu = feishu,
 		focused_pane = focused,
-		focused_cwd = focused_cwd(cx),
+		focused_cwd = focused_cwd(cx, panes, focused),
 	}
+	local widget_changed = state.widget_set_live(widget_cache, tsid, live_entries, true, bots.is_recent_failure)
+	local ok_f, raw_f = pcall(tern.kv.get, state.failure_key(window, tsid))
+	if ok_f then widget_changed = update_widget_failure(tsid, raw_f) or widget_changed end
 	local key = state.key(window)
 	local previous = last_written[key]
 	local changed_feishu = not state.equal(if previous then previous.feishu else nil, feishu)
-	if kv_set(key, snapshot, true, verify) then
-		tern.chrome.refresh()
+	local wrote_snapshot = kv_set(key, snapshot, true, verify)
+	if wrote_snapshot or widget_changed then tern.chrome.refresh() end
+	if wrote_snapshot then
 		if changed_feishu then
 			for _, pane in panes do
 				if pane.block == KIND then
@@ -2151,22 +2178,31 @@ local function poll_ic_queue()
 end
 poll_ic_queue()
 
-local function focus_bot_pane(cx: WindowCx, pane: number): boolean
+local function focus_bot_pane(cx: WindowCx, pane: number): (boolean, string?)
 	for _, p in cx.session:panes() do
 		if p.pane == pane then
+			if p.parked then
+				if parked_sessions()[tostring(pane)] ~= current_session_id(cx) then
+					return false, "该会话不属于当前工作区"
+				end
+				local ok, err = cx.layout:unpark(pane)
+				if not ok then
+					return false,
+						if err ~= nil and tostring(err) ~= "" then tostring(err) else "无法恢复停靠分块"
+				end
+			end
+			if unread_state[pane] ~= nil then
+				unread_state[pane] = nil
+				if patch_widget_live_state(pane, nil, nil, true) then tern.chrome.refresh() end
+			end
 			cancel_auto_close(pane)
 			ic_keep_parked[pane] = nil
 			dispatch_parked_intent[pane] = nil
-			if p.parked then
-				if parked_sessions()[tostring(pane)] ~= current_session_id(cx) then return false end
-				local ok = cx.layout:unpark(pane)
-				if not ok then return false end
-			end
 			cx.layout:focus(pane)
-			return true
+			return true, nil
 		end
 	end
-	return false
+	return false, "该 Bot 会话已不在窗口内"
 end
 
 local function open_feishu(cx: WindowCx, sid: string, name: string, action: string, live_pane: number?)
@@ -2441,21 +2477,18 @@ tern.chrome.tab_title(function(tab: TabInfo): string?
 	return bot .. " · " .. tail
 end)
 
--- Chrome: footer widget showing live bot status & quick jump card
+-- Chrome: footer widget showing live bot status & quick jump card.
+-- Reads strictly from in-memory caches (zero KV / FS reads) to stay under the 4ms render budget.
 tern.chrome.widget("bots", {
 	name = "Bots",
 	description = "Live persona bots status & jump card",
 	icon = "sparkle",
 	styles = { "text" },
-	render = function(pane)
-		local snapshot = if window_key then state.read(window_key) else nil
-		local tsid = if type(pane) == "table" and type(pane.session) == "number"
-			then pane.session
-			else snapshot and snapshot.session
-		local list: { LiveBotEntry } = if snapshot and snapshot.session == tsid then snapshot.live else {}
-		local ok_f, raw_f = pcall(tern.kv.get, state.failure_key(window_key or "", tsid))
-		local fail: { [string]: any }? = if ok_f and bots.is_recent_failure(raw_f) then raw_f else nil
-		local watcher = if fail then find_watcher_bot() else nil
+	render = function(_pane)
+		local view = state.widget_view(widget_cache, nil, bots.is_recent_failure)
+		local list: { LiveBotEntry } = view.live
+		local fail: { [string]: any }? = view.fail
+		local watcher = view.watcher
 		local card: { WidgetCardRow } = delegate.rows()
 		local has_replies = #card > 0
 		if #list == 0 and not watcher and not has_replies then
@@ -2469,6 +2502,8 @@ tern.chrome.widget("bots", {
 
 		local working = 0
 		local waiting = 0
+		local unread_done = 0
+		local unread_failed = 0
 		for _, e in list do
 			local st_label = "空闲"
 			local tone = "muted"
@@ -2482,6 +2517,15 @@ tern.chrome.widget("bots", {
 				tone = "warn"
 			elseif e.state == "exited" then
 				st_label = "已退出"
+				tone = "error"
+			elseif e.unread == "failed" then
+				unread_failed += 1
+				st_label = "失败未读"
+				tone = "error"
+			elseif e.unread == "done" then
+				unread_done += 1
+				st_label = "完成未读"
+				tone = "ok"
 			end
 			local tail = folder_tail(e.cwd)
 			local label_text = e.bot .. (if tail ~= "" and tail ~= e.bot then " · " .. tail else "")
@@ -2517,6 +2561,15 @@ tern.chrome.widget("bots", {
 				summary ..= " · " .. tostring(working) .. " 运行"
 			end
 			tone = "warn"
+		elseif unread_failed > 0 then
+			summary = tostring(unread_failed) .. " 失败未读"
+			tone = "error"
+		elseif unread_done > 0 then
+			summary = tostring(unread_done) .. " 新完成"
+			if working > 0 then
+				summary ..= " · " .. tostring(working) .. " 运行"
+			end
+			tone = "ok"
 		elseif working > 0 then
 			summary = tostring(working) .. " 运行中"
 			tone = "accent"
@@ -2603,8 +2656,9 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
 		end
 		if fail and target then
 			if diagnose_failure(cx, target, fail) then
-				kv_set(state.failure_key(cx:window_key(), current_session_id(cx)), nil)
-				tern.chrome.refresh()
+				local tsid = current_session_id(cx)
+				kv_set(state.failure_key(cx:window_key(), tsid), nil)
+				if update_widget_failure(tsid, nil) then tern.chrome.refresh() end
 			end
 			return true
 		end
@@ -2614,8 +2668,13 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
 	if not pane_str then return nil end
 	local pane = tonumber(pane_str)
 	if ev.act == "jump" then
-		if pane and focus_bot_pane(cx, pane) then return true end
-		cx:toast("error", "Bot 会话已关闭")
+		if pane then
+			local ok, why = focus_bot_pane(cx, pane)
+			if ok then return true end
+			cx:toast("error", "无法切换到 Bot 会话", why or "Bot 会话已关闭")
+		else
+			cx:toast("error", "Bot 会话已关闭")
+		end
 		sync_live_snapshot(cx)
 		return true
 	elseif ev.act == "interrupt" and pane then
@@ -2631,6 +2690,71 @@ tern.command({
 	keys = { if tern.runtime.os == "macos" then "ctrl+alt+cmd+b" else "ctrl+alt+shift+b" },
 	run = function(cx) toggle_sidebar(cx) end,
 })
+
+local function jump_next_attention(cx: WindowCx)
+	local list = collect_live_bots(cx)
+	local focused = cx.session:focused()
+	local target, reason = state.pick_attention_target(list, focused)
+	if not target then
+		if reason == "current" then
+			cx:toast("info", "Bots", "已在当前待关注的 Bot，没有其他待关注项")
+		else
+			cx:toast("info", "Bots", "当前没有待关注的 Bot")
+		end
+		return
+	end
+	local ok, why = focus_bot_pane(cx, target.pane)
+	if not ok then cx:toast("error", "Bots", why or "目标 Bot 会话无法切换") end
+	sync_live_snapshot(cx)
+end
+
+-- No global hotkey bound to avoid colliding with workspaces-sidebar.
+tern.command({
+	id = "jump-attention",
+	title = "Bots: 跳到下一个待关注 Bot",
+	icon = "bell",
+	run = function(cx) jump_next_attention(cx) end,
+})
+
+-- Prevent split_right from vertically splitting the Bots sidebar when it has focus.
+tern.override("split_right", function(cx: WindowCx): boolean?
+	local focused = cx.session:focused()
+	if not focused then return nil end
+	local panes = cx.session:panes()
+	local fpane: PaneInfo? = nil
+	for _, p in panes do
+		if p.pane == focused then
+			fpane = p
+			break
+		end
+	end
+	if not fpane or fpane.block ~= KIND or not fpane.tab then return nil end
+	local main_pane: number? = nil
+	local pf = prev_focus[focused]
+	if pf then
+		for _, p in panes do
+			if p.pane == pf and p.tab == fpane.tab and p.block ~= KIND then
+				main_pane = p.pane
+				break
+			end
+		end
+	end
+	if not main_pane then
+		for _, p in panes do
+			if p.tab == fpane.tab and p.pane ~= focused and p.block ~= KIND then
+				main_pane = p.pane
+				break
+			end
+		end
+	end
+	if not main_pane then
+		cx:toast("info", "Bots", "侧栏不支持横向分屏")
+		return true
+	end
+	local new_pane = cx.layout:split(main_pane, "right")
+	if type(new_pane) ~= "number" then cx:toast("error", "Bots", "无法向右分屏") end
+	return true
+end)
 
 tern.command({
 	id = "feishu-replies",
@@ -2735,7 +2859,14 @@ local function cleanup_expired_state()
 			kv_set(key, nil)
 		elseif string.match(key, "^last_failure:") then
 			local ok, failure = pcall(tern.kv.get, key)
-			if ok and failure ~= nil and not bots.is_recent_failure(failure) then kv_set(key, nil) end
+			if ok and failure ~= nil and not bots.is_recent_failure(failure) then
+				kv_set(key, nil)
+				local win, sid_str = string.match(key, "^last_failure:([^:]*):(.+)$")
+				if win ~= nil and (window_key == nil or win == window_key) then
+					local sid_val: number? = if sid_str == "default" then nil else tonumber(sid_str)
+					if update_widget_failure(sid_val, nil) then tern.chrome.refresh() end
+				end
+			end
 		end
 	end
 end
@@ -2817,6 +2948,10 @@ tern.on("unload", function(cx: WindowCx?)
 end)
 
 tern.on("focus", function(ev: { pane: number, tab: number }, cx: WindowCx)
+	if unread_state[ev.pane] ~= nil then
+		unread_state[ev.pane] = nil
+		if patch_widget_live_state(ev.pane, nil, nil, true) then tern.chrome.refresh() end
+	end
 	cancel_auto_close(ev.pane)
 	if parked_home[ev.pane] and return_strays(cx, cx.session:panes(), cx.session:tabs()) then
 		queue_snapshot(cx)
@@ -2872,8 +3007,9 @@ tern.on("command_finished", function(ev: CommandFinishedEvent, cx: WindowCx)
 		end
 	end
 	tsid = tsid or parked_sessions()[tostring(ev.pane)]
-	kv_set(state.failure_key(cx:window_key(), tsid or current_session_id(cx)), fail)
-	tern.chrome.refresh()
+	local eff_tsid = tsid or current_session_id(cx)
+	kv_set(state.failure_key(cx:window_key(), eff_tsid), fail)
+	if update_widget_failure(eff_tsid, fail) then tern.chrome.refresh() end
 	local watcher = find_watcher_bot()
 	if watcher then
 		pcall(
@@ -2923,6 +3059,8 @@ tern.on("agent_state", function(ev: AgentStateEvent, cx: WindowCx)
 			pcall(function() cx:toast("info", bot .. " 等你确认", preview) end)
 		end
 	end
+	if ev.new == "working" then unread_state[ev.pane] = nil end
+	if patch_widget_live_state(ev.pane, ev.new, nil, ev.new == "working") then tern.chrome.refresh() end
 	queue_snapshot(cx)
 end)
 
@@ -2938,10 +3076,18 @@ tern.on("agent_finished", function(ev: AgentFinishedEvent, cx: WindowCx)
 	elseif ev.result ~= "done" then
 		cancel_auto_close(ev.pane)
 	end
-	if bot and ev.result == "done" and not managed then
-		if cx.session:focused() ~= ev.pane then
-			local preview = last_message_preview(cx, ev.pane, "点状态栏或侧栏查看")
-			pcall(function() cx:toast("info", bot .. " 已完成回复", preview) end)
+	local focused = cx.session:focused()
+	if bot and focused ~= ev.pane then
+		if ev.result == "done" then
+			unread_state[ev.pane] = "done"
+			patch_widget_live_state(ev.pane, "idle", "done", false)
+			if not managed then
+				local preview = last_message_preview(cx, ev.pane, "点状态栏或侧栏查看")
+				pcall(function() cx:toast("info", bot .. " 已完成回复", preview) end)
+			end
+		elseif ev.result == "failed" or ev.result == "exited" then
+			unread_state[ev.pane] = "failed"
+			patch_widget_live_state(ev.pane, if ev.result == "exited" then "exited" else "idle", "failed", false)
 		end
 	end
 	sync_live_snapshot(cx)
@@ -2960,11 +3106,13 @@ tern.on("pane_closed", function(ev: any, cx: WindowCx)
 			break
 		end
 	end
+	if state.widget_evict_pane(widget_cache, ev.pane, bots.is_recent_failure) then tern.chrome.refresh() end
 	sync_live_snapshot(cx)
 end)
 tern.on("session_ended", function(ev: SessionEndedEvent, cx: WindowCx)
 	local ended_id = ev.session
 	kv_set(state.failure_key(cx:window_key(), ended_id), nil)
+	if state.widget_evict_session(widget_cache, ended_id, bots.is_recent_failure) then tern.chrome.refresh() end
 	sync_live_snapshot(cx)
 end)
 team_actions.init({
@@ -3238,18 +3386,23 @@ tern.route.link(function(link: any, cx: WindowCx)
 		elseif fail then
 			if diagnose_failure(cx, payload.bot, fail) then
 				kv_set(state.failure_key(cx:window_key(), tsid), nil)
-				tern.chrome.refresh()
+				if update_widget_failure(tsid, nil) then tern.chrome.refresh() end
 			end
 		else
 			cx:toast("info", "最近没有失败的终端命令")
 		end
+	elseif payload.op == "dismiss_fail" then
+		local tsid = if type(payload.session) == "number" then payload.session else current_session_id(cx)
+		kv_set(state.failure_key(cx:window_key(), tsid), nil)
+		if update_widget_failure(tsid, nil) then tern.chrome.refresh() end
 	elseif payload.op == "open_inbox" then
 		delegate.open(cx, if type(payload.id) == "string" and payload.id ~= "" then payload.id else nil)
 	elseif payload.op == "close_sidebar" and type(payload.pane) == "number" then
 		close_sidebar(cx, payload.pane)
 	elseif payload.op == "focus_pane" and type(payload.pane) == "number" then
-		if not focus_bot_pane(cx, payload.pane) then
-			cx:toast("error", "该 Bot 会话已不在窗口内")
+		local focused_ok, why = focus_bot_pane(cx, payload.pane)
+		if not focused_ok then
+			cx:toast("error", "无法切换到 Bot 会话", why or "该 Bot 会话已不在窗口内")
 			sync_live_snapshot(cx)
 		end
 	elseif payload.op == "close_pane" and type(payload.pane) == "number" then

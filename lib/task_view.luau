@@ -298,12 +298,11 @@ function M.project(row: any): string?
 	return row.cwd
 end
 
-function M.matches(d: any, row: any): boolean
+function M.matches_except_state(d: any, row: any): boolean
 	local f = d.filters
 	if f.project ~= "all" and (M.project(row) or "未知") ~= f.project then return false end
 	if f.dispatcher ~= "all" and row.job.dispatcher ~= f.dispatcher then return false end
 	if f.bot ~= "all" and row.bot ~= f.bot then return false end
-	if f.state ~= "all" and row.state ~= f.state then return false end
 	if f.time == "day" and (not row.started_at or row.started_at < (d.now or os.time()) - DAY_SECONDS) then
 		return false
 	end
@@ -313,6 +312,66 @@ function M.matches(d: any, row: any): boolean
 	if f.archive == "active" and row.archived then return false end
 	if f.archive == "archived" and not row.archived then return false end
 	return true
+end
+
+function M.matches(d: any, row: any): boolean
+	if not M.matches_except_state(d, row) then return false end
+	return d.filters.state == "all" or row.state == d.filters.state
+end
+
+-- Computes exact facet counts respecting all non-state filters (project/dispatcher/bot/time/archive),
+-- sharing the exact same state predicate used when clicking a facet chip or dropdown option.
+function M.facet_counts(s: any): {
+	all: number,
+	queued: number,
+	working: number,
+	waiting_input: number,
+	failed: number,
+	timeout: number,
+	lost: number,
+	succeeded: number,
+	unknown: number,
+	abnormal: number,
+}
+	local d = s.tasks or s
+	d.now = os.time()
+	local counts = {
+		all = 0,
+		queued = 0,
+		working = 0,
+		waiting_input = 0,
+		failed = 0,
+		timeout = 0,
+		lost = 0,
+		succeeded = 0,
+		unknown = 0,
+		abnormal = 0,
+	}
+	for _, row in (d.rows or {}) do
+		if M.matches_except_state(d, row) then
+			counts.all += 1
+			local st = row.state
+			if st == "queued" then
+				counts.queued += 1
+			elseif st == "working" then
+				counts.working += 1
+			elseif st == "waiting_input" then
+				counts.waiting_input += 1
+			elseif st == "failed" then
+				counts.failed += 1
+			elseif st == "timeout" then
+				counts.timeout += 1
+			elseif st == "lost" then
+				counts.lost += 1
+			elseif st == "succeeded" then
+				counts.succeeded += 1
+			else
+				counts.unknown += 1
+			end
+		end
+	end
+	counts.abnormal = counts.timeout + counts.lost
+	return counts
 end
 
 function M.visible(s: any): { any }
