@@ -106,7 +106,15 @@ case $op in
 esac
 
 umask 077
-request_dir=$(mktemp -d "$HOME/bots/.dispatch-XXXXXXXX")
+use_ic_queue=false
+if [[ $op == peers || $op == say || $op == ask ]]; then
+  use_ic_queue=true
+  mkdir -p "$HOME/bots/.ic-queue"
+  chmod 700 "$HOME/bots/.ic-queue"
+  request_dir=$(mktemp -d "$HOME/bots/.ic-queue/ic-XXXXXXXX")
+else
+  request_dir=$(mktemp -d "$HOME/bots/.dispatch-XXXXXXXX")
+fi
 trap 'rm -rf "$request_dir"' EXIT
 timeout=115
 is_async=false
@@ -159,7 +167,9 @@ else
   is_async=$(jq -r '.async // false' "$request_dir/request.json")
 fi
 
-tern open "$request_dir/request.json"
+if [[ $use_ic_queue == false ]]; then
+  tern open "$request_dir/request.json"
+fi
 if [[ $is_async == true ]]; then
   limit=120
 else

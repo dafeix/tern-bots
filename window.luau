@@ -1170,22 +1170,26 @@ local function schedule_intercom_prune(cx: WindowCx)
 	end)
 end
 
--- Local CLI bridge. Only claim explicit opens of private dispatch request files.
-tern.route.open(function(req, cx)
-	local path = req.path
-	local prefix = bots.ROOT .. "/.dispatch-"
-	if req.origin ~= "cli" or string.sub(path, 1, #prefix) ~= prefix then return nil end
-	local token = string.match(string.sub(path, #prefix + 1), "^([A-Za-z0-9]+)/request%.json$")
-	if not token then return nil end
-	local result_path = prefix .. token .. "/result.json"
-	local claim_path = prefix .. token .. "/claimed"
+-- Local CLI bridge. Shared between `tern open` (.dispatch-*) and zero-focus intercom queue (.ic-queue/*).
+local IC_QUEUE_DIR = bots.ROOT .. "/.ic-queue"
+local ic_queue_timer: TimerHandle? = nil
+
+local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, require_owner: boolean?)
+	local path = req_dir .. "/request.json"
+	local result_path = req_dir .. "/result.json"
+	local claim_path = req_dir .. "/claimed"
 	-- The claim file lives in the request dir, so every window VM and a reloaded plugin see it,
 	-- and botctl's cleanup removes it with the request. A reopen never starts the batch twice,
 	-- even when writing the result failed.
-	if tern.fs.exists(claim_path) or tern.fs.exists(result_path) or not tern.fs.exists(path) then
-		return { handled = true }
+	if tern.fs.exists(claim_path) or tern.fs.exists(result_path) or not tern.fs.exists(path) then return end
+	if require_owner then
+		local ok_peek, peek = pcall(function() return tern.json.decode(tern.fs.read(path, 1048576)) end)
+		if not ok_peek or type(peek) ~= "table" then return end
+		if peek.op ~= "peers" and peek.op ~= "say" and peek.op ~= "ask" then return end
+		if type(peek.anchor) == "number" and not find_pane(cx, peek.anchor) then return end
 	end
-	if not pcall(tern.fs.write, claim_path, cx:window_key()) then return { handled = true } end
+	if not pcall(tern.fs.write, claim_path, cx:window_key()) then return end
+	local prefix = req_dir .. "/"
 	local function respond(value): boolean
 		-- The CLI may have given up and removed its directory meanwhile.
 		if not tern.fs.exists(path) then return false end
@@ -1559,7 +1563,7 @@ tern.route.open(function(req, cx)
 					if not policy.model(task.model) or task.fallback_model then
 						error("同步任务仅支持单次 model；备用模型请用异步派单")
 					end
-					local file = prefix .. token .. "/pi-" .. i .. ".json"
+					local file = prefix .. "pi-" .. i .. ".json"
 					local pane, agent =
 						start_bot(lcx, task.bot, task.prompt, task.cwd, nil, anchor, file, nil, true, task)
 					result.pane = pane
@@ -1668,8 +1672,42 @@ tern.route.open(function(req, cx)
 		end)
 	end)
 	if not ok then respond({ error = tostring(problem) }) end
+end
+
+tern.route.open(function(req, cx)
+	local path = req.path
+	local prefix = bots.ROOT .. "/.dispatch-"
+	if req.origin ~= "cli" or string.sub(path, 1, #prefix) ~= prefix then return nil end
+	local token = string.match(string.sub(path, #prefix + 1), "^([A-Za-z0-9]+)/request%.json$")
+	if not token then return nil end
+	handle_cli_request(cx, prefix .. token, token, false)
 	return { handled = true }
 end)
+
+local function poll_ic_queue()
+	ic_queue_timer = tern.timer(180, function(now_cx)
+		ic_queue_timer = nil
+		if now_cx then
+			local ok_list, entries = pcall(tern.fs.list, IC_QUEUE_DIR)
+			if ok_list and type(entries) == "table" then
+				for _, name in entries do
+					if type(name) == "string" and string.match(name, "^[A-Za-z0-9_-]+$") then
+						local dir = IC_QUEUE_DIR .. "/" .. name
+						if
+							tern.fs.exists(dir .. "/request.json")
+							and not tern.fs.exists(dir .. "/claimed")
+							and not tern.fs.exists(dir .. "/result.json")
+						then
+							handle_cli_request(now_cx :: WindowCx, dir, name, true)
+						end
+					end
+				end
+			end
+		end
+		poll_ic_queue()
+	end)
+end
+poll_ic_queue()
 
 local function focus_bot_pane(cx: WindowCx, pane: number): boolean
 	for _, p in cx.session:panes() do
@@ -2328,6 +2366,10 @@ end
 sweep_launches()
 
 tern.on("unload", function(cx: WindowCx?)
+	if ic_queue_timer then
+		ic_queue_timer:cancel()
+		ic_queue_timer = nil
+	end
 	if snapshot_timer and cx then sync_live_snapshot(cx, true) end
 end)
 
