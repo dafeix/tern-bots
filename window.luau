@@ -12,7 +12,7 @@ local folder_tail = session_state.folder_tail
 
 local ic_store = intercom.new_store()
 local ic_prune_timer: any = nil
-local ic_reserved: { [number]: boolean } = {}
+local ic_reserved: { [number]: { token: string, saw_busy: boolean, timed_out: boolean } } = {}
 
 local KIND = "tern-bots.panel"
 local SIDEBAR_RATIO = 0.24
@@ -29,6 +29,13 @@ local team_actions = require("./blocks/team-actions")
 local dispatch_close: { [number]: any } = {}
 local owners: { [number]: any } = {}
 local reserved: { [number]: boolean } = {}
+local function release_ic_lock(pane: number, token: string)
+	local lock = ic_reserved[pane]
+	if lock and lock.token == token then
+		ic_reserved[pane] = nil
+		reserved[pane] = nil
+	end
+end
 local function owner(pane: number): any
 	if owners[pane] then return owners[pane] end
 	local ok, raw = pcall(tern.kv.get, "team-pane:" .. pane)
@@ -650,9 +657,11 @@ local function sync_live_snapshot(cx: WindowCx, verify: boolean?)
 	for _, a in agents do
 		agent_state[a.pane] = a.state
 	end
-	for pane_id in ic_reserved do
+	for pane_id, lock in ic_reserved do
 		local st = agent_state[pane_id]
-		if st == nil or st == "idle" or st == "exited" then
+		if st == "working" or st == "waiting_input" then
+			lock.saw_busy = true
+		elseif st == nil or st == "exited" or (lock.timed_out and lock.saw_busy and st == "idle") then
 			ic_reserved[pane_id] = nil
 			reserved[pane_id] = nil
 		end
@@ -1124,7 +1133,9 @@ local function schedule_intercom_prune(cx: WindowCx)
 		ic_prune_timer = nil
 	end
 	local now_ms = tern.now()
+	local expired = ic_store.prune(now_ms)
 	local soonest = ic_store.next_expiry(now_ms)
+	if expired then sync_live_snapshot(cx) end
 	if not soonest then return end
 	local delay = math.max(200, soonest - now_ms + 50)
 	ic_prune_timer = tern.timer(delay, function(now_cx)
@@ -1293,34 +1304,37 @@ tern.route.open(function(req, cx)
 				})
 				return
 			end
+			if request.thread ~= nil and type(request.thread) ~= "string" then error("thread 须为字符串", 0) end
 			local now_ms = tern.now()
-			local hop_ok, thread_id, hop, hop_err = ic_store.check_hop(
-				if type(request.thread) == "string" then request.thread else nil,
-				from_label,
-				target.bot,
-				anchor,
-				target.pane,
-				now_ms
-			)
+			local hop_ok, thread_id, hop, hop_err =
+				ic_store.check_hop(request.thread, from_label, target.bot, anchor, target.pane, now_ms)
 			if not hop_ok or not thread_id or not hop then error(hop_err or "已达到对讲跳数上限", 0) end
-			local formatted =
-				intercom.format_message(from_label, anchor, thread_id, hop, intercom.MAX_HOPS, request.prompt, is_ask)
+			local is_cross = anchor_tab == nil or target.tab ~= anchor_tab
+			local formatted = intercom.format_message(
+				from_label,
+				anchor,
+				thread_id,
+				hop,
+				intercom.MAX_HOPS,
+				request.prompt,
+				is_ask,
+				is_cross
+			)
 			local tsid = current_session_id(cx)
 			local wait_ms = math.floor((timeout or 120) * 1000)
 			local ttl = if is_ask then wait_ms else intercom.ACTIVITY_TTL_MS
+			local req_id = ic_store.next_req_id()
 			if is_ask then
 				reserved[target.pane] = true
-				ic_reserved[target.pane] = true
+				ic_reserved[target.pane] = { token = req_id, saw_busy = false, timed_out = false }
 			end
 			local ask_ok, ask_err = pcall(function() cx.agents:ask(target.pane, formatted) end)
 			if not ask_ok then
-				if is_ask then
-					reserved[target.pane] = nil
-					ic_reserved[target.pane] = nil
-				end
+				if is_ask then release_ic_lock(target.pane, req_id) end
 				error(tostring(ask_err), 0)
 			end
-			local req_id = ic_store.record({
+			ic_store.record({
+				req_id = req_id,
 				session = tsid,
 				tab = target.tab,
 				from_bot = from_bot,
@@ -1355,8 +1369,7 @@ tern.route.open(function(req, cx)
 				local done_ms = tern.now()
 				ic_store.clear_request(req_id)
 				if type(reply) == "string" and string.find(reply, "%S") then
-					reserved[target.pane] = nil
-					ic_reserved[target.pane] = nil
+					release_ic_lock(target.pane, req_id)
 					local r_ok, r_tid, r_hop =
 						ic_store.check_hop(thread_id, target.bot, from_label, target.pane, anchor or 0, done_ms)
 					if r_ok and r_tid and r_hop then
@@ -1389,7 +1402,8 @@ tern.route.open(function(req, cx)
 						})
 					end
 				else
-					-- Release only if the target pane is no longer working; otherwise sync_live_snapshot releases it when idle.
+					-- Mark timed out; keep token-owned lock if still busy until sync_live_snapshot sees idle.
+					local lock = ic_reserved[target.pane]
 					local still_busy = false
 					for _, a in active_cx.agents:list() do
 						if a.pane == target.pane and (a.state == "working" or a.state == "waiting_input") then
@@ -1397,9 +1411,13 @@ tern.route.open(function(req, cx)
 							break
 						end
 					end
-					if not still_busy then
-						reserved[target.pane] = nil
-						ic_reserved[target.pane] = nil
+					if lock and lock.token == req_id then
+						if still_busy then
+							lock.saw_busy = true
+							lock.timed_out = true
+						else
+							release_ic_lock(target.pane, req_id)
+						end
 					end
 					sync_live_snapshot(active_cx)
 					schedule_intercom_prune(active_cx)

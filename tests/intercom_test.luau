@@ -46,6 +46,9 @@ assert_true(disp_err ~= nil, "reject background dispatch pane")
 local _, miss_tab_err = intercom.pick_target(peers, "11", 10, 1)
 assert_true(miss_tab_err ~= nil, "reject cross-tab pane by default")
 
+local _, no_anchor_pane_err = intercom.pick_target(peers, "11", nil, nil, false)
+assert_true(no_anchor_pane_err ~= nil, "reject numeric pane without anchor_tab unless cross-tab")
+
 local cross_ok, cross_err = intercom.pick_target(peers, "11", 10, 1, true)
 assert_eq(cross_err, nil, "allow explicit cross-tab pane")
 assert_eq(cross_ok and cross_ok.pane, 11, "explicit cross-tab target")
@@ -77,10 +80,38 @@ assert_true(not unk_ok, "reject unknown thread id")
 local intruder_ok = store.check_hop(tid, "栓子", "翠花", 19, 16, 1100)
 assert_true(not intruder_ok, "reject non-participant pane")
 
--- session isolation hides session 100 activity from session 200
-assert_eq(store.snapshot(2000, 200)["铁柱"], nil, "session isolated")
-assert_eq(store.snapshot(2000, 100)["铁柱"].dir, "out", "sender dir out in same session")
-assert_eq(store.snapshot(2000, 100)["翠花"].dir, "in", "receiver dir in in same session")
+-- session and multi-pane isolation: keys are per session+pane so same-name bots never overwrite
+store.record({
+	session = 200,
+	tab = 9,
+	from_bot = "铁柱",
+	from_pane = 91,
+	to_bot = "翠花",
+	to_pane = 92,
+	thread_id = "icsess2b",
+	hop = 1,
+	text = "other session",
+	now_ms = 1500,
+	ttl_ms = 18000,
+})
+store.record({
+	session = 100,
+	tab = 1,
+	from_bot = "铁柱",
+	from_pane = 112,
+	to_bot = "老蔫",
+	to_pane = 115,
+	thread_id = "icpane2b",
+	hop = 1,
+	text = "second pane",
+	now_ms = 1600,
+	ttl_ms = 18000,
+})
+assert_eq(store.snapshot(2000, 200)["12"], nil, "session 100 pane hidden from session 200")
+assert_eq(store.snapshot(2000, 200)["91"].dir, "out", "session 200 pane visible")
+assert_eq(store.snapshot(2000, 100)["12"].dir, "out", "session 100 pane 12 preserved despite session 200 and pane 112")
+assert_eq(store.snapshot(2000, 100)["112"].dir, "out", "session 100 pane 112 independently tracked")
+assert_eq(store.snapshot(2000, 100)["16"].dir, "in", "receiver dir in in same session")
 
 -- clear_request only removes matching request, never newer activity on same thread
 local req2 = store.record({
@@ -97,12 +128,13 @@ local req2 = store.record({
 	ttl_ms = 60000,
 })
 store.clear_request(req1)
-assert_eq(store.snapshot(2500, 100)["翠花"].req_id, req2, "newer request survives stale clear")
+assert_eq(store.snapshot(2500, 100)["16"].req_id, req2, "newer request survives stale clear")
 store.clear_request(req2)
-assert_eq(store.snapshot(2500, 100)["翠花"], nil, "matching request cleared")
+assert_eq(store.snapshot(2500, 100)["16"], nil, "matching request cleared")
 
 -- next_expiry returns earliest deadline across interleaved TTLs
-local r_short = store.record({
+local tstore = intercom.new_store()
+local r_short = tstore.record({
 	session = 100,
 	tab = 1,
 	from_bot = "嘎子",
@@ -115,7 +147,7 @@ local r_short = store.record({
 	now_ms = 3000,
 	ttl_ms = 5000,
 })
-store.record({
+tstore.record({
 	session = 100,
 	tab = 1,
 	from_bot = "二丫",
@@ -128,9 +160,9 @@ store.record({
 	now_ms = 3100,
 	ttl_ms = 60000,
 })
-assert_eq(store.next_expiry(3200), 8000, "earliest expiry wins")
-store.clear_request(r_short)
-assert_eq(store.next_expiry(3200), 63100, "updates after clear")
+assert_eq(tstore.next_expiry(3200), 8000, "earliest expiry wins")
+tstore.clear_request(r_short)
+assert_eq(tstore.next_expiry(3200), 63100, "updates after clear")
 
 -- hop guard blocks beyond MAX_HOPS
 local h_ok, h_tid = store.check_hop(nil, "铁柱", "翠花", 22, 26, 10000)
@@ -189,9 +221,30 @@ assert_true(not spam_ok, "pair window limiter blocks rotated thread spam")
 local after_win = pstore.check_hop(nil, "甲", "乙", 31, 32, 20000 + intercom.PAIR_WINDOW_MS + 100)
 assert_true(after_win, "pair window limiter resets after window")
 
--- format_message includes source header and reply hint for async say
-local msg = intercom.format_message("铁柱", 17, "ic0001", 2, 8, "帮看 diff", false)
+-- format_message includes source header and reply hint for async say (with --cross-tab when needed)
+local msg = intercom.format_message("铁柱", 17, "ic0001", 2, 8, "帮看 diff", false, false)
 assert_true(string.find(msg, "来自 铁柱 %(pane 17%)", 1, false) ~= nil, "source header")
 assert_true(string.find(msg, "botctl%.sh say 17", 1, false) ~= nil, "reply hint")
+assert_true(string.find(msg, "--cross-tab", 1, true) == nil, "no cross-tab flag for same-tab")
+local cmsg = intercom.format_message("铁柱", 17, "ic0001", 2, 8, "跨标签", false, true)
+assert_true(string.find(cmsg, "--cross-tab", 1, true) ~= nil, "cross-tab reply hint includes flag")
+
+-- collision-free new thread IDs even at identical timestamp
+local col_store = intercom.new_store()
+local _, id_a = col_store.check_hop(nil, "甲", "乙", 1, 2, 50000)
+col_store.record({
+	session = 1,
+	tab = 1,
+	from_bot = "甲",
+	from_pane = 1,
+	to_bot = "乙",
+	to_pane = 2,
+	thread_id = id_a :: string,
+	hop = 1,
+	text = "a",
+	now_ms = 50000,
+})
+local _, id_b = col_store.check_hop(nil, "丙", "丁", 3, 4, 50000)
+assert_true(id_a ~= id_b, "new thread ids never collide at same timestamp")
 
 print("intercom_test: ok")

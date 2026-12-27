@@ -16,6 +16,7 @@ export type Activity = {
 	req_id: string,
 	session: number?,
 	tab: number?,
+	bot: string,
 	dir: "out" | "in",
 	peer: string,
 	pane: number,
@@ -78,20 +79,26 @@ function M.format_message(
 	hop: number,
 	max_hops: number,
 	text: string,
-	expect_reply: boolean?
+	expect_reply: boolean?,
+	cross_tab: boolean?
 ): string
 	local who = if from_pane then (from_label .. " (pane " .. tostring(from_pane) .. ")") else from_label
 	local header = string.format("[对讲 · 来自 %s · #%s · %d/%d]", who, thread_id, hop, max_hops)
 	if expect_reply or not from_pane then return header .. "\n" .. text end
-	local hint =
-		string.format('（如需回话，执行：botctl.sh say %d "回复内容" --thread %s）', from_pane, thread_id)
+	local extra = if cross_tab then " --cross-tab" else ""
+	local hint = string.format(
+		'（如需回话，执行：botctl.sh say %d "回复内容" --thread %s%s）',
+		from_pane,
+		thread_id,
+		extra
+	)
 	return header .. "\n" .. text .. "\n" .. hint
 end
 
 function M.new_thread_id(now_ms: number, seq: number): string
-	local t = math.floor(now_ms) % 0xFFFF
-	local s = seq % 0xFF
-	return string.format("ic%04x%02x", t, s)
+	local t = math.floor(now_ms) % 0xFFFFFFFF
+	local s = seq % 0xFFFF
+	return string.format("ic%08x%04x", t, s)
 end
 
 function M.pick_target(
@@ -113,9 +120,9 @@ function M.pick_target(
 				if p.dispatch then
 					return nil, "目标分块是后台派单任务，请改用 status/wait 或等其结束"
 				end
-				if not cross_tab and anchor_tab ~= nil and p.tab ~= anchor_tab then
+				if not cross_tab and (anchor_tab == nil or p.tab ~= anchor_tab) then
 					return nil,
-						"目标分块不在当前标签页；同标签协作请先分屏，跨标签请显式加 --cross-tab"
+						"目标分块不在当前标签页或缺少源标签页信息；跨标签请显式加 --cross-tab"
 				end
 				return p, nil
 			end
@@ -164,6 +171,7 @@ function M.pick_target(
 end
 
 function M.new_store()
+	-- Keyed by "<session>:<pane>" so sessions and same-name panes never overwrite each other.
 	local activity: { [string]: Activity } = {}
 	local threads: { [string]: ThreadState } = {}
 	local pair_times: { [string]: { number } } = {}
@@ -173,11 +181,15 @@ function M.new_store()
 		return tostring(from_pane or 0) .. "->" .. tostring(to_pane)
 	end
 
+	local function act_key(session_id: number?, pane: number): string
+		return (if session_id ~= nil then tostring(session_id) else "g") .. ":" .. tostring(pane)
+	end
+
 	local function prune(now_ms: number): boolean
 		local changed = false
-		for bot, item in activity do
+		for key, item in activity do
 			if item.expires_at <= now_ms then
-				activity[bot] = nil
+				activity[key] = nil
 				changed = true
 			end
 		end
@@ -242,8 +254,12 @@ function M.new_store()
 			end
 			return true, thread_id, next_hop, nil
 		end
-		seq += 1
-		return true, M.new_thread_id(now_ms, seq), 1, nil
+		local candidate = ""
+		repeat
+			seq += 1
+			candidate = M.new_thread_id(now_ms, seq)
+		until not threads[candidate]
+		return true, candidate, 1, nil
 	end
 
 	local function next_req_id(): string
@@ -288,10 +304,11 @@ function M.new_store()
 		table.insert(list, opts.now_ms)
 		local exp = opts.now_ms + ttl
 		if opts.from_bot and opts.from_pane then
-			activity[opts.from_bot] = {
+			activity[act_key(opts.session, opts.from_pane)] = {
 				req_id = req_id,
 				session = opts.session,
 				tab = opts.tab,
+				bot = opts.from_bot,
 				dir = "out",
 				peer = opts.to_bot,
 				pane = opts.from_pane,
@@ -304,10 +321,11 @@ function M.new_store()
 				expires_at = exp,
 			}
 		end
-		activity[opts.to_bot] = {
+		activity[act_key(opts.session, opts.to_pane)] = {
 			req_id = req_id,
 			session = opts.session,
 			tab = opts.tab,
+			bot = opts.to_bot,
 			dir = "in",
 			peer = opts.from_bot or "终端",
 			pane = opts.to_pane,
@@ -324,9 +342,9 @@ function M.new_store()
 
 	local function clear_request(req_id: string): boolean
 		local changed = false
-		for bot, item in activity do
+		for key, item in activity do
 			if item.req_id == req_id then
-				activity[bot] = nil
+				activity[key] = nil
 				changed = true
 			end
 		end
@@ -343,15 +361,17 @@ function M.new_store()
 		return soonest
 	end
 
+	-- Returns map keyed by tostring(pane) scoped to session_id.
 	local function snapshot(now_ms: number, session_id: number?): { [string]: Activity }
 		prune(now_ms)
 		local out: { [string]: Activity } = {}
-		for bot, item in activity do
+		for _, item in activity do
 			if session_id == nil or item.session == nil or item.session == session_id then
-				out[bot] = {
+				out[tostring(item.pane)] = {
 					req_id = item.req_id,
 					session = item.session,
 					tab = item.tab,
+					bot = item.bot,
 					dir = item.dir,
 					peer = item.peer,
 					pane = item.pane,
@@ -371,6 +391,7 @@ function M.new_store()
 	return {
 		prune = prune,
 		check_hop = check_hop,
+		next_req_id = next_req_id,
 		record = record,
 		clear_request = clear_request,
 		next_expiry = next_expiry,

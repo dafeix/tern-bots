@@ -3833,11 +3833,8 @@ local panel: BlockDef<any> = {
 					)
 					elseif clean_about ~= "" then clean_about
 					else "（未写人设）"
-				local raw_ic = if type(s.intercom) == "table" then s.intercom[m.name] else nil
-				local ic = if raw_ic
-						and live_entry
-						and (raw_ic.pane == live_entry.pane or raw_ic.pane == nil)
-					then raw_ic
+				local ic = if type(s.intercom) == "table" and live_entry
+					then s.intercom[tostring(live_entry.pane)]
 					else nil
 				local meta_tag: any? = nil
 				if ic and (ic.dir == "out" or ic.dir == "in") then
