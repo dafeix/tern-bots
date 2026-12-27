@@ -13,6 +13,7 @@ local folder_tail = session_state.folder_tail
 local ic_store = intercom.new_store()
 local ic_prune_timer: any = nil
 local ic_reserved: { [number]: { token: string, saw_busy: boolean, timed_out: boolean } } = {}
+local ic_keep_parked: { [number]: number } = {}
 
 local KIND = "tern-bots.panel"
 local SIDEBAR_RATIO = 0.24
@@ -240,6 +241,7 @@ end
 local function forget_pane(pane: number)
 	if owner(pane) then save_owner(pane, nil) end
 	reserved[pane] = nil
+	ic_keep_parked[pane] = nil
 	dispatch_close[pane] = nil
 	pane_state_cache[pane] = nil
 	unregister_live_pane(pane)
@@ -1127,6 +1129,25 @@ jobs.init({
 	end,
 })
 
+local function enforce_keep_parked(cx: WindowCx, pane: number, expected_token: number)
+	if ic_keep_parked[pane] ~= expected_token then return end
+	local info = find_pane(cx, pane)
+	if not info then
+		ic_keep_parked[pane] = nil
+		return
+	end
+	if not info.parked then pcall(function() cx.layout:park(pane) end) end
+end
+
+local function preserve_parked_after_ask(cx: WindowCx, pane: number)
+	local token = (ic_keep_parked[pane] or 0) + 1
+	ic_keep_parked[pane] = token
+	enforce_keep_parked(cx, pane, token)
+	for _, delay_ms in { 150, 500, 1200 } do
+		tern.timer(delay_ms, function(now_cx) enforce_keep_parked((now_cx or cx) :: WindowCx, pane, token) end)
+	end
+end
+
 local function schedule_intercom_prune(cx: WindowCx)
 	if ic_prune_timer then
 		ic_prune_timer:cancel()
@@ -1354,6 +1375,7 @@ tern.route.open(function(req, cx)
 				if is_ask then release_ic_lock(target.pane, req_id) end
 				error(tostring(ask_err), 0)
 			end
+			if target.parked then preserve_parked_after_ask(cx, target.pane) end
 			ic_store.record({
 				req_id = req_id,
 				session = tsid,
@@ -1644,6 +1666,7 @@ local function focus_bot_pane(cx: WindowCx, pane: number): boolean
 	for _, p in cx.session:panes() do
 		if p.pane == pane then
 			dispatch_close[pane] = nil
+			ic_keep_parked[pane] = nil
 			if p.parked then
 				if parked_sessions()[tostring(pane)] ~= current_session_id(cx) then return false end
 				local ok = cx.layout:unpark(pane)
@@ -1694,6 +1717,7 @@ local function open_feishu(cx: WindowCx, sid: string, name: string, action: stri
 	end
 	if current then
 		if current.parked then
+			ic_keep_parked[current.pane] = nil
 			local ok, problem = cx.layout:unpark(current.pane)
 			if not ok then error(problem or "无法恢复停靠分块") end
 		end
