@@ -39,6 +39,7 @@ export type ThreadState = {
 export type PeerCandidate = {
 	pane: number,
 	tab: number?,
+	parent: number?,
 	bot: string,
 	state: string?,
 	parked: boolean?,
@@ -101,12 +102,21 @@ function M.new_thread_id(now_ms: number, seq: number): string
 	return string.format("ic%08x%04x", t, s)
 end
 
+function M.is_family(anchor_pane: number?, anchor_parent: number?, p: PeerCandidate): boolean
+	if anchor_pane == nil then return false end
+	if p.parent == anchor_pane then return true end
+	if anchor_parent ~= nil and p.pane == anchor_parent then return true end
+	if anchor_parent ~= nil and p.parent == anchor_parent then return true end
+	return false
+end
+
 function M.pick_target(
 	peers: { PeerCandidate },
 	target: string,
 	anchor_pane: number?,
 	anchor_tab: number?,
-	allow_cross_tab: boolean?
+	allow_cross_tab: boolean?,
+	anchor_parent: number?
 ): (PeerCandidate?, string?)
 	local trimmed = string.gsub(string.gsub(target, "^%s+", ""), "%s+$", "")
 	if trimmed == "" then return nil, "目标不能为空（请传 Bot 名或分块编号）" end
@@ -116,11 +126,12 @@ function M.pick_target(
 		if anchor_pane and as_num == anchor_pane then return nil, "不能给自己发对讲消息" end
 		for _, p in peers do
 			if p.pane == as_num then
-				if p.parked then return nil, "目标分块正在后台停靠，无法对讲" end
-				if p.dispatch then
-					return nil, "目标分块是后台派单任务，请改用 status/wait 或等其结束"
+				local same_family = M.is_family(anchor_pane, anchor_parent, p)
+				if (p.parked or p.dispatch) and not same_family and not cross_tab then
+					return nil,
+						"目标分块属于其他后台派单任务；如需跨组对讲请显式加 --cross-tab"
 				end
-				if not cross_tab and (anchor_tab == nil or p.tab ~= anchor_tab) then
+				if not cross_tab and not same_family and (anchor_tab == nil or p.tab ~= anchor_tab) then
 					return nil,
 						"目标分块不在当前标签页或缺少源标签页信息；跨标签请显式加 --cross-tab"
 				end
@@ -129,28 +140,30 @@ function M.pick_target(
 		end
 		return nil, "当前窗口找不到可对讲的 Bot 分块 #" .. trimmed
 	end
-	if anchor_tab == nil and not cross_tab then
+	if anchor_tab == nil and anchor_parent == nil and not cross_tab then
 		return nil,
 			"缺少发起分块的标签页信息，无法按名字定位同标签目标（请用 --cross-tab 或在 Tern 分块内执行）"
 	end
-	local same_tab: { PeerCandidate } = {}
+	local same_group: { PeerCandidate } = {}
 	local other_tab: { PeerCandidate } = {}
 	for _, p in peers do
-		if p.bot == trimmed and not p.parked and not p.dispatch and p.pane ~= anchor_pane then
-			if anchor_tab ~= nil and p.tab == anchor_tab then
-				table.insert(same_tab, p)
+		if p.bot == trimmed and p.pane ~= anchor_pane then
+			local same_family = M.is_family(anchor_pane, anchor_parent, p)
+			local same_tab = anchor_tab ~= nil and p.tab == anchor_tab and not p.parked and not p.dispatch
+			if same_family or same_tab then
+				table.insert(same_group, p)
 			elseif cross_tab then
 				table.insert(other_tab, p)
 			end
 		end
 	end
-	local pool = if #same_tab > 0 then same_tab else other_tab
+	local pool = if #same_group > 0 then same_group else other_tab
 	if #pool == 0 then
 		if anchor_tab ~= nil and not cross_tab then
 			return nil,
-				"当前标签页没有在线的 "
+				"当前标签页或同组派单里没有在线的 "
 					.. trimmed
-					.. " 分块；可先分屏打开，或显式加 --cross-tab"
+					.. " 分块；可先拉起或显式加 --cross-tab"
 		end
 		return nil, "找不到在线的 " .. trimmed .. " 分块（请先打开该 Bot 或改用 botctl.sh dispatch）"
 	end

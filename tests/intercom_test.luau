@@ -265,4 +265,23 @@ retry_store.record({
 local rok, retried_id = retry_store.check_hop(nil, "丙", "丁", 3, 4, 70000)
 assert_true(rok and retried_id ~= nil and retried_id ~= expected_first, "retry loop skips colliding thread id")
 
+-- family dispatch/parked peers (parent<->child and siblings) are allowed; unrelated background dispatch stays blocked
+local family_peers = {
+	{ pane = 100, tab = 1, bot = "嘎子", state = "working" },
+	{ pane = 101, tab = 1, parent = 100, bot = "铁柱", state = "idle", dispatch = true, parked = true },
+	{ pane = 102, tab = 1, parent = 100, bot = "翠花", state = "idle", dispatch = true, parked = true },
+	{ pane = 201, tab = 2, parent = 200, bot = "老蔫", state = "idle", dispatch = true, parked = true },
+}
+local sib, sib_err = intercom.pick_target(family_peers, "翠花", 101, nil, false, 100)
+assert_eq(sib_err, nil, "sibling dispatch intercom allowed")
+assert_eq(sib and sib.pane, 102, "picked sibling Cuihua")
+local child_from_parent, p_err = intercom.pick_target(family_peers, "铁柱", 100, 1, false, nil)
+assert_eq(p_err, nil, "parent to child dispatch intercom allowed")
+assert_eq(child_from_parent and child_from_parent.pane, 101, "picked child Tiezhu")
+local parent_from_child, c_err = intercom.pick_target(family_peers, "嘎子", 101, nil, false, 100)
+assert_eq(c_err, nil, "child to parent intercom allowed")
+assert_eq(parent_from_child and parent_from_child.pane, 100, "picked parent Gazi")
+local _, unrelated_err = intercom.pick_target(family_peers, "201", 101, nil, false, 100)
+assert_true(unrelated_err ~= nil, "unrelated background dispatch still blocked")
+
 print("intercom_test: ok")

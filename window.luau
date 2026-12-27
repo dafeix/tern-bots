@@ -1196,8 +1196,10 @@ tern.route.open(function(req, cx)
 			local anchor = request.anchor
 			local anchor_info = if type(anchor) == "number" then find_pane(cx, anchor) else nil
 			local anchor_tab = if anchor_info then anchor_info.tab else nil
+			local pmap = read_parent_map()
+			local anchor_parent = if type(anchor) == "number" then pmap[tostring(anchor)] else nil
 			local include_all = request.all == true
-			if not include_all and anchor_tab == nil then
+			if not include_all and anchor_tab == nil and anchor_parent == nil then
 				error(
 					"缺少发起分块的标签页信息，无法列出同标签对讲对象；查看全窗口请加 --all",
 					0
@@ -1205,18 +1207,33 @@ tern.route.open(function(req, cx)
 			end
 			local list = {}
 			for _, e in collect_live_bots(cx) do
-				if not e.parked and not e.dispatch and (include_all or e.tab == anchor_tab) then
+				local parent_id = pmap[tostring(e.pane)]
+				local cand: intercom.PeerCandidate = {
+					pane = e.pane,
+					tab = e.tab,
+					parent = parent_id,
+					bot = e.bot,
+					parked = e.parked,
+					dispatch = e.dispatch,
+				}
+				local same_family = intercom.is_family(anchor, anchor_parent, cand)
+				local same_tab = not e.parked and not e.dispatch and anchor_tab ~= nil and e.tab == anchor_tab
+				local is_self = anchor ~= nil and e.pane == anchor
+				if include_all or is_self or same_family or same_tab then
 					local meta = bots.read_json(e.bot)
 					table.insert(list, {
 						pane = e.pane,
 						tab = e.tab,
+						parent = parent_id,
 						bot = e.bot,
 						agent = if meta and type(meta.agent) == "string" then meta.agent else "omp",
 						model = e.model or e.launched_model,
 						state = e.state,
+						parked = e.parked == true,
+						dispatch = e.dispatch == true,
 						busy = e.busy == true,
 						cwd = e.cwd,
-						is_self = anchor ~= nil and e.pane == anchor,
+						is_self = is_self,
 					})
 				end
 			end
@@ -1246,11 +1263,14 @@ tern.route.open(function(req, cx)
 			if is_ask and timeout ~= nil and (type(timeout) ~= "number" or timeout < 10 or timeout > 600) then
 				error("timeout 须为 10–600 秒", 0)
 			end
+			local pmap = read_parent_map()
+			local anchor_parent = if type(anchor) == "number" then pmap[tostring(anchor)] else nil
 			local candidates: { intercom.PeerCandidate } = {}
 			for _, e in collect_live_bots(cx) do
 				table.insert(candidates, {
 					pane = e.pane,
 					tab = e.tab,
+					parent = pmap[tostring(e.pane)],
 					bot = e.bot,
 					state = e.state,
 					parked = e.parked,
@@ -1261,7 +1281,7 @@ tern.route.open(function(req, cx)
 				})
 			end
 			local target, pick_err =
-				intercom.pick_target(candidates, request.target, anchor, anchor_tab, allow_cross_tab)
+				intercom.pick_target(candidates, request.target, anchor, anchor_tab, allow_cross_tab, anchor_parent)
 			if not target then error(pick_err or "找不到目标分块", 0) end
 			if target.state == "waiting_input" then
 				respond({
@@ -1309,7 +1329,8 @@ tern.route.open(function(req, cx)
 			local hop_ok, thread_id, hop, hop_err =
 				ic_store.check_hop(request.thread, from_label, target.bot, anchor, target.pane, now_ms)
 			if not hop_ok or not thread_id or not hop then error(hop_err or "已达到对讲跳数上限", 0) end
-			local is_cross = anchor_tab == nil or target.tab ~= anchor_tab
+			local same_family = intercom.is_family(anchor, anchor_parent, target)
+			local is_cross = not same_family and (anchor_tab == nil or target.tab ~= anchor_tab)
 			local formatted = intercom.format_message(
 				from_label,
 				anchor,
