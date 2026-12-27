@@ -3206,7 +3206,9 @@ local function build_layer(s: any): any?
 					class = "tb-label",
 					text = if d.fallback_agent ~= d.agent
 						then "备用模型（跨 Agent：在会话菜单手动切换，新会话带上最近对话摘录）"
-						elseif d.agent == "omp" then "备用模型（会话中出错自动切换，主备互切）"
+						elseif
+							d.agent == "omp" and d.original_json.fallbackAuto ~= false
+						then "备用模型（会话中出错自动切换，主备互切）"
 						else "备用模型（会话出错时在会话菜单手动切换）",
 				}),
 				ui.node("input", {

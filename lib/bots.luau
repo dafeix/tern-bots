@@ -1504,7 +1504,9 @@ function bots.build_command(
 			.. "\n  retainMission: "
 			.. tern.json.encode(bots.RETAIN_MISSION)
 			.. "\n"
-		if model and other_model then
+		if json.fallbackAuto == false then
+			text ..= "retry:\n  modelFallback: false\n"
+		elseif model and other_model then
 			-- Chains run both ways so a session that already fell back can return when its model fails too.
 			text ..= "retry:\n  modelFallback: true\n  fallbackOn: any\n  fallbackChains:\n    " .. tern.json.encode(
 				model
