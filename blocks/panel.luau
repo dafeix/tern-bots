@@ -4080,7 +4080,8 @@ local function page_tabs(s: any): any
 		}),
 	})
 	local fold = if s.window_state and s.window_state.activity_rail
-		then btn(if icon_only then "«" else "收起", "request-fold-sidebar", {
+		then btn("", "request-fold-sidebar", {
+			icon = "arrow-left",
 			size = "sm",
 			variant = "ghost",
 			title = "收起 Bots 主栏，显示头像栏",

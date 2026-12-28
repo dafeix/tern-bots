@@ -225,7 +225,7 @@ return {
 		ui.classes("rail", "tb-activity")
 		ui.attr("rail", "aria-label", "Bot 活动栏")
 		ui.shortcut("rail", "escape", "clear-hover")
-		icon_button(ui, "restore", "rail", "展开 Bots 主栏", "chev-r")
+		icon_button(ui, "restore", "rail", "展开 Bots 主栏", "arrow-right")
 		ui.attr("restore", "aria-expanded", "false")
 		ui.el("roster", "rail", "div")
 		ui.classes("roster", "tb-rail-roster")
