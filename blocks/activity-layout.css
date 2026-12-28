@@ -1,0 +1,38 @@
+/* Tern 1.0.5 desktop: keep the panel's native background and outer rect.
+   Its transparent border insets the stage's containing block, not the chrome. */
+html:has(.tb-activity) {
+	--tb-activity-width: 56px;
+}
+html:has(.tb-activity) #panel {
+	border-left: var(--tb-activity-width) solid transparent;
+}
+.plugin-mount[data-slot='overlay.panel']:has(.tb-activity) {
+	zoom: 1;
+	left: 0;
+	right: auto;
+	top: max(var(--tn-bar, 38px), var(--tn-band, 0px));
+	bottom: var(--tn-home-clear, 0px);
+	width: var(--tb-activity-width);
+	max-width: var(--tb-activity-width);
+	z-index: 22;
+	display: flex;
+	flex-direction: column;
+}
+.plugin-mount[data-slot='overlay.panel']:has(.tb-activity) > .plugin-ui {
+	display: flex;
+	flex-direction: column;
+	flex: 1;
+	min-height: 0;
+}
+html.tabs-v .plugin-mount[data-slot='overlay.panel']:has(.tb-activity) {
+	left: calc(var(--vt-room) * var(--tn-zoom, 1));
+}
+html.lay-rail.tabs-h .plugin-mount[data-slot='overlay.panel']:has(.tb-activity) {
+	left: calc(var(--rail-w) * var(--tn-zoom, 1));
+}
+html.tn-widgets:not(.lay-dock) .plugin-mount[data-slot='overlay.panel']:has(.tb-activity) {
+	bottom: calc(var(--tn-wg-height) * var(--tn-zoom, 1));
+}
+html.lay-dock .plugin-mount[data-slot='overlay.panel']:has(.tb-activity) {
+	bottom: var(--tn-dock);
+}

@@ -1,0 +1,182 @@
+:scope .tb-activity {
+	box-sizing: border-box;
+	width: 100%;
+	flex: 1;
+	min-height: 0;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 6px;
+	padding: 6px 0;
+	border-right: 1px solid var(--l1);
+	color: var(--t1);
+	-webkit-app-region: no-drag;
+}
+:scope .tb-rail-roster, :scope .tb-rail-pages {
+	width: 100%;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 6px;
+}
+:scope .tb-rail-roster {
+	flex: 1;
+	min-height: 0;
+	padding: 5px 0;
+	overflow: auto;
+	scrollbar-width: none;
+}
+:scope .tb-rail-pages {
+	flex: none;
+	gap: 2px;
+	padding-top: 4px;
+}
+:scope .tb-rail-button {
+	position: relative;
+	box-sizing: border-box;
+	flex: none;
+	width: 36px;
+	height: 36px;
+	padding: 0;
+	border: 0;
+	border-radius: 8px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	color: var(--t2);
+	background: transparent;
+	font: 600 12px var(--sans);
+	cursor: pointer;
+	transition: background-color 140ms, color 140ms;
+}
+:scope .tb-rail-button:hover { background: var(--l1); color: var(--t1); }
+:scope .tb-rail-button:focus-visible {
+	outline: 1px solid var(--accent-ring);
+	outline-offset: -1px;
+}
+:scope .tb-rail-icon {
+	display: flex;
+	pointer-events: none;
+}
+:scope .tb-rail-icon .ico { width: 18px; height: 18px; }
+:scope .tb-rail-avatar.is-selected::before {
+	content: "";
+	position: absolute;
+	left: -6px;
+	top: 5px;
+	bottom: 5px;
+	width: 3px;
+	border-radius: 2px;
+	background: var(--accent-ring);
+}
+:scope .tb-rail-monogram, :scope .tb-rail-photo {
+	flex: none;
+	width: 30px;
+	height: 30px;
+	pointer-events: none;
+}
+:scope .tb-rail-monogram {
+	display: grid;
+	place-items: center;
+	border-radius: 8px;
+	background: var(--l1);
+	color: var(--t1);
+}
+/* Keep the ring independent of the selection mark, intercom arrow and badges. */
+:scope .tb-rail-ring {
+	display: none;
+	position: absolute;
+	inset: -2px;
+	box-sizing: border-box;
+	border-radius: 50%;
+	pointer-events: none;
+}
+:scope .st-working > .tb-rail-ring {
+	display: block;
+	--trail: color-mix(in srgb, var(--accent-ring) 32%, transparent);
+	background: conic-gradient(var(--trail) 0%, var(--trail) 55%, var(--accent-ring) 86%,
+		color-mix(in srgb, var(--accent-ring) 70%, white) 98%, var(--trail) 100%);
+	mask-image: radial-gradient(transparent 17.5px, #000 18px);
+	animation: tb-rail-work-spin 1.6s linear infinite;
+}
+:scope .st-waiting_input > .tb-rail-ring {
+	display: block;
+	border: 2px dashed var(--orange, #cc8629);
+}
+:scope .tb-rail-status, :scope .tb-rail-count {
+	position: absolute;
+	z-index: 1;
+	pointer-events: none;
+	border: 1px solid var(--bg-3);
+}
+:scope .tb-rail-status {
+	width: 8px;
+	height: 8px;
+	right: -3px;
+	bottom: -3px;
+	border-radius: 50%;
+	background: var(--t3);
+}
+:scope .st-idle > .tb-rail-status, :scope .st-done > .tb-rail-status { background: var(--green, #4f9c72); }
+:scope .st-failed > .tb-rail-status, :scope .st-exited > .tb-rail-status { background: var(--red, #d5525a); }
+:scope .st-working > .tb-rail-status { background: var(--accent-ring); }
+:scope .st-waiting_input > .tb-rail-status { background: var(--orange, #cc8629); }
+:scope .st-offline > :is(.tb-rail-photo, .tb-rail-monogram) { opacity: .76; }
+:scope .st-done > .tb-rail-status {
+	animation: tb-rail-pulse 920ms ease-in-out infinite alternate;
+}
+:scope .tb-rail-avatar:is(.ic-in, .ic-out)::after {
+	position: absolute;
+	z-index: 1;
+	left: -4px;
+	bottom: -3px;
+	padding: 0 2px;
+	border-radius: 4px;
+	background: var(--accent-ring);
+	color: var(--bg-2);
+	font-size: 11px;
+	animation: tb-rail-pulse 560ms ease-in-out infinite alternate;
+}
+:scope .ic-in::after { content: "←"; }
+:scope .ic-out::after { content: "→"; }
+:scope .ic-in.ic-out::after { content: "↔"; }
+:scope .tb-rail-count {
+	top: -5px;
+	right: -5px;
+	min-width: 14px;
+	padding: 0 2px;
+	border-radius: 7px;
+	color: var(--t1);
+	background: var(--bg-3);
+	font: 600 10px/14px var(--sans);
+}
+:scope .tb-rail-detail {
+	max-width: 320px;
+	border: 1px solid var(--l2);
+	border-radius: 8px;
+	padding: 8px 10px;
+	background: var(--bg-3);
+	color: var(--t1);
+	font: 12px/1.5 var(--sans);
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	pointer-events: none;
+}
+@keyframes tb-rail-work-spin {
+	from { transform: rotate(0turn); }
+	to { transform: rotate(1turn); }
+}
+@keyframes tb-rail-pulse {
+	from { opacity: 1; transform: scale(1); }
+	to { opacity: .6; transform: scale(1.22); }
+}
+@media (prefers-reduced-motion: reduce) {
+	:scope .st-working > .tb-rail-ring {
+		animation: none;
+		background: none;
+		mask-image: none;
+		border: 2px solid var(--accent-ring);
+	}
+	:scope .tb-rail-avatar::after, :scope .tb-rail-status { animation: none !important; }
+	:scope .tb-rail-button { transition: none; }
+}

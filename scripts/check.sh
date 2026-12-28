@@ -37,5 +37,7 @@ printf '\n==> Team job store and CLI\n'
 python3 -B tests/job_store_test.py
 printf '\n==> Feishu ACP fixture tests\n'
 python3 -B tests/feishu_test.py
+printf '\n==> Local activity avatar generation tests\n'
+python3 -I -B tests/activity_avatars_test.py
 
 printf '\nAll checks passed.\n'

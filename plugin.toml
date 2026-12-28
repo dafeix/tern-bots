@@ -6,7 +6,7 @@ description = "Left sidebar and manager for persona bots (~/bots/<name>/) with c
 icon = "sparkle"
 host = "host.luau"
 window = "window.luau"
-styles = ["styles.css"]
+styles = ["styles.css", "blocks/activity-layout.css"]
 
 [[blocks]]
 id = "panel"
@@ -17,3 +17,7 @@ icon = "sparkle"
 id = "inbox"
 title = "大飞分身 · 回复建议"
 icon = "user"
+
+[ui.activity]
+entry = "blocks/activity-ui.luau"
+styles = ["blocks/activity.css"]

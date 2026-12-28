@@ -7,6 +7,32 @@ Tern sidebar and manager for local persona Bots in `~/bots/<name>/` and Feishu a
 - Supports `omp`, `pi`, `claude`, `codex`, and `agy` (Antigravity) agents via `lib/bots.luau`.
 - CLI dispatch bridge (`botctl.sh list` / `botctl.sh dispatch`) and Carly exports (`list_bots`, `ask_bot`, `broadcast_bots`, `tidy_auto_bots`).
 
+## 56px Bot 活动栏（macOS 实验）
+
+在命令面板运行「Bots: 切换 56px 活动栏（实验）」后，默认仍显示 Bots 主栏。点击主栏顶部「收起」（窄面板显示 `«`），或运行「Toggle Bots Sidebar」，当前标签才显示 56px 头像栏。头像栏顶部箭头恢复该标签上次的页面；底部入口直接打开团队、飞书或任务。展开主栏立即移除头像栏、归还 56px。切换标签时各自保留状态；未打开过主栏的标签不会出现头像栏。
+
+窄栏按团队顺序排列；点击定位当前工作区的 Bot，右键可选其他会话。存在本机头像缓存时，36px 按钮显示头像；缺图时显示名称缩写，状态点与会话数不变。
+
+实验默认关闭，在 Tern 1.0.5 (`84aa050`) 验证。升级 Tern 后先验证再启用；同一命令可关闭实验并恢复当前标签已收起的主栏。
+
+### 生成及热更新本机头像
+
+从干净插件源码运行（macOS、Python 3.10+ 和 Xcode Command Line Tools）：
+
+```sh
+python3 -I -B scripts/prepare-activity-avatars.py
+```
+
+生成器只读 `~/bots`，把最多 32 张 PNG、JPEG、GIF 或 WebP 的首帧转成 30×30 像素，原子替换 `~/Library/Application Support/Tern Bots Local/activity-pixels-v1.json`（目录 `0700`、文件 `0600`）。SVG、链接、超出 2 MiB 或 4096 像素边长限制、解码失败等均回退名称缩写。不改头像源文件。**不要把缓存放入插件目录、提交、同步或分享。** 这份缓存只读进 macOS 原生窗口中的活动栏，不注册资源，不进入 daemon catalog 或块状态；此设置不改变原 Bots 面板的头像行为。
+
+首次集成只安装干净源码（常用配置是目录安装时，可用 `tern plugin install "$src" --force --json`；若用 `.path`，更新链接指向干净源码，再运行 `tern plugin reload tern-bots --json`）。安装会触发插件重载。只更新头像时，再运行生成器并执行：
+
+```sh
+tern plugin reload tern-bots --json
+```
+
+不用重开窗口。插件重载会重建插件块，先保存未提交的插件草稿。只想刷新当前窗口时，也可以在命令面板把活动栏关、开各一次，但这会切换原 Bots 栏。保留活动栏但隐藏头像：将缓存文件移出固定路径，再重载；要退出实验则关闭活动栏。旧的独立头像包不应再使用，也不能作为常用插件安装源。
+
 ## 本地团队与任务
 
 - 快捷提问、带队、群发和 Carly 仅复用同项目、同窗口会话下可确认归属的空闲分块。发送失败保留输入；回执超时先核对原会话。会话菜单可固定、停靠或恢复。批量中断、清理成功的后台派单、保留所选 Bot 关闭其他空闲 Bot 应先核对名单；历史分块归属不明时跳过。

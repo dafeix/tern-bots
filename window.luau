@@ -43,6 +43,8 @@ local GIT_CACHE_TTL = 8
 local pending_git_sync: ((WindowCx) -> ())? = nil
 local policy = require("./lib/team_policy")
 local jobs = require("./blocks/team-jobs")
+local activity = require("./blocks/activity-window")
+local update_activity: ((WindowCx, any, { PaneInfo }) -> ())? = nil
 local team_actions = require("./blocks/team-actions")
 local dispatch_close: { [number]: any } = {}
 local owners: { [number]: any } = {}
@@ -736,6 +738,7 @@ local function sync_live_snapshot(cx: WindowCx, verify: boolean?)
 	local snapshot = {
 		session = tsid,
 		panels = panel_sessions(panes, tabs),
+		activity_rail = activity.enabled(),
 		live = tern.json.array(snapshot_live),
 		intercom = ic_store.snapshot(tern.now(), tsid),
 		nav = tern.json.array(collect_window_nav(tsid, panes, tabs, agents, focused, feishu_by_pane)),
@@ -748,11 +751,14 @@ local function sync_live_snapshot(cx: WindowCx, verify: boolean?)
 	if ok_f then widget_changed = update_widget_failure(tsid, raw_f) or widget_changed end
 	local key = state.key(window)
 	local previous = last_written[key]
-	local changed_feishu = not state.equal(if previous then previous.feishu else nil, feishu)
+	local changed_panel_state = not previous
+		or previous.activity_rail ~= snapshot.activity_rail
+		or not state.equal(previous.feishu, feishu)
 	local wrote_snapshot = kv_set(key, snapshot, true, verify)
 	if wrote_snapshot or widget_changed then tern.chrome.refresh() end
+	if update_activity then update_activity(cx, snapshot, panes) end
 	if wrote_snapshot then
-		if changed_feishu then
+		if changed_panel_state then
 			for _, pane in panes do
 				if pane.block == KIND then
 					-- On restart the layout can contain a restored panel before its
@@ -761,7 +767,7 @@ local function sync_live_snapshot(cx: WindowCx, verify: boolean?)
 						function()
 							cx.session:event(
 								pane.pane,
-								{ ev = "action", id = "main", act = "feishu-panes-changed", value = window }
+								{ ev = "action", id = "main", act = "window-state-changed", value = window }
 							)
 						end
 					)
@@ -2323,49 +2329,91 @@ local function send_mixed_team(cx: WindowCx, payload: any)
 	end
 end
 
--- Closes the sidebar pane once the panel has cleared its drafts, restoring the prior focus.
-local function close_sidebar(cx: WindowCx, pane: number)
+-- Only a confirmed close of a sidebar with a surviving tab becomes a fold.
+local function close_sidebar(cx: WindowCx, pane: number, page: string, name: string?, fold_only: boolean)
+	local enabled = activity.enabled()
+	if fold_only and not enabled then
+		sync_live_snapshot(cx)
+		return
+	end
 	local info = find_pane(cx, pane)
 	if not info or info.block ~= KIND then return end
+	local tab = info.tab
+	local pf = if cx.session:focused() == pane then prev_focus[pane] else nil
 	cx.layout:close(pane)
-	local pf = prev_focus[pane]
-	if pf ~= nil and find_pane(cx, pf) then cx.layout:focus(pf) end
+	local panes = cx.session:panes()
+	if find_pane(cx, pane, panes) then return end
+	if pf then
+		local prior = find_pane(cx, pf, panes)
+		if prior and prior.tab == tab then cx.layout:focus(pf) end
+	end
+	if tab and enabled then
+		for _, other in panes do
+			if other.tab == tab then
+				activity.set_folded(tab, page, name)
+				break
+			end
+		end
+	end
+	queue_snapshot(cx)
 end
 
-local function open_sidebar(cx: WindowCx, anchor: number, automatic: boolean): number?
-	local pane = cx:new_block(KIND, { cx:window_key() }, "split", {
+local function open_sidebar(cx: WindowCx, anchor: number, automatic: boolean, page: string?, name: string?): number?
+	local info = find_pane(cx, anchor)
+	if not info or not info.tab then return nil end
+	local tab = info.tab
+	local folded = activity.folded(tab)
+	if page == nil and folded then
+		page, name = folded.page, folded.bot
+	end
+	if activity.is_mounted(tab) then activity.unmount() end
+	local pane = cx:new_block(KIND, { cx:window_key(), page, name }, "split", {
 		target = anchor,
 		dir = "left",
 		ratio = SIDEBAR_RATIO,
 		focus = not automatic,
 	})
-	if pane == nil then return nil end
-	prev_focus[pane] = anchor
+	if pane ~= nil then
+		if folded then activity.set_folded(tab, nil) end
+		prev_focus[pane] = anchor
+	end
 	queue_snapshot(cx)
 	return pane
 end
 
+local function sidebar_in_tab(panes: { PaneInfo }, tab: number?): number?
+	if not tab then return nil end
+	for _, p in panes do
+		if p.block == KIND and p.tab == tab then return p.pane end
+	end
+	return nil
+end
+
+local function request_sidebar_close(cx: WindowCx, pane: number, fold_only: boolean)
+	local focused = cx.session:focused()
+	if focused and focused ~= pane then
+		prev_focus[pane] = focused
+		cx.layout:focus(pane)
+	end
+	-- The block owns confirmation and acknowledges only after drafts are cleared.
+	cx.session:event(pane, {
+		ev = "action",
+		id = "main",
+		act = if fold_only then "request-fold-sidebar" else "request-close-sidebar",
+		value = cx:window_key(),
+	})
+end
+
 local function toggle_sidebar(cx: WindowCx)
 	local f = cx.session:focused()
-	local fi = find_pane(cx, f)
-	local tab = if fi then fi.tab else nil
-	if tab == nil or f == nil then return end
-
-	local existing: number? = nil
-	for _, p in cx.session:panes() do
-		if p.block == KIND and p.tab == tab then
-			existing = p.pane
-			break
-		end
-	end
-
+	local panes = cx.session:panes()
+	local fi = find_pane(cx, f, panes)
+	if not fi or not fi.tab or not f then return end
+	local existing = sidebar_in_tab(panes, fi.tab)
 	if existing ~= nil then
-		if f == existing then
-			-- The panel confirms unsaved drafts, then posts op "close_sidebar" back to close_sidebar().
-			cx.session:event(
-				existing,
-				{ ev = "action", id = "main", act = "request-close-sidebar", value = cx:window_key() }
-			)
+		local enabled = activity.enabled()
+		if f == existing or enabled then
+			request_sidebar_close(cx, existing, enabled)
 			return
 		end
 		cx.layout:focus(existing)
@@ -2639,6 +2687,85 @@ local function try_start(cx: WindowCx, name: string, prompt: string, cwd: string
 	if not ok then cx:toast("error", "启动失败", tostring(err)) end
 end
 
+local function show_activity_page(cx: WindowCx, anchor: number, page: string?, name: string?)
+	if not open_sidebar(cx, anchor, false, page, name) then cx:toast("error", "无法恢复 Bots 主栏") end
+end
+
+local function restore_folded_sidebar(cx: WindowCx)
+	local panes = cx.session:panes()
+	local focused = cx.session:focused()
+	local info = find_pane(cx, focused, panes)
+	if focused and info and info.tab and not sidebar_in_tab(panes, info.tab) and activity.folded(info.tab) then
+		show_activity_page(cx, focused)
+	end
+end
+
+local function activity_event(ev: any, cx: WindowCx)
+	if ev.ev ~= "select" or not activity.enabled() then return end
+	local panes = cx.session:panes()
+	local focused = cx.session:focused()
+	local info = find_pane(cx, focused, panes)
+	if
+		not focused
+		or not info
+		or not info.tab
+		or not activity.is_mounted(info.tab)
+		or sidebar_in_tab(panes, info.tab)
+	then
+		return
+	end
+	if ev.key == "restore" then
+		show_activity_page(cx, focused)
+		return
+	end
+	local page = ev.key:match("^page:(%a+)$")
+	if page == "team" or page == "feishu" or page == "tasks" then
+		show_activity_page(cx, focused, page)
+		return
+	end
+	local bot = ev.key:match("^bot:(.+)$")
+	if not bot or not bots.is_bot(bot) then return end
+	if ev.value == "details" then
+		show_activity_page(cx, focused, "team", bot)
+	elseif ev.value == "launch" then
+		try_start(cx, bot, "", focused_cwd(cx))
+	else
+		local pane = tonumber(ev.value)
+		for _, entry in collect_live_bots(cx) do
+			if entry.pane == pane and entry.bot == bot then
+				local ok, why = focus_bot_pane(cx, entry.pane)
+				if not ok then cx:toast("error", "无法切换到 Bot 会话", why) end
+				sync_live_snapshot(cx)
+				return
+			end
+		end
+		cx:toast("info", "该 Bot 会话已关闭，请重新选择")
+		sync_live_snapshot(cx)
+	end
+end
+
+update_activity = function(cx, snapshot, panes)
+	local info = find_pane(cx, snapshot.focused_pane, panes)
+	local tab = if info then info.tab else nil
+	if snapshot.activity_rail and tab and not sidebar_in_tab(panes, tab) and activity.folded(tab) then
+		activity.render(tab, snapshot, activity_event, restore_folded_sidebar)
+	else
+		activity.unmount()
+	end
+end
+
+tern.command({
+	id = "activity-rail",
+	title = "Bots: 切换 56px 活动栏（实验）",
+	available = function() return tern.runtime.os == "macos" end,
+	run = function(cx)
+		local enabled = not activity.enabled()
+		activity.set_enabled(enabled)
+		if not enabled then restore_folded_sidebar(cx) end
+		sync_live_snapshot(cx)
+	end,
+})
+
 tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
 	if ev.widget ~= "bots" then return nil end
 	if ev.row == "feishu-inbox" and ev.act == "open-feishu-inbox" then
@@ -2825,6 +2952,7 @@ tern.command({
 -- Remember existing tabs so revisiting one does not undo a manual sidebar close.
 local known_tabs: { [number]: boolean } = {}
 local tabs_seeded = false
+local folds_initialized = false
 tern.timer(0, function(cx)
 	if not cx then return end
 	for _, tab in cx.session:tabs() do
@@ -2832,10 +2960,18 @@ tern.timer(0, function(cx)
 	end
 	tabs_seeded = true
 	-- window_start is not sent again on a plugin reload.
-	if not window_key then sync_live_snapshot(cx, true) end
+	if not folds_initialized then
+		activity.take_folds(cx:window_key(), true)
+		folds_initialized = true
+		sync_live_snapshot(cx, true)
+	end
 end)
 
 local function init_tab_sidebar(cx: WindowCx, tab: number, preferred: number?)
+	if activity.enabled() and activity.folded(tab) then
+		known_tabs[tab] = true
+		return
+	end
 	local anchor: number? = nil
 	for _, pane in cx.session:panes() do
 		if pane.tab == tab then
@@ -2903,6 +3039,8 @@ end
 
 -- Live tracking events
 tern.on("window_start", function(cx: WindowCx)
+	activity.take_folds(cx:window_key(), false)
+	folds_initialized = true
 	sync_live_snapshot(cx, true)
 	tern.timer(0, function(now_cx)
 		if now_cx then cleanup_dead_panes(now_cx) end
@@ -2944,10 +3082,14 @@ tern.on("unload", function(cx: WindowCx?)
 		ic_queue_timer:cancel()
 		ic_queue_timer = nil
 	end
-	if snapshot_timer and cx then sync_live_snapshot(cx, true) end
+	if cx then
+		if snapshot_timer then sync_live_snapshot(cx, true) end
+		activity.save_folds(cx:window_key())
+	end
 end)
 
 tern.on("focus", function(ev: { pane: number, tab: number }, cx: WindowCx)
+	activity.leave_tab(ev.tab)
 	if unread_state[ev.pane] ~= nil then
 		unread_state[ev.pane] = nil
 		if patch_widget_live_state(ev.pane, nil, nil, true) then tern.chrome.refresh() end
@@ -2973,6 +3115,8 @@ end)
 tern.on("tab_closed", function(ev: { tab: number }, _cx: WindowCx)
 	known_tabs[ev.tab] = nil
 	background_tabs[ev.tab] = nil
+	if activity.is_mounted(ev.tab) then activity.unmount() end
+	if activity.folded(ev.tab) then activity.set_folded(ev.tab, nil) end
 end)
 
 tern.on("pane_created", function(_ev: PaneEvent, cx: WindowCx) queue_snapshot(cx) end)
@@ -3398,7 +3542,9 @@ tern.route.link(function(link: any, cx: WindowCx)
 	elseif payload.op == "open_inbox" then
 		delegate.open(cx, if type(payload.id) == "string" and payload.id ~= "" then payload.id else nil)
 	elseif payload.op == "close_sidebar" and type(payload.pane) == "number" then
-		close_sidebar(cx, payload.pane)
+		local page = if payload.page == "tasks" or payload.page == "feishu" then payload.page else "team"
+		local name = if type(payload.bot) == "string" and bots.is_bot(payload.bot) then payload.bot else nil
+		close_sidebar(cx, payload.pane, page, name, payload.fold_only == true)
 	elseif payload.op == "focus_pane" and type(payload.pane) == "number" then
 		local focused_ok, why = focus_bot_pane(cx, payload.pane)
 		if not focused_ok then

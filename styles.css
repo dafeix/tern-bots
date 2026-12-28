@@ -624,6 +624,13 @@
 		gap: 4px;
 		min-width: 0;
 	}
+	.tb-page-bar {
+		display: flex;
+		align-items: center;
+		gap: 4px;
+	}
+	.tb-page-bar > .tb-page-tabs { flex: 1; min-width: 0; }
+	.tb-page-bar > .tb-btn { flex: none; }
 	.tb-page-tabs {
 		display: flex;
 		align-items: center;

@@ -217,6 +217,7 @@ local function refresh_window(s: any, from_event: string?): boolean
 	local next_state = {
 		window = window,
 		sid = sid,
+		activity_rail = raw ~= nil and raw.activity_rail == true,
 		live = if visible then raw.live else {},
 		intercom = if visible and type(raw.intercom) == "table" then raw.intercom else {},
 		nav = if visible then raw.nav else {},
@@ -4058,7 +4059,7 @@ local function page_tabs(s: any): any
 	local team_full = "团队 " .. tostring(#s.bots)
 	local feishu_full = "飞书 " .. tostring(#s.feishu.members)
 	local tasks_full = "任务"
-	return ui.el("div", { key = "pages", class = "tb-page-tabs" }, {
+	local pages = ui.el("div", { key = "pages", class = "tb-page-tabs" }, {
 		btn(if icon_only then tostring(#s.bots) else team_full, "open-team-tab", {
 			size = "sm",
 			variant = if s.page == "team" then "on" else "ghost",
@@ -4078,12 +4079,23 @@ local function page_tabs(s: any): any
 			title = tasks_full,
 		}),
 	})
+	local fold = if s.window_state and s.window_state.activity_rail
+		then btn(if icon_only then "«" else "收起", "request-fold-sidebar", {
+			size = "sm",
+			variant = "ghost",
+			title = "收起 Bots 主栏，显示头像栏",
+		})
+		else nil
+	return ui.el("div", { key = "page-bar", class = "tb-page-bar" }, { pages, fold })
 end
 
 local panel: BlockDef<any> = {
 	features = { "edit" },
 
 	init = function(cx, args, saved)
+		local restored = if type(saved) == "table" then saved.source else args[2]
+		local name = if type(saved) == "table" then saved.sel else args[3]
+		local selected = if type(name) == "string" and bots.is_bot(name) then name else nil
 		local s: any = {
 			cx = cx,
 			cols = cx.cols,
@@ -4096,17 +4108,15 @@ local panel: BlockDef<any> = {
 			focused_pane = nil,
 			last_failure = nil,
 			blobs = {},
-			sel = if type(saved) == "table" and type(saved.sel) == "string" then saved.sel else nil,
-			expanded = if type(saved) == "table" and type(saved.sel) == "string" then saved.sel else nil,
+			sel = selected,
+			expanded = selected,
 			show_older = {},
 			hist_page = {},
 			multi_mode = false,
 			multi_dispatch = "squad",
 			multi = {},
 			query = tf.new(""),
-			page = if type(saved) == "table" and (saved.source == "feishu" or saved.source == "tasks")
-				then saved.source
-				else "team",
+			page = if restored == "feishu" or restored == "tasks" then restored else "team",
 			runtime_hindsight_health_url = "http://localhost:8888/health",
 			tasks = {},
 			feishu = feishu.new(),
@@ -5066,7 +5076,7 @@ local panel: BlockDef<any> = {
 			cx:render()
 			return
 		end
-		if ev.ev == "action" and ev.act == "feishu-panes-changed" then
+		if ev.ev == "action" and ev.act == "window-state-changed" then
 			if refresh_window(s, if type(ev.value) == "string" then ev.value else ev.window) then cx:render() end
 			return
 		end
@@ -5118,9 +5128,18 @@ local panel: BlockDef<any> = {
 				then "feishu"
 				elseif ev.act == "open-tasks-tab" then "tasks"
 				else "team"
-			if s.page ~= page then
+			local target = if page == "team"
+					and type(ev.value) == "string"
+					and bots.is_bot(ev.value)
+				then ev.value
+				else nil
+			if s.page ~= page or target then
 				set_focus(s, nil)
 				s.page = page
+				if target then
+					s.sel, s.expanded = target, target
+					reset_hist_pages(s)
+				end
 				if page == "tasks" then tasks.refresh(s) end
 				if page == "feishu" then feishu.refresh(s) end
 				cx:render()
@@ -5274,7 +5293,9 @@ local panel: BlockDef<any> = {
 		if ev.ev ~= "action" then return end
 		local act = ev.act or ""
 		local val = if type(ev.value) == "string" then ev.value else nil
-		refresh_window(s, if act == "request-close-sidebar" then val or ev.window else ev.window)
+		local folding = act == "request-fold-sidebar"
+		local closing = folding or act == "request-close-sidebar"
+		refresh_window(s, if closing then val or ev.window else ev.window)
 		-- Native menu picks can carry the unsplit item ID instead of an action value.
 		if val == nil then
 			local menu_act, menu_val = string.match(act, "^([^=]+)=(.+)$")
@@ -5302,14 +5323,16 @@ local panel: BlockDef<any> = {
 			return
 		end
 
-		if act == "request-close-sidebar" then
+		if closing then
 			-- The window owns pane removal and focus restoration, not the block.
 			local window_key = val or ev.window or s.window
 			-- The quick-ask box holds a draft too; closing the pane would drop it.
 			local ask_dirty = string.find(s.ask.text, "%S") ~= nil
 			discard_if_dirty(s, ask_dirty or has_unsaved_changes(s.dialog), function()
 				if s.dialog then close_dialog(s) end
-				dispatch_window(s, { op = "close_sidebar", pane = s.cx.pane }, window_key)
+				local payload =
+					{ op = "close_sidebar", pane = s.cx.pane, page = s.page, bot = s.sel, fold_only = folding }
+				dispatch_window(s, payload, window_key)
 			end)
 		elseif act == "reorder-bot" then
 			move_bot(s, ev.item, ev.value)
