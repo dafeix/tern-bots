@@ -45,6 +45,12 @@ local policy = require("./lib/team_policy")
 local jobs = require("./blocks/team-jobs")
 local activity = require("./blocks/activity-window")
 local update_activity: ((WindowCx, any, { PaneInfo }) -> ())? = nil
+local reconcile_folds: ((WindowCx, { PaneInfo }?, { TabInfo }?) -> boolean)? = nil
+local init_tab_sidebar: ((WindowCx, number, number?) -> ())? = nil
+local sync_host_rails: ((WindowCx, string, any, { PaneInfo }, { TabInfo }, boolean, boolean) -> ())? = nil
+local EPOCH_PROBE_MS = 5000
+local host_tracker = activity.new_host_tracker()
+local host_epochs: { [string]: string } = host_tracker.epochs
 local team_actions = require("./blocks/team-actions")
 local dispatch_close: { [number]: any } = {}
 local owners: { [number]: any } = {}
@@ -739,6 +745,7 @@ local function sync_live_snapshot(cx: WindowCx, verify: boolean?)
 		session = tsid,
 		panels = panel_sessions(panes, tabs),
 		activity_rail = activity.enabled(),
+		window_os = tern.runtime.os,
 		live = tern.json.array(snapshot_live),
 		intercom = ic_store.snapshot(tern.now(), tsid),
 		nav = tern.json.array(collect_window_nav(tsid, panes, tabs, agents, focused, feishu_by_pane)),
@@ -753,27 +760,14 @@ local function sync_live_snapshot(cx: WindowCx, verify: boolean?)
 	local previous = last_written[key]
 	local changed_panel_state = not previous
 		or previous.activity_rail ~= snapshot.activity_rail
+		or previous.window_os ~= snapshot.window_os
 		or not state.equal(previous.feishu, feishu)
 	local wrote_snapshot = kv_set(key, snapshot, true, verify)
 	if wrote_snapshot or widget_changed then tern.chrome.refresh() end
+	if reconcile_folds then reconcile_folds(cx, panes, tabs) end
 	if update_activity then update_activity(cx, snapshot, panes) end
-	if wrote_snapshot then
-		if changed_panel_state then
-			for _, pane in panes do
-				if pane.block == KIND then
-					-- On restart the layout can contain a restored panel before its
-					-- process is ready. Its poller will read the published snapshot.
-					pcall(
-						function()
-							cx.session:event(
-								pane.pane,
-								{ ev = "action", id = "main", act = "window-state-changed", value = window }
-							)
-						end
-					)
-				end
-			end
-		end
+	if sync_host_rails then
+		sync_host_rails(cx, window, snapshot, panes, tabs, wrote_snapshot and changed_panel_state, verify == true)
 	end
 end
 local function queue_snapshot(cx: WindowCx)
@@ -2329,6 +2323,186 @@ local function send_mixed_team(cx: WindowCx, payload: any)
 	end
 end
 
+local function read_sessions_and_hosts(cx: WindowCx): ({ any }?, { any }?)
+	local ok_s, sessions = pcall(function() return cx.sessions:list() end)
+	local ok_h, hosts = pcall(function() return cx.hosts:list() end)
+	return if ok_s and type(sessions) == "table" then sessions else nil,
+		if ok_h and type(hosts) == "table" then hosts else nil
+end
+
+local function fanout_panel_events(
+	cx: WindowCx,
+	window: string,
+	rail_key: string,
+	panes: { PaneInfo },
+	target_panes: { [number]: boolean }?
+)
+	for _, pane in panes do
+		if pane.block == KIND and (target_panes == nil or target_panes[pane.pane]) then
+			if not host_tracker:panel_synced(pane.pane, rail_key) then
+				local ok = pcall(
+					function()
+						cx.session:event(
+							pane.pane,
+							{ ev = "action", id = "main", act = "window-state-changed", value = window }
+						)
+					end
+				)
+				if ok then host_tracker:mark_panel_synced(pane.pane, rail_key) end
+			end
+		end
+	end
+end
+
+local function ensure_host_epoch(
+	cx: WindowCx,
+	host_id: number,
+	host_key: string,
+	window: string,
+	need_rail: boolean,
+	rail_key: string,
+	allow_probe: boolean
+)
+	local now = tern.now()
+	if not host_tracker:should_probe(host_key, now, allow_probe) then return end
+	local gen = host_tracker:begin_epoch(host_key, now, EPOCH_PROBE_MS)
+	if not gen then return end
+	local ok = pcall(function()
+		cx.hosts
+			:send(host_id, { op = "rail_epoch", window = window }, { timeout_ms = 5000 })
+			:next(function(reply, err, next_cx)
+				local res = host_tracker:finish_epoch(
+					host_key,
+					host_id,
+					gen,
+					reply,
+					err,
+					tern.now(),
+					EPOCH_PROBE_MS,
+					need_rail,
+					rail_key
+				)
+				if res.stale then return end
+				local w = if next_cx then next_cx:window_key() else (window_key or window)
+				if res.epoch_updated and type(reply) == "table" and type(reply.epoch) == "string" then
+					activity.stamp_host_epoch(host_key, reply.epoch, w)
+				end
+				if next_cx and (res.changed_epoch or res.epoch_updated or res.need_rail_resync) then
+					if reconcile_folds then reconcile_folds(next_cx) end
+					sync_live_snapshot(next_cx)
+				end
+			end)
+	end)
+	if not ok then host_tracker:abort_epoch(host_key, gen) end
+end
+
+sync_host_rails = function(
+	cx: WindowCx,
+	window: string,
+	snapshot: any,
+	panes: { PaneInfo },
+	tabs: { TabInfo },
+	force_fanout: boolean,
+	allow_probe: boolean
+)
+	local sessions, hosts = read_sessions_and_hosts(cx)
+	local rail_key = window .. "\0" .. tostring(snapshot.activity_rail) .. "\0" .. tostring(snapshot.window_os)
+	if type(hosts) ~= "table" then
+		if force_fanout then fanout_panel_events(cx, window, rail_key, panes, nil) end
+		return
+	end
+	local _invalidated, demoted = host_tracker:sync_hosts(hosts)
+	if demoted and update_activity then update_activity(cx, snapshot, panes) end
+	local tab_session: { [number]: number } = {}
+	for _, t in tabs do
+		tab_session[t.id] = t.session
+	end
+	local session_host: { [number]: number } = {}
+	if type(sessions) == "table" then
+		for _, s in sessions do
+			if type(s) == "table" and type(s.id) == "number" and type(s.host) == "number" then
+				session_host[s.id] = s.host
+			end
+		end
+	end
+	local host_by_id: { [number]: any } = {}
+	for _, h in hosts do
+		if type(h) == "table" and type(h.id) == "number" and h.state == "connected" then host_by_id[h.id] = h end
+	end
+	local needed_hosts: { [number]: boolean } = {}
+	local panels_by_host: { [number]: { [number]: boolean } } = {}
+	for _, pane in panes do
+		if pane.block == KIND then
+			local sid = if pane.tab then tab_session[pane.tab] else nil
+			local hid = if sid ~= nil then session_host[sid] else nil
+			if hid ~= nil and host_by_id[hid] then
+				needed_hosts[hid] = true
+				host_tracker:record_panel(hid, pane.pane)
+				local bucket = panels_by_host[hid]
+				if not bucket then
+					bucket = {}
+					panels_by_host[hid] = bucket
+				end
+				bucket[pane.pane] = true
+			elseif force_fanout then
+				fanout_panel_events(cx, window, rail_key, panes, { [pane.pane] = true })
+			end
+		end
+	end
+	for hid, h in host_by_id do
+		local hk = activity.host_key_of(h)
+		if hk then
+			local need_rail = needed_hosts[hid] == true
+			if host_epochs[hk] == nil or (allow_probe and (need_rail or activity.has_host_folds(hk))) then
+				ensure_host_epoch(cx, hid, hk, window, need_rail, rail_key, allow_probe)
+			end
+		end
+	end
+	for hid in needed_hosts do
+		local host_panels = panels_by_host[hid]
+		if host_tracker:rail_synced(hid, rail_key) then
+			fanout_panel_events(cx, window, rail_key, panes, host_panels)
+		else
+			local gen = host_tracker:begin_rail(hid, rail_key)
+			if gen then
+				local hk = activity.host_key_of(host_by_id[hid])
+				local sent_ok = pcall(function()
+					cx.hosts
+						:send(hid, {
+							op = "window_rail",
+							window = window,
+							enabled = snapshot.activity_rail,
+							os = snapshot.window_os,
+						}, { timeout_ms = 5000 })
+						:next(function(reply, err, next_cx)
+							local res = host_tracker:finish_rail(hid, hk, gen, rail_key, reply, err)
+							if res.stale or not res.ok then return end
+							local w = if next_cx then next_cx:window_key() else (window_key or window)
+							if
+								res.epoch_updated
+								and hk
+								and type(reply) == "table"
+								and type(reply.epoch) == "string"
+							then
+								activity.stamp_host_epoch(hk, reply.epoch, w)
+							end
+							if next_cx then
+								if res.changed_epoch or res.epoch_updated then
+									local fold_changed = if reconcile_folds then reconcile_folds(next_cx) else false
+									fanout_panel_events(next_cx, window, rail_key, next_cx.session:panes(), host_panels)
+									if res.changed_epoch or fold_changed then sync_live_snapshot(next_cx) end
+								else
+									fanout_panel_events(next_cx, window, rail_key, next_cx.session:panes(), host_panels)
+								end
+							end
+						end)
+				end)
+				if not sent_ok then host_tracker:abort_rail(hid, gen, rail_key) end
+			end
+		end
+	end
+end
+
 -- Only a confirmed close of a sidebar with a surviving tab becomes a fold.
 local function close_sidebar(cx: WindowCx, pane: number, page: string, name: string?, fold_only: boolean)
 	local enabled = activity.enabled()
@@ -2350,7 +2524,9 @@ local function close_sidebar(cx: WindowCx, pane: number, page: string, name: str
 	if tab and enabled then
 		for _, other in panes do
 			if other.tab == tab then
-				activity.set_folded(tab, page, name)
+				local sessions, hosts = read_sessions_and_hosts(cx)
+				local meta = activity.capture_tab(tab, cx.session:tabs(), panes, sessions, hosts, host_epochs)
+				activity.set_folded(tab, page, name, meta, cx:window_key())
 				break
 			end
 		end
@@ -2374,7 +2550,7 @@ local function open_sidebar(cx: WindowCx, anchor: number, automatic: boolean, pa
 		focus = not automatic,
 	})
 	if pane ~= nil then
-		if folded then activity.set_folded(tab, nil) end
+		if folded then activity.set_folded(tab, nil, nil, nil, cx:window_key()) end
 		prev_focus[pane] = anchor
 	end
 	queue_snapshot(cx)
@@ -2953,9 +3129,42 @@ tern.command({
 local known_tabs: { [number]: boolean } = {}
 local tabs_seeded = false
 local folds_initialized = false
+local reconciling_folds = false
+reconcile_folds = function(cx: WindowCx, panes: { PaneInfo }?, tabs: { TabInfo }?): boolean
+	if reconciling_folds then return false end
+	if not activity.has_pending() and not activity.has_active() then return false end
+	reconciling_folds = true
+	local live_panes = panes or cx.session:panes()
+	local live_tabs = tabs or cx.session:tabs()
+	local ok, changed, rejected_tabs = pcall(function(): (boolean, { number })
+		local sessions, hosts = read_sessions_and_hosts(cx)
+		return activity.reconcile(live_tabs, live_panes, sessions, hosts, cx:window_key(), host_epochs)
+	end)
+	reconciling_folds = false
+	if not ok then return false end
+	if changed then
+		for _, tab in live_tabs do
+			if activity.folded(tab.id) then known_tabs[tab.id] = true end
+		end
+	end
+	if folds_initialized and init_tab_sidebar and #rejected_tabs > 0 then
+		local live_set: { [number]: boolean } = {}
+		for _, tab in live_tabs do
+			live_set[tab.id] = true
+		end
+		for _, tab_id in rejected_tabs do
+			if live_set[tab_id] and not background_tabs[tab_id] and not spawning_background_tab then
+				known_tabs[tab_id] = nil
+				init_tab_sidebar(cx, tab_id)
+			end
+		end
+	end
+	return changed
+end
 tern.timer(0, function(cx)
 	if not cx then return end
-	for _, tab in cx.session:tabs() do
+	local tabs = cx.session:tabs()
+	for _, tab in tabs do
 		known_tabs[tab.id] = true
 	end
 	tabs_seeded = true
@@ -2963,15 +3172,19 @@ tern.timer(0, function(cx)
 	if not folds_initialized then
 		activity.take_folds(cx:window_key(), true)
 		folds_initialized = true
+		if reconcile_folds then reconcile_folds(cx, nil, tabs) end
 		sync_live_snapshot(cx, true)
 	end
 end)
 
-local function init_tab_sidebar(cx: WindowCx, tab: number, preferred: number?)
+init_tab_sidebar = function(cx: WindowCx, tab: number, preferred: number?)
+	if not folds_initialized then return end
+	if activity.has_pending() and reconcile_folds then reconcile_folds(cx) end
 	if activity.enabled() and activity.folded(tab) then
 		known_tabs[tab] = true
 		return
 	end
+	if activity.has_pending_for(tab) then return end
 	local anchor: number? = nil
 	for _, pane in cx.session:panes() do
 		if pane.tab == tab then
@@ -3041,6 +3254,7 @@ end
 tern.on("window_start", function(cx: WindowCx)
 	activity.take_folds(cx:window_key(), false)
 	folds_initialized = true
+	if reconcile_folds then reconcile_folds(cx) end
 	sync_live_snapshot(cx, true)
 	tern.timer(0, function(now_cx)
 		if now_cx then cleanup_dead_panes(now_cx) end
@@ -3084,7 +3298,12 @@ tern.on("unload", function(cx: WindowCx?)
 	end
 	if cx then
 		if snapshot_timer then sync_live_snapshot(cx, true) end
-		activity.save_folds(cx:window_key())
+		local window = cx:window_key()
+		if activity.has_active() then
+			local sessions, hosts = read_sessions_and_hosts(cx)
+			activity.refresh_folds(cx.session:tabs(), cx.session:panes(), sessions, hosts, window, host_epochs)
+		end
+		activity.save_folds(window)
 	end
 end)
 
@@ -3100,26 +3319,41 @@ tern.on("focus", function(ev: { pane: number, tab: number }, cx: WindowCx)
 		return
 	end
 	-- Daemon-created tabs, including a new session's first tab, may not emit tab_created.
-	if tabs_seeded and not known_tabs[ev.tab] and not background_tabs[ev.tab] and not spawning_background_tab then
+	if
+		tabs_seeded
+		and init_tab_sidebar
+		and not known_tabs[ev.tab]
+		and not background_tabs[ev.tab]
+		and not spawning_background_tab
+	then
 		init_tab_sidebar(cx, ev.tab, ev.pane)
 	end
 	queue_snapshot(cx)
 end)
 
 tern.on("tab_created", function(ev: { tab: number }, cx: WindowCx)
-	if not known_tabs[ev.tab] and not background_tabs[ev.tab] and not spawning_background_tab then
+	if not folds_initialized then return end
+	if init_tab_sidebar and not known_tabs[ev.tab] and not background_tabs[ev.tab] and not spawning_background_tab then
 		init_tab_sidebar(cx, ev.tab, cx.session:focused())
 	end
 end)
 
-tern.on("tab_closed", function(ev: { tab: number }, _cx: WindowCx)
+tern.on("tab_closed", function(ev: { tab: number }, cx: WindowCx)
 	known_tabs[ev.tab] = nil
 	background_tabs[ev.tab] = nil
 	if activity.is_mounted(ev.tab) then activity.unmount() end
-	if activity.folded(ev.tab) then activity.set_folded(ev.tab, nil) end
+	if activity.folded(ev.tab) or activity.has_pending() then
+		activity.set_folded(ev.tab, nil, nil, nil, cx:window_key())
+	end
 end)
 
-tern.on("pane_created", function(_ev: PaneEvent, cx: WindowCx) queue_snapshot(cx) end)
+tern.on("pane_created", function(_ev: PaneEvent, cx: WindowCx)
+	if activity.has_active() then
+		local sessions, hosts = read_sessions_and_hosts(cx)
+		activity.refresh_folds(cx.session:tabs(), cx.session:panes(), sessions, hosts, cx:window_key(), host_epochs)
+	end
+	queue_snapshot(cx)
+end)
 
 tern.on("command_finished", function(ev: CommandFinishedEvent, cx: WindowCx)
 	if ev.status == 0 or not ev.line or ev.line == "" then return end
@@ -3238,6 +3472,7 @@ tern.on("agent_finished", function(ev: AgentFinishedEvent, cx: WindowCx)
 end)
 
 tern.on("pane_closed", function(ev: any, cx: WindowCx)
+	host_tracker:forget_pane(ev.pane)
 	jobs.event(cx, ev.pane, "closed")
 	prev_focus[ev.pane] = nil
 	pane_home[ev.pane], parked_home[ev.pane] = nil, nil
@@ -3250,11 +3485,16 @@ tern.on("pane_closed", function(ev: any, cx: WindowCx)
 			break
 		end
 	end
+	if activity.has_active() then
+		local sessions, hosts = read_sessions_and_hosts(cx)
+		activity.refresh_folds(cx.session:tabs(), cx.session:panes(), sessions, hosts, cx:window_key(), host_epochs)
+	end
 	if state.widget_evict_pane(widget_cache, ev.pane, bots.is_recent_failure) then tern.chrome.refresh() end
 	sync_live_snapshot(cx)
 end)
 tern.on("session_ended", function(ev: SessionEndedEvent, cx: WindowCx)
 	local ended_id = ev.session
+	activity.clear_session(ended_id, cx:window_key())
 	kv_set(state.failure_key(cx:window_key(), ended_id), nil)
 	if state.widget_evict_session(widget_cache, ended_id, bots.is_recent_failure) then tern.chrome.refresh() end
 	sync_live_snapshot(cx)

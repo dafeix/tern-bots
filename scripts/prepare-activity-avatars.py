@@ -16,7 +16,9 @@ DEFAULTS = ("avatar.png", "avatar.jpg", "avatar.jpeg", "avatar.webp", "avatar.gi
 PNG = b"\x89PNG\r\n\x1a\n"
 MAX_INPUT = 2 * 1024 * 1024
 MAX_IMAGES = 32
-MAX_OUTPUT = 256 * 1024
+MAX_FRAMES = 256
+MAX_OUTPUT = 2 * 1024 * 1024
+EXPRESSION_FRAMES = ("blink", "work-1", "work-2", "wait-1", "wait-2", "done-1", "done-2", "talk", "error")
 HELPER = Path(__file__).with_name("activity-avatar-pixels.swift")
 
 
@@ -59,6 +61,25 @@ def avatar_source(bot):
     return None
 
 
+def expression_sources(bot):
+    avatars_dir = bot / "avatars"
+    try:
+        info = avatars_dir.lstat()
+    except FileNotFoundError:
+        return []
+    if not stat.S_ISDIR(info.st_mode):
+        return []
+    found = []
+    for expr in EXPRESSION_FRAMES:
+        file = avatars_dir / f"{expr}.png"
+        try:
+            file.lstat()
+        except FileNotFoundError:
+            continue
+        found.append((expr, file))
+    return found
+
+
 def supported_raster(data):
     return (data.startswith((PNG, b"\xff\xd8\xff", b"GIF87a", b"GIF89a"))
             or data.startswith(b"RIFF") and data[8:12] == b"WEBP")
@@ -76,7 +97,7 @@ def decode(batch):
     lines = proc.stdout.decode("ascii").splitlines()
     if len(lines) != len(batch):
         raise ValueError("unexpected ImageIO decoder reply")
-    return {name: hexes for (name, _), hexes in zip(batch, lines) if hexes}
+    return {key: hexes for (key, _), hexes in zip(batch, lines) if hexes}
 
 
 def prepare(bots, output):
@@ -87,9 +108,13 @@ def prepare(bots, output):
         raise ValueError("cache directory must be a real directory owned by you and private (chmod 700)")
     entries = sorted(entry for entry in bots.iterdir() if valid_bot(entry)) if bots.exists() else []
     pixels = {}
+    frames = {}
+    frame_count = 0
     with tempfile.TemporaryDirectory(dir=parent) as work:
         scratch = Path(work)
         batch = []
+        frame_batch = []
+        # Decode base avatars first so expression frames never starve another Bot's static avatar.
         for bot in entries:
             try:
                 source = avatar_source(bot)
@@ -100,7 +125,7 @@ def prepare(bots, output):
                 continue
             if not supported_raster(data):
                 continue
-            file = scratch / str(len(batch))
+            file = scratch / f"b{len(batch)}"
             file.write_bytes(data)
             batch.append((bot.name, file))
             if len(batch) == MAX_IMAGES - len(pixels):
@@ -110,7 +135,32 @@ def prepare(bots, output):
                     break
         if batch:
             pixels.update(decode(batch))
-        payload = json.dumps({"pixels": pixels}, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        queued_frames = 0
+        for bot in entries:
+            if queued_frames >= MAX_FRAMES:
+                break
+            for expr, source in expression_sources(bot):
+                if queued_frames >= MAX_FRAMES:
+                    break
+                try:
+                    data = read_regular(source, MAX_INPUT)
+                except (OSError, ValueError):
+                    continue
+                if not supported_raster(data):
+                    continue
+                file = scratch / f"f{queued_frames}"
+                file.write_bytes(data)
+                frame_batch.append(((bot.name, expr), file))
+                queued_frames += 1
+        if frame_batch:
+            decoded_frames = decode(frame_batch)
+            for (bot_name, expr), hexes in decoded_frames.items():
+                frames.setdefault(bot_name, {})[expr] = hexes
+                frame_count += 1
+        data_out = {"pixels": pixels}
+        if frames:
+            data_out["frames"] = frames
+        payload = json.dumps(data_out, ensure_ascii=True, separators=(",", ":")).encode("ascii")
         if len(payload) > MAX_OUTPUT:
             raise ValueError("pixel cache exceeds size limit")
         # The temporary file and destination live on the same filesystem.
@@ -118,7 +168,7 @@ def prepare(bots, output):
         with os.fdopen(fd, "wb") as file:
             file.write(payload)
         os.replace(temp, output)
-    return len(pixels), len(entries)
+    return len(pixels), len(entries), frame_count
 
 
 def main():
@@ -128,12 +178,12 @@ def main():
     if sys.platform != "darwin":
         parser.error("this generator requires macOS ImageIO and Xcode Command Line Tools")
     try:
-        images, members = prepare(args.bots_dir.expanduser(), Path.home() / PIXEL_FILE)
+        images, members, frame_count = prepare(args.bots_dir.expanduser(), Path.home() / PIXEL_FILE)
     except subprocess.SubprocessError:
         parser.exit(1, "Pixel cache not changed: Swift/ImageIO failed; check xcode-select and Xcode Command Line Tools.\n")
     except (OSError, ValueError) as error:
         parser.exit(1, f"Pixel cache not changed: {error}\n")
-    print(f"Window-local cache: {images} avatars, {members - images} fallbacks.")
+    print(f"Window-local cache: {images} avatars, {frame_count} frames, {members - images} fallbacks.")
 
 
 if __name__ == "__main__":

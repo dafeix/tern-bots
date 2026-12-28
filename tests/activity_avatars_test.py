@@ -29,8 +29,12 @@ def png(rgba, width=120, height=90):
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
+def read_cache(output):
+    return json.loads(output.read_bytes())
+
+
 def read_pixels(output):
-    return json.loads(output.read_bytes())["pixels"]
+    return read_cache(output)["pixels"]
 
 
 @unittest.skipUnless(sys.platform == "darwin", "macOS ImageIO is required")
@@ -55,7 +59,7 @@ class AvatarCacheTests(unittest.TestCase):
 
             custom.write_bytes(png(photo))
             output = root / avatars.PIXEL_FILE
-            self.assertEqual(avatars.prepare(root / "bots", output), (1, 1))
+            self.assertEqual(avatars.prepare(root / "bots", output), (1, 1, 0))
             self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(output.parent.stat().st_mode), 0o700)
             rgba = bytes.fromhex(read_pixels(output)[bot.name])
@@ -72,13 +76,13 @@ class AvatarCacheTests(unittest.TestCase):
             with output.open("rb") as before:
                 old = before.read()
                 custom.unlink()
-                self.assertEqual(avatars.prepare(root / "bots", output), (1, 1))
+                self.assertEqual(avatars.prepare(root / "bots", output), (1, 1, 0))
                 before.seek(0)
                 self.assertEqual(before.read(), old, "existing reader saw a partial replacement")
             self.assertEqual(read_pixels(output), {bot.name: "d23c50ff" * 900})
             self.assertEqual(default.read_bytes(), first)
             default.unlink()
-            self.assertEqual(avatars.prepare(root / "bots", output), (0, 1))
+            self.assertEqual(avatars.prepare(root / "bots", output), (0, 1, 0))
             self.assertEqual(read_pixels(output), {})
 
     def test_unsafe_and_invisible_images_are_absent(self):
@@ -114,7 +118,7 @@ class AvatarCacheTests(unittest.TestCase):
                     file.write_bytes(source.read_bytes())
             (root / "bots" / "alias").symlink_to(root / "bots" / "valid", target_is_directory=True)
             output = root / avatars.PIXEL_FILE
-            self.assertEqual(avatars.prepare(root / "bots", output), (1, len(names)))
+            self.assertEqual(avatars.prepare(root / "bots", output), (1, len(names), 0))
             self.assertEqual(read_pixels(output), {"valid": "0a141eff" * 900})
 
     def test_rejects_nonprivate_or_linked_cache_directory(self):
@@ -134,6 +138,61 @@ class AvatarCacheTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 avatars.prepare(root / "bots", output)
             self.assertFalse(output.exists())
+
+    def test_expression_frames_ten_bots_and_unsafe_frame_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bots_dir = root / "bots"
+            outsider = root / "outsider.png"
+            outsider.write_bytes(png((1, 2, 3, 255)))
+            frame_bytes = {
+                expr: png((idx * 20, 90, 150, 255))
+                for idx, expr in enumerate(avatars.EXPRESSION_FRAMES)
+            }
+            for i in range(10):
+                bot = bots_dir / f"bot-{i:02d}"
+                expr_dir = bot / "avatars"
+                expr_dir.mkdir(parents=True)
+                (bot / "SOUL.md").touch()
+                (bot / "avatar.png").write_bytes(png((200, 100, i * 20, 255)))
+                for expr, data in frame_bytes.items():
+                    (expr_dir / f"{expr}.png").write_bytes(data)
+            # Bot with unsafe/broken/unknown expression frames falls back cleanly.
+            unsafe = bots_dir / "unsafe"
+            unsafe_dir = unsafe / "avatars"
+            unsafe_dir.mkdir(parents=True)
+            (unsafe / "SOUL.md").touch()
+            (unsafe / "avatar.png").write_bytes(png((10, 20, 30, 255)))
+            (unsafe_dir / "blink.png").symlink_to(outsider)
+            (unsafe_dir / "work-1.png").write_bytes(avatars.PNG + b"broken")
+            (unsafe_dir / "work-2.png").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+            (unsafe_dir / "unknown.png").write_bytes(outsider.read_bytes())
+            # Bot whose avatars/ directory itself is a symlink is ignored for frames.
+            linked_dir_bot = bots_dir / "linked-dir"
+            linked_dir_bot.mkdir(parents=True)
+            (linked_dir_bot / "SOUL.md").touch()
+            (linked_dir_bot / "avatar.png").write_bytes(png((30, 40, 50, 255)))
+            real_frames = root / "real-frames"
+            real_frames.mkdir()
+            (real_frames / "blink.png").write_bytes(outsider.read_bytes())
+            (linked_dir_bot / "avatars").symlink_to(real_frames, target_is_directory=True)
+
+            output = root / avatars.PIXEL_FILE
+            images, members, frame_count = avatars.prepare(bots_dir, output)
+            self.assertEqual((images, members, frame_count), (12, 12, 90))
+            self.assertLessEqual(output.stat().st_size, avatars.MAX_OUTPUT)
+            cache = read_cache(output)
+            self.assertEqual(len(cache["pixels"]), 12)
+            self.assertEqual(len(cache["frames"]), 10)
+            for i in range(10):
+                entry = cache["frames"][f"bot-{i:02d}"]
+                self.assertEqual(set(entry.keys()), set(avatars.EXPRESSION_FRAMES))
+                for expr, hex_val in entry.items():
+                    self.assertEqual(len(hex_val), 30 * 30 * 8)
+            self.assertNotIn("unsafe", cache["frames"])
+            self.assertNotIn("linked-dir", cache["frames"])
+            self.assertIn("unsafe", cache["pixels"])
+            self.assertIn("linked-dir", cache["pixels"])
 
 
 if __name__ == "__main__":

@@ -69,10 +69,33 @@
 	border-radius: 2px;
 	background: var(--accent-ring);
 }
+:scope .tb-rail-stage {
+	position: relative;
+	z-index: 0;
+	flex: none;
+	width: 30px;
+	height: 30px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	transform-origin: 50% 65%;
+	pointer-events: none;
+}
 :scope .tb-rail-monogram, :scope .tb-rail-photo {
 	flex: none;
 	width: 30px;
 	height: 30px;
+	pointer-events: none;
+}
+:scope .tb-rail-photo {
+	position: relative;
+	z-index: 0;
+}
+:scope .tb-rail-frame-b {
+	position: absolute;
+	inset: 0;
+	z-index: 1;
+	opacity: 0;
 	pointer-events: none;
 }
 :scope .tb-rail-monogram {
@@ -121,7 +144,48 @@
 :scope .st-failed > .tb-rail-status, :scope .st-exited > .tb-rail-status { background: var(--red, #d5525a); }
 :scope .st-working > .tb-rail-status { background: var(--accent-ring); }
 :scope .st-waiting_input > .tb-rail-status { background: var(--orange, #cc8629); }
-:scope .st-offline > :is(.tb-rail-photo, .tb-rail-monogram) { opacity: .76; }
+:scope .st-offline > .tb-rail-stage { opacity: .76; }
+:scope .st-idle > .tb-rail-stage {
+	animation: tb-rail-av-idle 7.2s ease-in-out infinite;
+}
+:scope .st-idle .tb-rail-frame-b {
+	animation: tb-rail-expr-blink 4.4s linear infinite;
+}
+:scope .st-working > .tb-rail-stage {
+	animation: tb-rail-av-work 2.4s ease-in-out infinite;
+}
+:scope .st-working .tb-rail-frame-b {
+	animation: tb-rail-expr-work 2.4s linear infinite;
+}
+:scope .st-waiting_input > .tb-rail-stage {
+	animation: tb-rail-av-wait 2.5s ease-in-out infinite;
+}
+:scope .st-waiting_input .tb-rail-frame-b {
+	animation: tb-rail-expr-wait 1.25s linear infinite;
+}
+:scope .st-done > .tb-rail-stage {
+	animation: tb-rail-av-done 3.2s cubic-bezier(0.34, 1.56, 0.64, 1) infinite;
+}
+:scope .st-done .tb-rail-frame-b {
+	animation: tb-rail-expr-done 1.9s linear infinite;
+}
+:scope .st-exited > .tb-rail-stage, :scope .st-failed > .tb-rail-stage {
+	transform: translateY(0.6px) rotate(3.5deg);
+	filter: saturate(0.84) brightness(0.95);
+}
+:scope .ic-out > .tb-rail-stage {
+	animation: tb-rail-av-talk-out 1.04s ease-in-out infinite;
+}
+:scope .ic-in > .tb-rail-stage {
+	animation: tb-rail-av-talk-in 1.2s ease-in-out infinite;
+}
+:scope .ic-out .tb-rail-frame-b, :scope .ic-in .tb-rail-frame-b {
+	animation: tb-rail-expr-talk 0.52s linear infinite;
+}
+:scope .av-p1 > .tb-rail-stage, :scope .av-p1 .tb-rail-frame-b { animation-delay: -1.1s; }
+:scope .av-p2 > .tb-rail-stage, :scope .av-p2 .tb-rail-frame-b { animation-delay: -2.3s; }
+:scope .av-p3 > .tb-rail-stage, :scope .av-p3 .tb-rail-frame-b { animation-delay: -3.5s; }
+:scope .av-p4 > .tb-rail-stage, :scope .av-p4 .tb-rail-frame-b { animation-delay: -4.7s; }
 :scope .st-done > .tb-rail-status {
 	animation: tb-rail-pulse 920ms ease-in-out infinite alternate;
 }
@@ -170,7 +234,66 @@
 	from { opacity: 1; transform: scale(1); }
 	to { opacity: .6; transform: scale(1.22); }
 }
+@keyframes tb-rail-av-idle {
+	0%, 100% { transform: translateY(0) scale(1); }
+	50% { transform: translateY(-0.5px) scale(1.01); }
+}
+@keyframes tb-rail-av-work {
+	0%, 100% { transform: translateY(0) rotate(0deg); }
+	25% { transform: translateY(-0.8px) rotate(-1.5deg); }
+	52% { transform: translateY(0.3px) rotate(0deg); }
+	76% { transform: translateY(-0.8px) rotate(1.8deg); }
+}
+@keyframes tb-rail-av-wait {
+	0%, 56%, 100% { transform: translateY(0) rotate(0deg) scale(1); }
+	66% { transform: translateY(-1.4px) rotate(-4deg) scale(1.04); }
+	78% { transform: translateY(-1.4px) rotate(4deg) scale(1.04); }
+}
+@keyframes tb-rail-av-done {
+	0%, 62%, 100% { transform: translateY(0) scale(1); }
+	74% { transform: translateY(-1.8px) scale(1.04); }
+	86% { transform: translateY(0.3px) scale(0.99); }
+}
+@keyframes tb-rail-av-talk-out {
+	0%, 100% { transform: translateX(0) rotate(0deg); }
+	45% { transform: translateX(1px) translateY(-0.6px) rotate(2.2deg); }
+}
+@keyframes tb-rail-av-talk-in {
+	0%, 100% { transform: translateX(0) rotate(0deg); }
+	45% { transform: translateX(-0.9px) translateY(-0.4px) rotate(-2.2deg); }
+}
+@keyframes tb-rail-expr-blink {
+	0%, 93% { opacity: 0; }
+	93.2%, 97.4% { opacity: 1; }
+	97.6%, 100% { opacity: 0; }
+}
+@keyframes tb-rail-expr-work {
+	0%, 51.8% { opacity: 0; }
+	52%, 99.8% { opacity: 1; }
+	100% { opacity: 0; }
+}
+@keyframes tb-rail-expr-wait {
+	0%, 49.8% { opacity: 0; }
+	50%, 99.8% { opacity: 1; }
+	100% { opacity: 0; }
+}
+@keyframes tb-rail-expr-talk {
+	0%, 45.8% { opacity: 0; }
+	46%, 91.8% { opacity: 1; }
+	92%, 100% { opacity: 0; }
+}
+@keyframes tb-rail-expr-done {
+	0%, 53.8% { opacity: 0; }
+	54%, 99.8% { opacity: 1; }
+	100% { opacity: 0; }
+}
 @media (prefers-reduced-motion: reduce) {
+	:scope .tb-rail-stage, :scope .tb-rail-frame-b {
+		animation: none !important;
+		transform: none;
+		filter: none;
+	}
+	:scope .tb-rail-frame-b { display: none !important; }
 	:scope .st-working > .tb-rail-ring {
 		animation: none;
 		background: none;

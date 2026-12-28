@@ -192,6 +192,28 @@ local function ensure_page_heads(s: any, h: any, page_items: { any })
 	end
 end
 
+local window_rail: { [string]: { enabled: boolean, os: string? } } = {}
+
+local function activity_rail_enabled(window: string, raw: any): boolean
+	local pushed = window_rail[window]
+	if pushed ~= nil then
+		if type(pushed.os) == "string" and pushed.os ~= "macos" then return false end
+		if tern.runtime ~= nil and tern.runtime.os == "macos" then
+			local ok, pref = pcall(tern.kv.get, "activity_rail")
+			return ok and type(pref) == "table" and pref.enabled == true
+		end
+		return pushed.enabled == true
+	end
+	if type(raw) == "table" and type(raw.window_os) == "string" and raw.window_os ~= "macos" then return false end
+	if tern.runtime ~= nil and tern.runtime.os == "macos" then
+		local ok, pref = pcall(tern.kv.get, "activity_rail")
+		return ok and type(pref) == "table" and pref.enabled == true
+	end
+	-- Remote non-macOS hosts must wait for a live window_rail message instead
+	-- of trusting a potentially stale activity_rail boolean in KV.
+	return false
+end
+
 local function refresh_window(s: any, from_event: string?): boolean
 	local window: string = from_event or s.window
 	local panel_id = tostring(s.cx.pane)
@@ -217,7 +239,7 @@ local function refresh_window(s: any, from_event: string?): boolean
 	local next_state = {
 		window = window,
 		sid = sid,
-		activity_rail = raw ~= nil and raw.activity_rail == true,
+		activity_rail = activity_rail_enabled(window, raw),
 		live = if visible then raw.live else {},
 		intercom = if visible and type(raw.intercom) == "table" then raw.intercom else {},
 		nav = if visible then raw.nav else {},
@@ -6066,5 +6088,14 @@ local panel: BlockDef<any> = {
 		cx:render()
 	end,
 }
+
+panel.set_window_rail = function(window: string, enabled: boolean, win_os: string?)
+	window_rail[window] = {
+		enabled = enabled == true,
+		os = if type(win_os) == "string" and win_os ~= "" then win_os else nil,
+	}
+end
+
+panel.has_window_rail = function(window: string): boolean return window_rail[window] ~= nil end
 
 return panel

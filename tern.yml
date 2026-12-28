@@ -38,5 +38,6 @@ globals:
   tern.route.link: { any: true }
   tern.route.open: { any: true }
   tern.runtime.os: { property: read-only }
+  tern.sha256: { args: [{ type: string }] }
   tern.timer: { args: [{ type: number }, { type: function }] }
   tern.ui: { any: true }
