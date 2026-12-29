@@ -4205,16 +4205,8 @@ local panel: BlockDef<any> = {
 			delegate = delegate.init(),
 			ask = tf.new(""),
 			window = args[1] or "",
-			initial_window = if expected_sid ~= nil
-					and type(args[1]) == "string"
-					and args[1] ~= ""
-				then args[1]
-				else nil,
-			initial_sid = if expected_sid ~= nil
-					and type(args[1]) == "string"
-					and args[1] ~= ""
-				then expected_sid
-				else nil,
+			initial_window = if expected_sid ~= nil and type(args[1]) == "string" then args[1] else nil,
+			initial_sid = if expected_sid ~= nil and type(args[1]) == "string" then expected_sid else nil,
 			discover_after = 0,
 			avatar_cache = {},
 			expr_cache = {},
