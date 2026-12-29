@@ -63,15 +63,15 @@ class AvatarCacheTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(output.parent.stat().st_mode), 0o700)
             rgba = bytes.fromhex(read_pixels(output)[bot.name])
-            self.assertEqual(len(rgba), 30 * 30 * 4)
+            self.assertEqual(len(rgba), 42 * 42 * 4)
 
             def pixel(x, y):
-                offset = (30 * y + x) * 4
+                offset = (42 * y + x) * 4
                 return tuple(rgba[offset:offset + 4])
 
-            self.assertEqual(pixel(2, 6), (50, 60, 180, 255))
-            self.assertEqual(pixel(27, 6), (50, 60, 180, 255))
-            for actual, expected in zip(pixel(15, 24), (60, 180, 50, 128)):
+            self.assertEqual(pixel(3, 8), (50, 60, 180, 255))
+            self.assertEqual(pixel(38, 8), (50, 60, 180, 255))
+            for actual, expected in zip(pixel(21, 34), (60, 180, 50, 128)):
                 self.assertLessEqual(abs(actual - expected), 1)
             with output.open("rb") as before:
                 old = before.read()
@@ -79,7 +79,7 @@ class AvatarCacheTests(unittest.TestCase):
                 self.assertEqual(avatars.prepare(root / "bots", output), (1, 1, 0))
                 before.seek(0)
                 self.assertEqual(before.read(), old, "existing reader saw a partial replacement")
-            self.assertEqual(read_pixels(output), {bot.name: "d23c50ff" * 900})
+            self.assertEqual(read_pixels(output), {bot.name: "d23c50ff" * 1764})
             self.assertEqual(default.read_bytes(), first)
             default.unlink()
             self.assertEqual(avatars.prepare(root / "bots", output), (0, 1, 0))
@@ -119,7 +119,7 @@ class AvatarCacheTests(unittest.TestCase):
             (root / "bots" / "alias").symlink_to(root / "bots" / "valid", target_is_directory=True)
             output = root / avatars.PIXEL_FILE
             self.assertEqual(avatars.prepare(root / "bots", output), (1, len(names), 0))
-            self.assertEqual(read_pixels(output), {"valid": "0a141eff" * 900})
+            self.assertEqual(read_pixels(output), {"valid": "0a141eff" * 1764})
 
     def test_rejects_nonprivate_or_linked_cache_directory(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -188,11 +188,38 @@ class AvatarCacheTests(unittest.TestCase):
                 entry = cache["frames"][f"bot-{i:02d}"]
                 self.assertEqual(set(entry.keys()), set(avatars.EXPRESSION_FRAMES))
                 for expr, hex_val in entry.items():
-                    self.assertEqual(len(hex_val), 30 * 30 * 8)
+                    self.assertEqual(len(hex_val), 42 * 42 * 8)
             self.assertNotIn("unsafe", cache["frames"])
             self.assertNotIn("linked-dir", cache["frames"])
             self.assertIn("unsafe", cache["pixels"])
             self.assertIn("linked-dir", cache["pixels"])
+
+    def test_preserves_42x42_high_frequency_detail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bot = root / "bots" / "detail"
+            bot.mkdir(parents=True)
+            (bot / "SOUL.md").touch()
+            # 42x42 1px alternating red/green vertical stripes would collapse if downsampled to 30x30.
+            (bot / "avatar.png").write_bytes(
+                png(lambda x, _y: (255, 0, 0, 255) if x % 2 == 0 else (0, 255, 0, 255), width=42, height=42)
+            )
+            output = root / avatars.PIXEL_FILE
+            self.assertEqual(avatars.prepare(root / "bots", output), (1, 1, 0))
+            rgba = bytes.fromhex(read_pixels(output)["detail"])
+            self.assertEqual(len(rgba), 42 * 42 * 4)
+            # Check center row alternates cleanly between red-dominant and green-dominant pixels.
+            for x in range(42):
+                offset = (42 * 21 + x) * 4
+                r, g, b, a = rgba[offset:offset + 4]
+                self.assertEqual(a, 255)
+                if x % 2 == 0:
+                    self.assertGreater(r, 200)
+                    self.assertLess(g, 55)
+                else:
+                    self.assertGreater(g, 200)
+                    self.assertLess(r, 55)
+                self.assertLess(b, 55)
 
 
 if __name__ == "__main__":

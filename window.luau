@@ -705,7 +705,7 @@ local function remember_pick(payload: { [string]: any })
 	if payload.pick == true and launch.agent then bots.remember_launch(payload.bot, launch.agent, launch.model) end
 end
 
-local function sync_live_snapshot(cx: WindowCx, verify: boolean?)
+local function sync_live_snapshot(cx: WindowCx, verify: boolean?, skip_reconcile: boolean?)
 	if snapshot_timer then
 		snapshot_timer:cancel()
 		snapshot_timer = nil
@@ -764,7 +764,7 @@ local function sync_live_snapshot(cx: WindowCx, verify: boolean?)
 		or not state.equal(previous.feishu, feishu)
 	local wrote_snapshot = kv_set(key, snapshot, true, verify)
 	if wrote_snapshot or widget_changed then tern.chrome.refresh() end
-	if reconcile_folds then reconcile_folds(cx, panes, tabs) end
+	if not skip_reconcile and reconcile_folds then reconcile_folds(cx, panes, tabs) end
 	if update_activity then update_activity(cx, snapshot, panes) end
 	if sync_host_rails then
 		sync_host_rails(cx, window, snapshot, panes, tabs, wrote_snapshot and changed_panel_state, verify == true)
@@ -2538,20 +2538,40 @@ local function open_sidebar(cx: WindowCx, anchor: number, automatic: boolean, pa
 	local info = find_pane(cx, anchor)
 	if not info or not info.tab then return nil end
 	local tab = info.tab
+	local window = cx:window_key()
+	local expected_sid: number? = nil
+	for _, t in cx.session:tabs() do
+		if t.id == tab and type(t.session) == "number" then
+			expected_sid = t.session
+			break
+		end
+	end
 	local folded = activity.folded(tab)
 	if page == nil and folded then
 		page, name = folded.page, folded.bot
 	end
 	if activity.is_mounted(tab) then activity.unmount() end
-	local pane = cx:new_block(KIND, { cx:window_key(), page, name }, "split", {
-		target = anchor,
-		dir = "left",
-		ratio = SIDEBAR_RATIO,
-		focus = not automatic,
-	})
+	local pane = cx:new_block(
+		KIND,
+		{ window, page or "", name or "", if expected_sid ~= nil then tostring(expected_sid) else "" },
+		"split",
+		{
+			target = anchor,
+			dir = "left",
+			ratio = SIDEBAR_RATIO,
+			focus = not automatic,
+		}
+	)
 	if pane ~= nil then
-		if folded then activity.set_folded(tab, nil, nil, nil, cx:window_key()) end
+		if folded then activity.set_folded(tab, nil, nil, nil, window) end
 		prev_focus[pane] = anchor
+		-- Write the new pane->session mapping immediately without re-entering reconcile_folds.
+		sync_live_snapshot(cx, nil, true)
+		pcall(
+			function()
+				cx.session:event(pane, { ev = "action", id = "main", act = "window-state-changed", value = window })
+			end
+		)
 	end
 	queue_snapshot(cx)
 	return pane

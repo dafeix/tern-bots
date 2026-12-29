@@ -219,6 +219,18 @@ local function refresh_window(s: any, from_event: string?): boolean
 	local panel_id = tostring(s.cx.pane)
 	local raw = window_state.read(window)
 	local sid = if raw and type(raw.panels) == "table" then raw.panels[panel_id] else nil
+	if sid ~= nil then
+		s.initial_sid = nil
+		s.initial_window = nil
+	elseif
+		s.initial_sid ~= nil
+		and s.initial_window ~= nil
+		and window == s.initial_window
+		and raw ~= nil
+		and raw.session == s.initial_sid
+	then
+		sid = s.initial_sid
+	end
 	-- Panels restored from older versions have no window argument. Discover a
 	-- containing window without falling back to another window's active session.
 	if sid == nil and from_event == nil and tern.now() >= s.discover_after then
@@ -229,11 +241,15 @@ local function refresh_window(s: any, from_event: string?): boolean
 				local value = window_state.read(candidate)
 				if value and type(value.panels) == "table" and value.panels[panel_id] ~= nil then
 					window, raw, sid = candidate, value, value.panels[panel_id]
+					s.initial_sid = nil
+					s.initial_window = nil
 					break
 				end
 			end
 		end
 	end
+	-- Never let an event from another window rewrite s.window without an authoritative mapping.
+	if from_event ~= nil and from_event ~= s.window and sid == nil then return false end
 	local visible = raw ~= nil and sid ~= nil and raw.session == sid
 	local ok, failure = pcall(tern.kv.get, window_state.failure_key(window, sid))
 	local next_state = {
@@ -915,7 +931,9 @@ local function render_nav_pane_row(
 	p: any,
 	depth: number,
 	is_last: boolean,
-	bots_by_name: { [string]: any }
+	bots_by_name: { [string]: any },
+	ancestor_guides: { string }?,
+	stem_tone: string?
 ): any
 	local is_active = s.focused_pane ~= nil and s.focused_pane == p.pane
 	local cwd_tail = folder_tail(p.cwd)
@@ -971,15 +989,18 @@ local function render_nav_pane_row(
 	})
 	if depth == 0 then return row end
 	local flow_cls = if p.state == "working" then " flow" elseif p.state == "waiting_input" then " warn" else ""
+	local stem_cls = if stem_tone == "flow" then " stem-flow" elseif stem_tone == "warn" then " stem-warn" else ""
 	local guides: { any } = {}
 	for i = 1, depth - 1 do
-		table.insert(guides, ui.el("span", { key = "g:" .. tostring(i), class = "tb-wnav-guide" }))
+		local g_tone = if ancestor_guides then ancestor_guides[i] else ""
+		local g_cls = if g_tone == "flow" then " stem-flow" elseif g_tone == "warn" then " stem-warn" else ""
+		table.insert(guides, ui.el("span", { key = "g:" .. tostring(i), class = "tb-wnav-guide" .. g_cls }))
 	end
 	table.insert(
 		guides,
 		ui.el("span", {
 			key = "arm",
-			class = "tb-wnav-arm" .. (if is_last then " last" else "") .. flow_cls,
+			class = "tb-wnav-arm" .. (if is_last then " last" else "") .. flow_cls .. stem_cls,
 		}, {
 			ui.el("span", { class = "tb-wnav-pulse" }),
 		})
@@ -1022,16 +1043,49 @@ local function render_window_nav(s: any): any?
 		end
 	end
 
-	local rows: { any } = {}
-	local seen: { [number]: boolean } = {}
-	local function emit_subtree(p: any, depth: number, is_last: boolean)
-		if seen[p.pane] then return end
-		seen[p.pane] = true
-		table.insert(rows, render_nav_pane_row(s, p, depth, is_last, bots_by_name))
+	local tone_cache: { [number]: string } = {}
+	local tone_visiting: { [number]: boolean } = {}
+	local function pick_tone(a: string, b: string): string
+		if a == "flow" or b == "flow" then return "flow" end
+		if a == "warn" or b == "warn" then return "warn" end
+		return ""
+	end
+	local function subtree_tone(p: any): string
+		local cached = tone_cache[p.pane]
+		if cached ~= nil then return cached end
+		if tone_visiting[p.pane] then return "" end
+		tone_visiting[p.pane] = true
+		local tone = if p.state == "working" then "flow" elseif p.state == "waiting_input" then "warn" else ""
 		local kids = children_of[p.pane]
 		if kids then
+			for _, k in kids do
+				tone = pick_tone(tone, subtree_tone(k))
+				if tone == "flow" then break end
+			end
+		end
+		tone_visiting[p.pane] = nil
+		tone_cache[p.pane] = tone
+		return tone
+	end
+
+	local rows: { any } = {}
+	local seen: { [number]: boolean } = {}
+	local function emit_subtree(p: any, depth: number, is_last: boolean, ancestor_guides: { string }, stem_tone: string)
+		if seen[p.pane] then return end
+		seen[p.pane] = true
+		table.insert(rows, render_nav_pane_row(s, p, depth, is_last, bots_by_name, ancestor_guides, stem_tone))
+		local kids = children_of[p.pane]
+		if kids then
+			local n = #kids
+			local suffix_tone: { string } = {}
+			suffix_tone[n] = ""
+			for i = n - 1, 1, -1 do
+				suffix_tone[i] = pick_tone(suffix_tone[i + 1], subtree_tone(kids[i + 1]))
+			end
 			for i, k in kids do
-				emit_subtree(k, depth + 1, i == #kids)
+				local next_guides = table.clone(ancestor_guides)
+				if depth > 0 then table.insert(next_guides, stem_tone) end
+				emit_subtree(k, depth + 1, i == n, next_guides, suffix_tone[i])
 			end
 		end
 	end
@@ -1039,7 +1093,7 @@ local function render_window_nav(s: any): any?
 	local has_tree = next(children_of) ~= nil
 	if has_tree then
 		for _, r in roots do
-			emit_subtree(r, 0, true)
+			emit_subtree(r, 0, true, {}, "")
 		end
 	elseif multi_tab then
 		for idx, tab in tabs do
@@ -4118,6 +4172,11 @@ local panel: BlockDef<any> = {
 	init = function(cx, args, saved)
 		local restored = if type(saved) == "table" then saved.source else args[2]
 		local name = if type(saved) == "table" then saved.sel else args[3]
+		local raw_sid = if saved == nil then args[4] else nil
+		local expected_sid: number? = if type(raw_sid) == "number" and raw_sid == raw_sid
+			then raw_sid
+			elseif type(raw_sid) == "string" and string.match(raw_sid, "^%-?%d+$") then tonumber(raw_sid)
+			else nil
 		local selected = if type(name) == "string" and bots.is_bot(name) then name else nil
 		local s: any = {
 			cx = cx,
@@ -4146,6 +4205,16 @@ local panel: BlockDef<any> = {
 			delegate = delegate.init(),
 			ask = tf.new(""),
 			window = args[1] or "",
+			initial_window = if expected_sid ~= nil
+					and type(args[1]) == "string"
+					and args[1] ~= ""
+				then args[1]
+				else nil,
+			initial_sid = if expected_sid ~= nil
+					and type(args[1]) == "string"
+					and args[1] ~= ""
+				then expected_sid
+				else nil,
 			discover_after = 0,
 			avatar_cache = {},
 			expr_cache = {},

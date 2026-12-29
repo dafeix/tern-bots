@@ -17,7 +17,7 @@ PNG = b"\x89PNG\r\n\x1a\n"
 MAX_INPUT = 2 * 1024 * 1024
 MAX_IMAGES = 32
 MAX_FRAMES = 256
-MAX_OUTPUT = 2 * 1024 * 1024
+MAX_OUTPUT = 6 * 1024 * 1024
 EXPRESSION_FRAMES = ("blink", "work-1", "work-2", "wait-1", "wait-2", "done-1", "done-2", "talk", "error")
 HELPER = Path(__file__).with_name("activity-avatar-pixels.swift")
 

@@ -11,10 +11,17 @@ local FOLD_STATE_PREFIX = "activity_rail_folds:"
 local FOLD_HANDOFF_PREFIX = "activity_rail_fold_handoff:"
 local PANEL_KIND = "tern-bots.panel"
 local PIXEL_FILE = "/Library/Application Support/Tern Bots Local/activity-pixels-v1.json"
-local PIXEL_BYTES = 30 * 30 * 8
-local MAX_PIXEL_FILE = 2 * 1024 * 1024
+local LEGACY_PIXEL_BYTES = 30 * 30 * 8
+local PIXEL_BYTES = 42 * 42 * 8
+local MAX_PIXEL_FILE = 6 * 1024 * 1024
 local MAX_BOT_PIXELS = 32
 local MAX_FRAMES = 256
+local MAX_PIXEL_KEYS_SCAN = 128
+local MAX_FRAME_BOT_KEYS_SCAN = 128
+local MAX_BOT_FRAME_KEYS_SCAN = 32
+local MAX_TOTAL_FRAME_KEYS_SCAN = 512
+local MAX_CHECKS_PER_TICK = 8
+local VALIDATE_TICK_MS = 16
 local ALLOWED_FRAMES: { [string]: boolean } = {
 	blink = true,
 	["work-1"] = true,
@@ -57,13 +64,88 @@ local mount_serial = 0
 local last_model: any = nil
 local pixels: { [string]: string }? = nil
 local cached_frames: { [string]: { [string]: string } }? = nil
+local verified_pixels: { [string]: boolean } = {}
+local verified_frames: { [string]: { [string]: boolean } } = {}
+local pixels_loaded = false
+local load_timer: TimerHandle? = nil
+local pending_render: { rows: { any }, feishu: number, tasks: number }? = nil
+local validate_timer: TimerHandle? = nil
+local validate_gen = 0
 
-local function valid_hex(hex: any): boolean
-	return type(hex) == "string" and #hex == PIXEL_BYTES and not hex:find("[^0-9a-f]")
+type CheckState = "ok" | "bad" | "pending"
+type Budget = { left: number, pending: boolean }
+
+local function cancel_validation()
+	validate_gen += 1
+	if load_timer then
+		local handle = load_timer
+		load_timer = nil
+		pcall(function() handle:cancel() end)
+	end
+	if validate_timer then
+		local handle = validate_timer
+		validate_timer = nil
+		pcall(function() handle:cancel() end)
+	end
+end
+
+local function valid_hex_len(hex: any): boolean
+	if type(hex) ~= "string" then return false end
+	local len = #hex
+	return len == PIXEL_BYTES or len == LEGACY_PIXEL_BYTES
+end
+
+local function valid_hex(hex: any): boolean return valid_hex_len(hex) and not (hex :: string):find("[^0-9a-f]") end
+
+local function check_base(name: string, budget: Budget): CheckState
+	if not pixels then return "bad" end
+	local hex = pixels[name]
+	if not hex then return "bad" end
+	local ok = verified_pixels[name]
+	if ok ~= nil then return if ok then "ok" else "bad" end
+	if budget.left <= 0 then
+		budget.pending = true
+		return "pending"
+	end
+	budget.left -= 1
+	ok = valid_hex(hex)
+	verified_pixels[name] = ok
+	if not ok then pixels[name] = nil end
+	return if ok then "ok" else "bad"
+end
+
+local function check_frame(name: string, expr: string, budget: Budget): CheckState
+	local bot_frames = if cached_frames then cached_frames[name] else nil
+	if not bot_frames then return "bad" end
+	local hex = bot_frames[expr]
+	if not hex then return "bad" end
+	local bucket = verified_frames[name]
+	if not bucket then
+		bucket = {}
+		verified_frames[name] = bucket
+	end
+	local ok = bucket[expr]
+	if ok ~= nil then return if ok then "ok" else "bad" end
+	if budget.left <= 0 then
+		budget.pending = true
+		return "pending"
+	end
+	budget.left -= 1
+	ok = valid_hex(hex)
+	bucket[expr] = ok
+	if not ok then bot_frames[expr] = nil end
+	return if ok then "ok" else "bad"
+end
+
+local function verified_base_only(name: string): string?
+	return if pixels and pixels[name] and verified_pixels[name] == true then "base" else nil
 end
 
 -- This entry runs in the native window. Its model stays in the local keyed
 -- mount; never put these pixels or expression frames in KV, pane state, blobs or the plugin package.
+-- Bound both accepted counts and total scanned keys so malformed dense JSON cannot stall the window.
+-- Only check hex length eagerly; defer full character validation to budgeted async ticks
+-- so 32 Bots entering working at once never overrun the 50 ms window hook budget.
 local function local_pixels(): ({ [string]: string }?, { [string]: { [string]: string } }?)
 	local home = tern.getenv("HOME")
 	if not home or home == "" then return nil, nil end
@@ -73,8 +155,11 @@ local function local_pixels(): ({ [string]: string }?, { [string]: { [string]: s
 	if type(data.pixels) == "table" then
 		local out: { [string]: string } = {}
 		local count = 0
+		local scanned = 0
 		for name, hex in data.pixels do
-			if type(name) == "string" and valid_hex(hex) then
+			scanned += 1
+			if scanned > MAX_PIXEL_KEYS_SCAN then break end
+			if type(name) == "string" and valid_hex_len(hex) then
 				out[name] = hex
 				count += 1
 				if count == MAX_BOT_PIXELS then break end
@@ -87,13 +172,21 @@ local function local_pixels(): ({ [string]: string }?, { [string]: { [string]: s
 		local out: { [string]: { [string]: string } } = {}
 		local bot_count = 0
 		local frame_count = 0
+		local bot_scanned = 0
+		local total_frame_scanned = 0
 		for name, map in data.frames do
+			bot_scanned += 1
+			if bot_scanned > MAX_FRAME_BOT_KEYS_SCAN or total_frame_scanned >= MAX_TOTAL_FRAME_KEYS_SCAN then break end
 			if type(name) == "string" and type(map) == "table" then
 				local entry: { [string]: string } = {}
 				local entry_count = 0
+				local entry_scanned = 0
 				for expr, hex in map do
-					if frame_count >= MAX_FRAMES then break end
-					if type(expr) == "string" and ALLOWED_FRAMES[expr] and valid_hex(hex) then
+					if frame_count >= MAX_FRAMES or total_frame_scanned >= MAX_TOTAL_FRAME_KEYS_SCAN then break end
+					entry_scanned += 1
+					if entry_scanned > MAX_BOT_FRAME_KEYS_SCAN then break end
+					total_frame_scanned += 1
+					if type(expr) == "string" and ALLOWED_FRAMES[expr] and valid_hex_len(hex) then
 						entry[expr] = hex
 						entry_count += 1
 						frame_count += 1
@@ -120,35 +213,53 @@ local function avatar_phase(name: string): number
 end
 
 -- Mirror blocks/panel.luau resolve_avatar_frames state mapping, with graceful fallback to static base.
+-- Unverified frames past the per-tick budget remain uncached (deferred) rather than failing.
 local function resolve_frames(
-	bot_frames: { [string]: string }?,
-	has_base: boolean,
+	name: string,
 	status: string,
 	incoming: boolean?,
-	outgoing: boolean?
+	outgoing: boolean?,
+	budget: Budget
 ): (string?, string?)
-	local function pick(expr: string): string? return if bot_frames and bot_frames[expr] then expr else nil end
-	local fallback_a: string? = if has_base then "base" else nil
-	local frame_a: string? = fallback_a
-	local frame_b: string? = nil
-	if incoming or outgoing then
-		frame_b = pick("talk")
-	elseif status == "working" then
-		frame_a = pick("work-1") or fallback_a
-		frame_b = pick("work-2")
-	elseif status == "waiting_input" then
-		frame_a = pick("wait-1") or fallback_a
-		frame_b = pick("wait-2")
-	elseif status == "done" then
-		frame_a = pick("done-1") or fallback_a
-		frame_b = pick("done-2")
-	elseif status == "exited" or status == "failed" then
-		frame_a = pick("error") or fallback_a
-	elseif status == "idle" then
-		frame_b = pick("blink")
+	local function pick(expr: string): CheckState return check_frame(name, expr, budget) end
+	local base_state: CheckState? = nil
+	local function fallback_base(): string?
+		if base_state == nil then base_state = check_base(name, budget) end
+		return if base_state == "ok" then "base" else nil
 	end
-	if frame_a == nil then frame_b = nil end
-	return frame_a, frame_b
+	local function resolve_pair(expr_a: string, expr_b: string?): (string?, string?)
+		local a_state = pick(expr_a)
+		local frame_a: string? = nil
+		if a_state == "ok" then
+			frame_a = expr_a
+		elseif a_state == "pending" then
+			frame_a = verified_base_only(name)
+			return frame_a, nil
+		else
+			frame_a = fallback_base()
+		end
+		local frame_b: string? = nil
+		if frame_a ~= nil and expr_b ~= nil and pick(expr_b) == "ok" then frame_b = expr_b end
+		return frame_a, frame_b
+	end
+	if incoming or outgoing then
+		local frame_a = fallback_base()
+		local frame_b = if frame_a ~= nil and pick("talk") == "ok" then "talk" else nil
+		return frame_a, frame_b
+	elseif status == "working" then
+		return resolve_pair("work-1", "work-2")
+	elseif status == "waiting_input" then
+		return resolve_pair("wait-1", "wait-2")
+	elseif status == "done" then
+		return resolve_pair("done-1", "done-2")
+	elseif status == "exited" or status == "failed" then
+		return resolve_pair("error", nil)
+	elseif status == "idle" then
+		local frame_a = fallback_base()
+		local frame_b = if frame_a ~= nil and pick("blink") == "ok" then "blink" else nil
+		return frame_a, frame_b
+	end
+	return fallback_base(), nil
 end
 
 function M.enabled(): boolean
@@ -941,8 +1052,13 @@ end
 
 function M.unmount()
 	local previous = mounted
+	cancel_validation()
+	pending_render = nil
+	pixels_loaded = false
 	if not previous then return end
 	mounted, last_model, pixels, cached_frames = nil, nil, nil, nil
+	table.clear(verified_pixels)
+	table.clear(verified_frames)
 	tern.ui.unmount(previous.id)
 end
 
@@ -985,6 +1101,103 @@ local function appearance(entry: any): string
 end
 
 local priority = { waiting_input = 6, working = 5, failed = 4, done = 3, idle = 2, exited = 1 }
+
+local function build_local_model(rows: { any }, feishu_sessions: number, active_tasks: number): (any, any)
+	local model = { bots = rows, feishu = feishu_sessions, tasks = active_tasks }
+	-- The host can recreate a native mount using its latest model after a
+	-- reconnect. Include only each Bot's currently active verified base/expression
+	-- frames (never the full 9-frame bank), without rereading or comparing raw hex.
+	local active_pixels: { [string]: string }? = nil
+	if pixels then
+		local out: { [string]: string } = {}
+		local any_base = false
+		for _, row in rows do
+			if row.frame_a == "base" and pixels[row.name] then
+				out[row.name] = pixels[row.name]
+				any_base = true
+			end
+		end
+		if any_base then active_pixels = out end
+	end
+	local active_frames: { [string]: { [string]: string } }? = nil
+	if cached_frames then
+		local out: { [string]: { [string]: string } } = {}
+		local any_frame = false
+		for _, row in rows do
+			local bot_frames = cached_frames[row.name]
+			if bot_frames then
+				local pair: { [string]: string } = {}
+				local has_pair = false
+				if row.frame_a and row.frame_a ~= "base" and bot_frames[row.frame_a] then
+					pair[row.frame_a] = bot_frames[row.frame_a]
+					has_pair = true
+				end
+				if row.frame_b and bot_frames[row.frame_b] then
+					pair[row.frame_b] = bot_frames[row.frame_b]
+					has_pair = true
+				end
+				if has_pair then
+					out[row.name] = pair
+					any_frame = true
+				end
+			end
+		end
+		if any_frame then active_frames = out end
+	end
+	local local_model = if active_pixels or active_frames then table.clone(model) else model
+	if active_pixels then local_model.pixels = active_pixels end
+	if active_frames then local_model.frames = active_frames end
+	return model, local_model
+end
+
+local function run_validation_tick(target: { tab: number, id: string })
+	local job = pending_render
+	if not job then return end
+	local budget: Budget = { left = MAX_CHECKS_PER_TICK, pending = false }
+	local resolved_rows = {}
+	for i, base_row in job.rows do
+		local row = table.clone(base_row)
+		local frame_a, frame_b = resolve_frames(row.name, row.status, row.incoming, row.outgoing, budget)
+		row.frame_a = frame_a
+		row.frame_b = frame_b
+		resolved_rows[i] = row
+	end
+	local model, local_model = build_local_model(resolved_rows, job.feishu, job.tasks)
+	if not state.equal(last_model, model) then
+		tern.ui.update(target.id, local_model)
+		last_model = model
+	end
+	if budget.pending then return true end
+	pending_render = nil
+	return false
+end
+
+local function schedule_validation()
+	if validate_timer or not mounted or not pending_render then return end
+	if type(tern.timer) ~= "function" then return end
+	local gen = validate_gen
+	local target = mounted
+	validate_timer = tern.timer(VALIDATE_TICK_MS, function()
+		if gen ~= validate_gen or mounted ~= target then return end
+		validate_timer = nil
+		if run_validation_tick(target) then schedule_validation() end
+	end)
+end
+
+-- Decouple bounded pixel cache read/decode from cold mount and roster_items's bot.json reads.
+local function schedule_pixel_load()
+	if pixels_loaded or load_timer or not mounted then return end
+	if type(tern.timer) ~= "function" then return end
+	local gen = validate_gen
+	local target = mounted
+	load_timer = tern.timer(0, function()
+		if gen ~= validate_gen or mounted ~= target then return end
+		load_timer = nil
+		pixels_loaded = true
+		pixels, cached_frames = local_pixels()
+		if pending_render and run_validation_tick(target) then schedule_validation() end
+	end)
+end
 
 function M.render(tab: number, snapshot: any, event: (any, WindowCx) -> (), restore: (WindowCx) -> ())
 	M.leave_tab(tab)
@@ -1029,9 +1242,22 @@ function M.render(tab: number, snapshot: any, event: (any, WindowCx) -> (), rest
 			relation = relation,
 		})
 	end
+	local defer_load = false
 	if not mounted then
-		pixels, cached_frames = local_pixels()
+		cancel_validation()
+		pending_render = nil
+		table.clear(verified_pixels)
+		table.clear(verified_frames)
+		pixels, cached_frames = nil, nil
+		if type(tern.timer) == "function" then
+			pixels_loaded = false
+			defer_load = true
+		else
+			pixels_loaded = true
+			pixels, cached_frames = local_pixels()
+		end
 	end
+	local budget: Budget = { left = MAX_CHECKS_PER_TICK, pending = false }
 	local rows = {}
 	for _, item in roster_items(tern.now()) do
 		local group = groups[item.name]
@@ -1045,9 +1271,10 @@ function M.render(tab: number, snapshot: any, event: (any, WindowCx) -> (), rest
 		local status = if group then group.status else "offline"
 		local incoming = group and group["in"]
 		local outgoing = group and group.out
-		local has_base = pixels ~= nil and pixels[item.name] ~= nil
-		local bot_frames = if cached_frames then cached_frames[item.name] else nil
-		local frame_a, frame_b = resolve_frames(bot_frames, has_base, status, incoming, outgoing)
+		local frame_a, frame_b = nil, nil
+		if pixels_loaded then
+			frame_a, frame_b = resolve_frames(item.name, status, incoming, outgoing, budget)
+		end
 		table.insert(rows, {
 			name = item.name,
 			role = item.role,
@@ -1061,66 +1288,52 @@ function M.render(tab: number, snapshot: any, event: (any, WindowCx) -> (), rest
 			sessions = if group then group.sessions else {},
 		})
 	end
-	local model = { bots = rows, feishu = feishu_sessions, tasks = active_tasks }
-	if state.equal(last_model, model) then return end
-	-- The host can recreate a native mount using its latest model after a
-	-- reconnect. Include base pixels and only each Bot's currently active expression
-	-- frames (never the full 9-frame bank), without rereading or comparing raw hex.
-	local active_frames: { [string]: { [string]: string } }? = nil
-	if cached_frames then
-		local out: { [string]: { [string]: string } } = {}
-		local any_frame = false
-		for _, row in rows do
-			local bot_frames = cached_frames[row.name]
-			if bot_frames then
-				local pair: { [string]: string } = {}
-				local has_pair = false
-				if row.frame_a and row.frame_a ~= "base" and bot_frames[row.frame_a] then
-					pair[row.frame_a] = bot_frames[row.frame_a]
-					has_pair = true
-				end
-				if row.frame_b and bot_frames[row.frame_b] then
-					pair[row.frame_b] = bot_frames[row.frame_b]
-					has_pair = true
-				end
-				if has_pair then
-					out[row.name] = pair
-					any_frame = true
-				end
-			end
-		end
-		if any_frame then active_frames = out end
-	end
-	local local_model = if pixels or active_frames then table.clone(model) else model
-	if pixels then local_model.pixels = pixels end
-	if active_frames then local_model.frames = active_frames end
-	if mounted then
-		tern.ui.update(mounted.id, local_model)
+	if defer_load or not pixels_loaded or budget.pending then
+		pending_render = { rows = rows, feishu = feishu_sessions, tasks = active_tasks }
 	else
-		-- Tern delivers queued events by mount ID, so an old click must not
-		-- resolve to a newly mounted rail after a tab switch or another fold.
-		mount_serial += 1
-		local mount = { tab = tab, id = "activity-" .. tostring(mount_serial) }
-		mounted = mount
-		tern.ui.mount(mount.id, {
-			ui = "activity",
-			slot = "overlay.panel",
-			model = local_model,
-			event = function(ev, cx)
-				if mounted == mount then event(ev, cx) end
-			end,
-			closed = function(reason, problem, cx)
-				if mounted ~= mount then return end
-				mounted, last_model, pixels, cached_frames = nil, nil, nil, nil
-				if reason == "failed" then
-					M.set_enabled(false)
-					cx:toast("error", "56px Bot 栏加载失败", problem)
-					restore(cx)
-				end
-			end,
-		})
+		pending_render = nil
+		cancel_validation()
 	end
-	last_model = model
+	local model, local_model = build_local_model(rows, feishu_sessions, active_tasks)
+	if not state.equal(last_model, model) then
+		if mounted then
+			tern.ui.update(mounted.id, local_model)
+		else
+			-- Tern delivers queued events by mount ID, so an old click must not
+			-- resolve to a newly mounted rail after a tab switch or another fold.
+			mount_serial += 1
+			local mount = { tab = tab, id = "activity-" .. tostring(mount_serial) }
+			mounted = mount
+			tern.ui.mount(mount.id, {
+				ui = "activity",
+				slot = "overlay.panel",
+				model = local_model,
+				event = function(ev, cx)
+					if mounted == mount then event(ev, cx) end
+				end,
+				closed = function(reason, problem, cx)
+					if mounted ~= mount then return end
+					cancel_validation()
+					pending_render = nil
+					pixels_loaded = false
+					mounted, last_model, pixels, cached_frames = nil, nil, nil, nil
+					table.clear(verified_pixels)
+					table.clear(verified_frames)
+					if reason == "failed" then
+						M.set_enabled(false)
+						cx:toast("error", "56px Bot 栏加载失败", problem)
+						restore(cx)
+					end
+				end,
+			})
+		end
+		last_model = model
+	end
+	if not pixels_loaded then
+		schedule_pixel_load()
+	elseif budget.pending then
+		schedule_validation()
+	end
 end
 
 return M

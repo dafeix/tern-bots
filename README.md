@@ -23,7 +23,7 @@ Tern sidebar and manager for local persona Bots in `~/bots/<name>/` and Feishu a
 python3 -I -B scripts/prepare-activity-avatars.py
 ```
 
-生成器只读 `~/bots`，把最多 32 张 PNG、JPEG、GIF 或 WebP 的首帧转成 30×30 像素，原子替换 `~/Library/Application Support/Tern Bots Local/activity-pixels-v1.json`（目录 `0700`、文件 `0600`）。SVG、链接、超出 2 MiB 或 4096 像素边长限制、解码失败等均回退名称缩写。不改头像源文件。**不要把缓存放入插件目录、提交、同步或分享。** 这份缓存只读进 macOS 原生窗口中的活动栏，不注册资源，不进入 daemon catalog 或块状态；此设置不改变原 Bots 面板的头像行为。
+生成器只读 `~/bots`，把最多 32 张 PNG、JPEG、GIF 或 WebP 的首帧转成 42×42 像素（缩放进 30×30 显示框，兼容旧 30×30 缓存；最多 256 张表情帧，渲染侧受 34,000 canvas item 全局预算护栏保护，超预算自动降级为单帧或缩写），原子替换 `~/Library/Application Support/Tern Bots Local/activity-pixels-v1.json`（上限 6 MiB，目录 `0700`、文件 `0600`）。SVG、链接、超出 2 MiB 或 4096 像素边长限制、解码失败等均回退名称缩写。不改头像源文件。**不要把缓存放入插件目录、提交、同步或分享。** 这份缓存只读进 macOS 原生窗口中的活动栏，不注册资源，不进入 daemon catalog 或块状态；此设置不改变原 Bots 面板的头像行为。
 
 首次集成只安装干净源码（常用配置是目录安装时，可用 `tern plugin install "$src" --force --json`；若用 `.path`，更新链接指向干净源码，再运行 `tern plugin reload tern-bots --json`）。安装会触发插件重载。只更新头像时，再运行生成器并执行：
 

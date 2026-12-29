@@ -41,6 +41,12 @@
 		box-shadow: none;
 	}
 	.tb-row.sel::before,
+	.tb-row.waiting::before,
+	.tb-row.exited::before,
+	.tb-row.unread-failed:not(.sel)::before,
+	.tb-row.unread-done:not(.sel)::before,
+	.tb-bot.lead > .tb-row.lead.unread-done:not(.sel)::before,
+	.tb-bot.lead > .tb-row.lead.unread-failed:not(.sel)::before,
 	.tb-tree-row.sel::before {
 		content: "";
 		position: absolute;
@@ -203,19 +209,23 @@
 	.tb-av-dot.sm.exited { width: 9px; height: 9px; }
 	.tb-row.waiting {
 		background: color-mix(in srgb, var(--warn, #e5a00d) 12%, transparent);
-		box-shadow: inset 3px 0 0 var(--warn, #e5a00d);
+		box-shadow: none;
 	}
+	.tb-row.waiting::before { background: var(--warn, #e5a00d); }
 	.tb-row.exited {
 		background: color-mix(in srgb, var(--err, #f85149) 12%, transparent);
-		box-shadow: inset 3px 0 0 var(--err, #f85149);
+		box-shadow: none;
 	}
+	.tb-row.exited::before { background: var(--err, #f85149); }
 	.tb-row.unread-failed:not(.sel) {
 		background: color-mix(in srgb, var(--err, #f85149) 10%, transparent);
-		box-shadow: inset 3px 0 0 color-mix(in srgb, var(--err, #f85149) 85%, transparent);
+		box-shadow: none;
 	}
+	.tb-row.unread-failed:not(.sel)::before { background: color-mix(in srgb, var(--err, #f85149) 85%, transparent); }
 	.tb-row.unread-done:not(.sel) {
-		box-shadow: inset 3px 0 0 var(--ok, #2ea043);
+		box-shadow: none;
 	}
+	.tb-row.unread-done:not(.sel)::before { background: var(--ok, #2ea043); }
 	.tb-row.waiting.sel {
 		background: linear-gradient(90deg, color-mix(in srgb, var(--warn, #e5a00d) 18%, transparent) 0%, transparent 90%);
 		box-shadow: none;
@@ -344,10 +354,14 @@
 		box-shadow: none;
 	}
 	.tb-bot.lead > .tb-row.lead.unread-done:not(.sel) {
-		box-shadow: inset 3px 0 0 var(--ok, #2ea043);
+		box-shadow: none;
 	}
+	.tb-bot.lead > .tb-row.lead.unread-done:not(.sel)::before { background: var(--ok, #2ea043); }
 	.tb-bot.lead > .tb-row.lead.unread-failed:not(.sel) {
-		box-shadow: inset 3px 0 0 color-mix(in srgb, var(--err, #f85149) 85%, transparent);
+		box-shadow: none;
+	}
+	.tb-bot.lead > .tb-row.lead.unread-failed:not(.sel)::before {
+		background: color-mix(in srgb, var(--err, #f85149) 85%, transparent);
 	}
 	.tb-row.lead .tb-row-name {
 		font-weight: 600;
@@ -1532,7 +1546,7 @@
 		top: 0;
 		bottom: 0;
 		width: 1.5px;
-		background: color-mix(in srgb, var(--t3) 38%, var(--card));
+		background: color-mix(in srgb, var(--t2) 52%, transparent);
 	}
 	.tb-wnav-arm {
 		position: relative;
@@ -1546,7 +1560,7 @@
 		top: 0;
 		bottom: 0;
 		width: 1.5px;
-		background: color-mix(in srgb, var(--t3) 38%, var(--card));
+		background: color-mix(in srgb, var(--t2) 52%, transparent);
 	}
 	.tb-wnav-arm.last::before {
 		bottom: 50%;
@@ -1558,8 +1572,14 @@
 		top: 50%;
 		width: 9px;
 		height: 1.5px;
-		background: color-mix(in srgb, var(--t3) 38%, var(--card));
+		background: color-mix(in srgb, var(--t2) 52%, transparent);
 	}
+	.tb-wnav-guide.stem-warn::before,
+	.tb-wnav-arm.stem-warn::before {
+		background: var(--warn, #e5a00d);
+	}
+	.tb-wnav-guide.stem-flow::before,
+	.tb-wnav-arm.stem-flow::before,
 	.tb-wnav-arm.flow::before,
 	.tb-wnav-arm.flow::after {
 		background: linear-gradient(180deg, rgb(from var(--accent) r g b / 25%), var(--accent), rgb(from var(--accent) r g b / 25%));
@@ -1571,8 +1591,10 @@
 		background-size: 200% 100%;
 		animation: tb-flow-h 1.1s linear infinite;
 	}
-	.tb-wnav-arm.warn::before,
 	.tb-wnav-arm.warn::after {
+		background: var(--warn, #e5a00d);
+	}
+	.tb-wnav-arm.warn:not(.stem-flow)::before {
 		background: var(--warn, #e5a00d);
 	}
 	.tb-wnav-pulse {
@@ -2017,6 +2039,8 @@
 	[data-surface="plugin.tern-bots.panel"] .tb-row.waiting::after,
 	[data-surface="plugin.tern-bots.panel"] .tb-disp-mini::after,
 	[data-surface="plugin.tern-bots.panel"] .tb-disp-mini.waiting_input::after,
+	[data-surface="plugin.tern-bots.panel"] .tb-wnav-guide.stem-flow::before,
+	[data-surface="plugin.tern-bots.panel"] .tb-wnav-arm.stem-flow::before,
 	[data-surface="plugin.tern-bots.panel"] .tb-wnav-arm.flow::before,
 	[data-surface="plugin.tern-bots.panel"] .tb-wnav-arm.flow::after,
 	[data-surface="plugin.tern-bots.panel"] .tb-wnav-arm.flow .tb-wnav-pulse,
@@ -2055,6 +2079,8 @@
 :is(.sf-still, .sf-paused, .sf-covered) [data-surface="plugin.tern-bots.panel"] .tb-row.waiting::after,
 :is(.sf-still, .sf-paused, .sf-covered) [data-surface="plugin.tern-bots.panel"] .tb-disp-mini::after,
 :is(.sf-still, .sf-paused, .sf-covered) [data-surface="plugin.tern-bots.panel"] .tb-disp-mini.waiting_input::after,
+:is(.sf-still, .sf-paused, .sf-covered) [data-surface="plugin.tern-bots.panel"] .tb-wnav-guide.stem-flow::before,
+:is(.sf-still, .sf-paused, .sf-covered) [data-surface="plugin.tern-bots.panel"] .tb-wnav-arm.stem-flow::before,
 :is(.sf-still, .sf-paused, .sf-covered) [data-surface="plugin.tern-bots.panel"] .tb-wnav-arm.flow::before,
 :is(.sf-still, .sf-paused, .sf-covered) [data-surface="plugin.tern-bots.panel"] .tb-wnav-arm.flow::after,
 :is(.sf-still, .sf-paused, .sf-covered) [data-surface="plugin.tern-bots.panel"] .tb-wnav-arm.flow .tb-wnav-pulse,
@@ -2076,6 +2102,8 @@
 [data-surface="plugin.tern-bots.panel"]:is(.sf-still, .sf-paused, .sf-covered) .tb-row.waiting::after,
 [data-surface="plugin.tern-bots.panel"]:is(.sf-still, .sf-paused, .sf-covered) .tb-disp-mini::after,
 [data-surface="plugin.tern-bots.panel"]:is(.sf-still, .sf-paused, .sf-covered) .tb-disp-mini.waiting_input::after,
+[data-surface="plugin.tern-bots.panel"]:is(.sf-still, .sf-paused, .sf-covered) .tb-wnav-guide.stem-flow::before,
+[data-surface="plugin.tern-bots.panel"]:is(.sf-still, .sf-paused, .sf-covered) .tb-wnav-arm.stem-flow::before,
 [data-surface="plugin.tern-bots.panel"]:is(.sf-still, .sf-paused, .sf-covered) .tb-wnav-arm.flow::before,
 [data-surface="plugin.tern-bots.panel"]:is(.sf-still, .sf-paused, .sf-covered) .tb-wnav-arm.flow::after,
 [data-surface="plugin.tern-bots.panel"]:is(.sf-still, .sf-paused, .sf-covered) .tb-wnav-arm.flow .tb-wnav-pulse,
@@ -2103,6 +2131,8 @@
 :is(.sf-still) [data-surface="plugin.tern-bots.panel"] .tb-row.waiting::after,
 :is(.sf-still) [data-surface="plugin.tern-bots.panel"] .tb-disp-mini::after,
 :is(.sf-still) [data-surface="plugin.tern-bots.panel"] .tb-disp-mini.waiting_input::after,
+:is(.sf-still) [data-surface="plugin.tern-bots.panel"] .tb-wnav-guide.stem-flow::before,
+:is(.sf-still) [data-surface="plugin.tern-bots.panel"] .tb-wnav-arm.stem-flow::before,
 :is(.sf-still) [data-surface="plugin.tern-bots.panel"] .tb-wnav-arm.flow::before,
 :is(.sf-still) [data-surface="plugin.tern-bots.panel"] .tb-wnav-arm.flow::after,
 :is(.sf-still) [data-surface="plugin.tern-bots.panel"] .tb-wnav-arm.flow .tb-wnav-pulse,
@@ -2124,6 +2154,8 @@
 [data-surface="plugin.tern-bots.panel"].sf-still .tb-row.waiting::after,
 [data-surface="plugin.tern-bots.panel"].sf-still .tb-disp-mini::after,
 [data-surface="plugin.tern-bots.panel"].sf-still .tb-disp-mini.waiting_input::after,
+[data-surface="plugin.tern-bots.panel"].sf-still .tb-wnav-guide.stem-flow::before,
+[data-surface="plugin.tern-bots.panel"].sf-still .tb-wnav-arm.stem-flow::before,
 [data-surface="plugin.tern-bots.panel"].sf-still .tb-wnav-arm.flow::before,
 [data-surface="plugin.tern-bots.panel"].sf-still .tb-wnav-arm.flow::after,
 [data-surface="plugin.tern-bots.panel"].sf-still .tb-wnav-arm.flow .tb-wnav-pulse,

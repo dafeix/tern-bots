@@ -6,8 +6,15 @@ api.kv = {
 	get = function(key: string) return mock.kv[key] end,
 	set = function(key: string, value: any) mock.kv[key] = value end,
 }
-api.pane = { list = function() return {} end }
-api.timer = function(_ms: number, _fn: () -> ()) end
+local pane_list_hook: (() -> { any })? = nil
+local timer_hook: ((number, () -> ()) -> any)? = nil
+local now_hook: (() -> number)? = nil
+api.now = function(): number return if now_hook then now_hook() else 0 end
+api.pane = { list = function() return if pane_list_hook then pane_list_hook() else {} end }
+api.timer = function(ms: number, fn: () -> ())
+	if timer_hook then return timer_hook(ms, fn) end
+	return nil
+end
 api.ui = {
 	el = function(tag: string, props: any?, kids: any?): any
 		return { tag = tag, props = props or {}, children = kids or {} }
@@ -564,4 +571,190 @@ activity.take_folds("alpha", false)
 local _, rej_sess = activity.reconcile({ { id = 7, session = 20 } }, panes, sessions, local_host, "alpha", epochs_a)
 assert(#rej_sess == 0, "session mismatch must not trigger epoch recovery")
 
-print("activity_fold tests: epoch continuity, host invalidation, rail resync, L2 recovery, and cross-session switch OK")
+-- 16. Sidebar expand first-frame live status via args[4] (expected_sid), with strict session isolation.
+mock.reset()
+mock.directories["/mock home/bots"] = { "alpha" }
+mock.directories["/mock home/bots/alpha"] = { "SOUL.md", "bot.json" }
+mock.files["/mock home/bots/alpha/SOUL.md"] = "# alpha"
+mock.files["/mock home/bots/alpha/bot.json"] = "{}"
+mock.kv["window_state:win-a"] = {
+	session = 7,
+	panels = {}, -- New pane 901 is NOT written yet (simulates panel.init racing open_sidebar).
+	live = { { bot = "alpha", pane = 50, state = "working", cwd = "/w" } },
+	nav = {},
+	feishu = {},
+}
+local function panel_cx(pane_id: number): any
+	return {
+		pane = pane_id,
+		cols = 42,
+		render = function() end,
+		focus = function() end,
+	}
+end
+local prev_timer = timer_hook
+timer_hook = function()
+	return { cancel = function() end }
+end
+local s_fresh = panel.init(panel_cx(901), { "win-a", "team", nil, 7 }, nil)
+assert(
+	s_fresh.live["alpha"] ~= nil and s_fresh.live["alpha"][1].state == "working",
+	"first frame must see live status via expected_sid"
+)
+assert(s_fresh.initial_sid == 7)
+-- Real Tern cx:new_block stringifies args; decimal string "7" must work and invalid strings must be ignored.
+local s_str = panel.init(panel_cx(905), { "win-a", "", "", "7" }, nil)
+assert(
+	s_str.live["alpha"] ~= nil and s_str.live["alpha"][1].state == "working",
+	"first frame must accept stringified expected_sid from Tern new_block"
+)
+assert(s_str.initial_sid == 7)
+local s_bad = panel.init(panel_cx(906), { "win-a", "", "", "7abc" }, nil)
+assert(next(s_bad.live) == nil and s_bad.initial_sid == nil, "invalid string args[4] must be ignored")
+-- Cross-session isolation: when window snapshot belongs to session 99 ~= expected_sid 7, stay empty.
+mock.kv["window_state:win-b"] = {
+	session = 99,
+	panels = {},
+	live = { { bot = "alpha", pane = 60, state = "working", cwd = "/w" } },
+	nav = {},
+	feishu = {},
+}
+local s_iso = panel.init(panel_cx(902), { "win-b", "team", nil, 7 }, nil)
+assert(next(s_iso.live) == nil, "expected_sid must never leak a different session's live state")
+-- Restored panel (saved ~= nil) ignores args[4].
+local s_restored = panel.init(panel_cx(903), { "win-a", "team", nil, 7 }, { source = "team" })
+assert(next(s_restored.live) == nil, "restored panel must ignore args[4] when panel mapping is absent")
+-- Legacy panel without args[4] keeps existing behavior.
+local s_legacy = panel.init(panel_cx(904), { "win-a", "team", nil }, nil)
+assert(next(s_legacy.live) == nil, "legacy panel without args[4] must not guess session")
+-- Once authoritative raw.panels[pane] appears, initial_sid/initial_window are cleared and never resurrect on later removal.
+-- First verify an event from another window (even same session!) never rewrites s.window or leaks data.
+mock.kv["window_state:win-other"] = {
+	session = 7,
+	panels = {},
+	live = { { bot = "alpha", pane = 777, state = "working", cwd = "/other" } },
+	nav = { { id = 9, title = "other", active = true, panes = { { pane = 777, title = "other" } } } },
+	focused_pane = 777,
+	feishu = {},
+}
+panel.event(s_fresh, { ev = "action", act = "window-state-changed", value = "win-other" }, panel_cx(901))
+assert(s_fresh.window == "win-a", "event from another window without authoritative mapping must not rewrite s.window")
+assert(s_fresh.focused_pane ~= 777, "must not leak other window focus")
+mock.kv["window_state:win-a"].live = {}
+mock.kv["window_state:win-a"].focused_pane = nil
+panel.event(s_fresh, { ev = "action", act = "window-state-changed", value = "win-a" }, panel_cx(901))
+assert(s_fresh.focused_pane ~= 777 and s_fresh.window == "win-a")
+
+-- Authoritative mapping found via stored_keys() (both event path and from_event == nil discovery poll) clears initial_window / initial_sid.
+mock.kv["window_state:win-a"].live = { { bot = "alpha", pane = 50, state = "working", cwd = "/w" } }
+local s_disc = panel.init(panel_cx(907), { "win-miss", "", "", "7" }, nil)
+assert(s_disc.initial_window == "win-miss" and s_disc.initial_sid == 7)
+mock.kv["window_state:win-a"].panels["907"] = 7
+mock.files["/mock data/kv.json"] = mock.encode({ ["window_state:win-a"] = mock.kv["window_state:win-a"] })
+panel.event(s_disc, { ev = "action", act = "window-state-changed", value = "win-a" }, panel_cx(907))
+assert(
+	s_disc.initial_sid == nil and s_disc.initial_window == nil,
+	"stored/authoritative mapping must clear initial_sid"
+)
+mock.kv["window_state:win-a"].panels["907"] = nil
+panel.event(s_disc, { ev = "action", act = "window-state-changed", value = "win-a" }, panel_cx(907))
+assert(next(s_disc.live) == nil, "removed panel mapping must not resurrect cleared initial_sid")
+
+-- Exercise the from_event == nil stored_keys() discovery branch via panel's timer tick.
+local tick_fn: (() -> ())? = nil
+local fake_now_fold = 0
+now_hook = function(): number return fake_now_fold end
+timer_hook = function(_ms: number, fn: () -> ())
+	tick_fn = fn
+	return { cancel = function() end }
+end
+pane_list_hook = function() return { { pane = 908 } } end
+mock.files["/mock data/kv.json"] = mock.encode({})
+local s_poll = panel.init(panel_cx(908), { "win-miss", "", "", "7" }, nil)
+assert(s_poll.initial_window == "win-miss" and s_poll.initial_sid == 7)
+assert(next(s_poll.live) == nil and tick_fn ~= nil)
+mock.kv["window_state:win-a"].panels["908"] = 7
+mock.files["/mock data/kv.json"] = mock.encode({ ["window_state:win-a"] = mock.kv["window_state:win-a"] })
+fake_now_fold = 20000
+local run_tick = tick_fn :: () -> ()
+run_tick()
+assert(
+	s_poll.window == "win-a" and s_poll.initial_window == nil and s_poll.initial_sid == nil,
+	"from_event == nil stored_keys() discovery must bind authoritative window and clear initial fallback"
+)
+assert(s_poll.live["alpha"] ~= nil and s_poll.live["alpha"][1].state == "working")
+mock.kv["window_state:win-a"].panels["908"] = nil
+local run_tick2 = tick_fn :: () -> ()
+run_tick2()
+assert(next(s_poll.live) == nil, "removed mapping after stored_keys() discovery must not resurrect initial_sid")
+pane_list_hook = nil
+now_hook = nil
+timer_hook = function()
+	return { cancel = function() end }
+end
+
+-- Authoritative mapping on s_fresh clears initial_sid/initial_window.
+mock.kv["window_state:win-a"].panels["901"] = 7
+panel.event(s_fresh, { ev = "action", act = "window-state-changed", value = "win-a" }, panel_cx(901))
+assert(
+	s_fresh.initial_sid == nil and s_fresh.initial_window == nil,
+	"authoritative panel mapping must clear initial_sid"
+)
+mock.kv["window_state:win-a"].panels["901"] = nil
+panel.event(s_fresh, { ev = "action", act = "window-state-changed", value = "win-a" }, panel_cx(901))
+assert(next(s_fresh.live) == nil, "removed panel mapping must not resurrect cleared initial_sid")
+
+-- 17. Dispatch tree stem propagation: parent(working) -> child1(idle) -> child2(working)
+-- child1's vertical stem carries stem-flow (without lighting its horizontal arm); child2 keeps last + flow.
+mock.kv["window_state:win-tree"] = {
+	session = 1,
+	panels = { ["910"] = 1 },
+	live = {
+		{ bot = "alpha", pane = 1, state = "working", cwd = "/w" },
+		{ bot = "alpha", pane = 2, state = "idle", cwd = "/w" },
+		{ bot = "alpha", pane = 3, state = "working", cwd = "/w" },
+	},
+	nav = {
+		{
+			id = 1,
+			title = "Main",
+			active = true,
+			panes = {
+				{ pane = 1, bot = "alpha", state = "working", title = "嘎子", cwd = "/w" },
+				{ pane = 2, bot = "alpha", state = "idle", title = "铁柱", cwd = "/w", parent = 1 },
+				{ pane = 3, bot = "alpha", state = "working", title = "翠花", cwd = "/w", parent = 1 },
+			},
+		},
+	},
+	feishu = {},
+}
+local s_tree = panel.init(panel_cx(910), { "win-tree", "team", "", "1" }, nil)
+local tree_view = panel.view(s_tree, panel_cx(910))
+local found_classes: { [string]: string } = {}
+local function walk_view(node: any)
+	if type(node) ~= "table" then return end
+	local props = if type(node.props) == "table" then node.props else nil
+	if props and type(props.key) == "string" and props.key:match("^navw:") and type(node.children) == "table" then
+		for _, ch in ipairs(node.children) do
+			local cprops = if type(ch) == "table" and type(ch.props) == "table" then ch.props else nil
+			if cprops and cprops.key == "arm" and type(cprops.class) == "string" then
+				found_classes[props.key] = cprops.class
+			end
+		end
+	end
+	for _, v in node do
+		if type(v) == "table" then walk_view(v) end
+	end
+end
+walk_view(tree_view)
+assert(found_classes["navw:2"] ~= nil, "expected navw:2 arm class")
+assert(found_classes["navw:2"]:find("stem%-flow") ~= nil, "idle sibling above working sibling must carry stem-flow")
+assert(found_classes["navw:2"]:find(" flow") == nil, "idle sibling arm must NOT carry flow class")
+assert(
+	found_classes["navw:3"] ~= nil
+		and found_classes["navw:3"]:find("last") ~= nil
+		and found_classes["navw:3"]:find(" flow") ~= nil
+)
+timer_hook = prev_timer
+
+print("activity_fold tests: epoch continuity, host invalidation, rail resync, L2 recovery, expand, tree stems OK")

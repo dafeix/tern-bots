@@ -3,7 +3,7 @@ import CoreGraphics
 import Foundation
 import ImageIO
 
-private let side = 30
+private let side = 42
 private let digits = Array("0123456789abcdef".utf8)
 private let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
 
