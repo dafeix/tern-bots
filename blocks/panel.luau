@@ -86,8 +86,7 @@ local function btn(
 	}, kids)
 end
 
-local function avatar_node(s: any, meta: any, size: string, blob_override: string?): any
-	local blob_id = blob_override or meta.blob or s.blobs[meta.key or meta.name]
+local function avatar_face(meta: any, size: string, blob_id: string?): any
 	local props: any = {
 		variant = "square",
 		text = meta.name,
@@ -101,6 +100,10 @@ local function avatar_node(s: any, meta: any, size: string, blob_override: strin
 		props.icon = meta.icon
 	end
 	return ui.node("avatar", props)
+end
+
+local function avatar_node(s: any, meta: any, size: string): any
+	return avatar_face(meta, size, meta.blob or s.blobs[meta.key or meta.name])
 end
 
 local function live_by_bot(entries: { any }): { [string]: { any } }
@@ -349,8 +352,9 @@ local function expr_blob(s: any, bot_name: string, expr_name: string): string?
 		return nil
 	end
 	local loaded = avatars.load_blob(s.cx, { avatar_file = path, avatar_mime = "image/png" })
-	ecache[key] = { blob = loaded, expires = now + (if loaded then 5 * 60000 else 5000) }
-	return loaded
+	local kept = loaded or (if hit then hit.blob else nil)
+	ecache[key] = { blob = kept, expires = now + (if loaded then 5 * 60000 else 5000) }
+	return kept
 end
 
 local function resolve_avatar_frames(s: any, m: any, eff_st: string?, ic: any?): (string?, string?)
@@ -372,18 +376,36 @@ local function resolve_avatar_frames(s: any, m: any, eff_st: string?, ic: any?):
 	return nil, nil
 end
 
+-- Tern 1.0.7 looks up image blobs but misses avatar blobs on daemon replay.
+-- Keep the native avatar for sizing and fallback; paint photos via image nodes.
+local function avatar_image(name: string, blob: string, key: string): any
+	return ui.node("image", { key = key, blob = blob, alt = name })
+end
+
+local function render_avatar_stage(s: any, m: any, size: string, eff_st: string?, ic: any?): any
+	local still = m.blob or s.blobs[m.key or m.name]
+	local frame_a, frame_b = resolve_avatar_frames(s, m, eff_st, ic)
+	local kids = { avatar_face(m, size, nil) }
+	if still then table.insert(kids, avatar_image(m.name, still, "still")) end
+	if frame_a and frame_a ~= still then table.insert(kids, avatar_image(m.name, frame_a, "expression")) end
+	if frame_b then
+		table.insert(
+			kids,
+			ui.el("span", { key = "alternate", class = "tb-av-frame-b" }, {
+				avatar_image(m.name, frame_b, "expression"),
+			})
+		)
+	end
+	return ui.el("span", { class = "tb-av-stage" }, kids)
+end
+
 local function render_avatar_wrap(s: any, m: any, live_entry: any?, docked: boolean?, ic: any?): any
 	local st = if live_entry then live_entry.state else nil
 	local eff_st = if live_entry then (ui_kit.entry_state(live_entry) or live_entry.state) else nil
 	local state_cls = if eff_st then (" " .. css_state(eff_st)) else " offline"
 	local ic_cls = if ic then (if ic.dir == "out" then " ic-out" else " ic-in") else ""
 	local phase_cls = avatar_phase_class(m.key or m.name or "")
-	local frame_a, frame_b = resolve_avatar_frames(s, m, eff_st, ic)
-	local stage_kids: { any } = { avatar_node(s, m, "md", frame_a) }
-	if frame_b then
-		table.insert(stage_kids, ui.el("span", { class = "tb-av-frame-b" }, { avatar_node(s, m, "md", frame_b) }))
-	end
-	local kids: { any } = { ui.el("span", { class = "tb-av-stage" }, stage_kids) }
+	local kids: { any } = { render_avatar_stage(s, m, "md", eff_st, ic) }
 	if not docked then
 		table.insert(
 			kids,
@@ -909,12 +931,7 @@ local function render_nav_avatar(s: any, m: any, p: any, ic: any?): any
 	local state_cls = if eff_st then (" " .. css_state(eff_st)) else " offline"
 	local ic_cls = if ic then (if ic.dir == "out" then " ic-out" else " ic-in") else ""
 	local phase_cls = avatar_phase_class(m.key or m.name or "")
-	local frame_a, frame_b = resolve_avatar_frames(s, m, eff_st, ic)
-	local stage_kids: { any } = { avatar_node(s, m, "sm", frame_a) }
-	if frame_b then
-		table.insert(stage_kids, ui.el("span", { class = "tb-av-frame-b" }, { avatar_node(s, m, "sm", frame_b) }))
-	end
-	local kids: { any } = { ui.el("span", { class = "tb-av-stage" }, stage_kids) }
+	local kids: { any } = { render_avatar_stage(s, m, "sm", eff_st, ic) }
 	if eff_st then
 		local dot_state = css_state(eff_st)
 		local dot_text = if st == "waiting_input"
@@ -1238,30 +1255,29 @@ local function move_bot(s: any, item: string?, index: any)
 	s.bots = ordered
 end
 
-local function reload_bots(s: any, periodic: boolean?, catalog: bots.SkillCatalog?): boolean
+local function reload_bots(s: any, periodic: boolean?, catalog: bots.SkillCatalog?, blob_cx: any?): boolean
 	local now = tern.now()
-	s.bots_due = now + 60000
+	local next_due = now + 60000
 	local items = bots.list(catalog)
 	apply_bot_order(items)
 	local watcher: string? = nil
 	local cache: { [string]: any } = {}
 	local blobs: { [string]: string } = {}
+	local cx = blob_cx or s.cx
 	for _, m in items do
 		if m.watch_failures and (watcher == nil or m.name < watcher) then watcher = m.name end
 		if m.avatar_file then
-			local entry = if periodic then s.avatar_cache[m.name] else nil
-			if
-				not entry
-				or not entry.blob
-				or entry.path ~= m.avatar_file
-				or entry.mime ~= m.avatar_mime
-				or now >= entry.expires
-			then
-				local loaded_blob = avatars.load_blob(s.cx, m)
+			local prev = s.avatar_cache[m.name]
+			local same_file = prev ~= nil and prev.path == m.avatar_file and prev.mime == m.avatar_mime
+			local entry = if periodic and same_file then prev else nil
+			if not entry or not entry.blob or now >= entry.expires then
+				local loaded_blob = avatars.load_blob(cx, m)
+				local kept_blob = loaded_blob or (if same_file and prev then prev.blob else nil)
+				if not loaded_blob then next_due = math.min(next_due, now + 5000) end
 				entry = {
 					path = m.avatar_file,
 					mime = m.avatar_mime,
-					blob = loaded_blob,
+					blob = kept_blob,
 					expires = now + (if loaded_blob then 5 * 60000 else 5000),
 				}
 			end
@@ -1269,6 +1285,7 @@ local function reload_bots(s: any, periodic: boolean?, catalog: bots.SkillCatalo
 			blobs[m.name] = entry.blob
 		end
 	end
+	s.bots_due = next_due
 	local plist, perr = bots.profile_list()
 	local active_p = if perr then nil else select(1, bots.active_profile())
 	local changed = not window_state.equal(s.bots, items)
@@ -5448,7 +5465,7 @@ local panel: BlockDef<any> = {
 			if cloud then
 				feishu.refresh(s)
 			else
-				reload_bots(s)
+				reload_bots(s, nil, nil, cx)
 			end
 		elseif act == "feishu-results" and s.dispatch_result then
 			s.dialog = { kind = "feishu-results", result = s.dispatch_result }
