@@ -2,6 +2,8 @@
 -- Read-only, in-memory view of ~/bots/.jobs. This module never starts agents or edits records.
 local ARCHIVE_KEY = "team_task_archive"
 local tf = require("./textfield")
+local delivery = require("./delivery")
+local policy = require("./team_policy")
 
 local M = {}
 M.PAGE_SIZE = 12
@@ -72,12 +74,26 @@ local function archived(raw: any, now: number, days: number): boolean
 	return stamp < current - days * DAY_SECONDS
 end
 
--- Missing timestamps sort last; ties use stable serialized identity, not directory order.
+-- Missing timestamps sort last; ties use stable serialized identity ascending for UI list pagination.
 local function newer(a: any, b: any): boolean
 	local at, bt = a.sort_at or 0, b.sort_at or 0
 	if at ~= bt then return at > bt end
 	if a.job_id ~= b.job_id then return a.job_id < b.job_id end
 	return a.index < b.index
+end
+
+-- Canonical superseding order (matches lib/job_store.py `_task_sort_key`, descending: larger is newer):
+-- (1) timestamp (updated_at / job.updated_at / created_at), missing timestamps sort last (0);
+-- (2) job_id (ASCII/byte lexicographic descending — larger job_id is newer);
+-- (3) index (task index within job descending — larger index is newer).
+-- Note: per-task delivery_rev/attempt is intentionally NOT used for cross-task ordering
+-- (an older blocked review with 2 revisions must not outrank a newer review with 1 revision);
+-- cross-version replacement is handled explicitly by rework_of lineage.
+local function review_newer(a: any, b: any): boolean
+	local at, bt = a.sort_at or 0, b.sort_at or 0
+	if at ~= bt then return at > bt end
+	if a.job_id ~= b.job_id then return a.job_id > b.job_id end
+	return a.index > b.index
 end
 
 local function normalize(raw: any, source: string, mtime: any, size: any): any?
@@ -125,6 +141,58 @@ local function normalize(raw: any, source: string, mtime: any, size: any): any?
 			end
 			local updated = timestamp(task.updated_at) or timestamp(raw.updated_at) or timestamp(raw.created_at)
 			local started = timestamp(task.started_at) or timestamp(raw.created_at)
+			local parsed_rcpt = delivery.parse_receipt(task)
+			local rev_ref: any = nil
+			if type(task.review_of) == "table" and type(task.review_of.job_id) == "string" then
+				rev_ref = {
+					job_id = task.review_of.job_id,
+					index = tonumber(task.review_of.index) or 1,
+					version = optional_text(task.review_of.version),
+				}
+			end
+			local rwk_ref: any = nil
+			if type(task.rework_of) == "table" and type(task.rework_of.job_id) == "string" then
+				rwk_ref = {
+					job_id = task.rework_of.job_id,
+					index = tonumber(task.rework_of.index) or 1,
+					version = optional_text(task.rework_of.version),
+				}
+			end
+			local ver_ref: any = nil
+			if type(task.verify_of) == "table" and type(task.verify_of.job_id) == "string" then
+				ver_ref = {
+					job_id = task.verify_of.job_id,
+					index = tonumber(task.verify_of.index) or 1,
+					version = optional_text(task.verify_of.version),
+					attempt = tonumber(task.verify_of.attempt),
+				}
+			end
+			local model_chain: { string }? = nil
+			if type(task.model_chain) == "table" then
+				local mc: { string } = {}
+				for _, m in task.model_chain do
+					if type(m) == "string" and m ~= "" then table.insert(mc, m) end
+				end
+				if #mc > 0 then model_chain = mc end
+			end
+			local d_history: { any } = {}
+			if type(task.delivery_history) == "table" then
+				for _, h in task.delivery_history do
+					if type(h) == "table" then table.insert(d_history, h) end
+				end
+			end
+			local ro_intent = task.read_only_intent == true or task.readOnly == true or task.read_only == true
+			local ro_enforce = optional_text(task.read_only_enforcement)
+				or (if task.read_only == true then "tool_restricted" elseif ro_intent then "soft_only" else "none")
+			local host_observed: { string }? = nil
+			if type(task.host_observed_models) == "table" then
+				local ho: { string } = {}
+				for _, m in task.host_observed_models do
+					if type(m) == "string" and m ~= "" then table.insert(ho, m) end
+				end
+				if #ho > 0 then host_observed = ho end
+			end
+			local task_type_opt = optional_text(task.task_type)
 			table.insert(job.rows, {
 				job = job,
 				job_id = id,
@@ -135,6 +203,29 @@ local function normalize(raw: any, source: string, mtime: any, size: any): any?
 				model = text(task.model),
 				fallback_model = optional_text(task.fallback_model),
 				actual_model = optional_text(task.actual_model),
+				fallback_used = task.fallback_used == true,
+				model_chain = model_chain,
+				host_observed_models = host_observed,
+				host_init_model = optional_text(task.host_init_model),
+				model_evidence_source = optional_text(task.model_evidence_source),
+				model_evidence_gap = optional_text(task.model_evidence_gap),
+				manual_model_switch = task.manual_model_switch == true,
+				recovered_mid_run = task.recovered_mid_run == true,
+				profile_id = optional_text(task.profile_id),
+				task_type = task_type_opt,
+				version = optional_text(task.version),
+				read_only = task.read_only == true,
+				read_only_intent = ro_intent,
+				read_only_enforcement = ro_enforce,
+				require_hard_readonly = task.require_hard_readonly == true,
+				review_of = rev_ref,
+				rework_of = rwk_ref,
+				verify_of = ver_ref,
+				requires_runtime_test = task.requires_runtime_test == true or task_type_opt == "review",
+				auto_fallback_enabled = task.auto_fallback_enabled == true,
+				model_evidence_complete = task.model_evidence_complete,
+				delivery_rev = tonumber(task.delivery_rev) or 0,
+				human_accepted = task.human_accepted == true,
 				started_at = started,
 				updated_at = updated,
 				sort_at = updated or started or 0,
@@ -145,7 +236,14 @@ local function normalize(raw: any, source: string, mtime: any, size: any): any?
 				output_file = if type(task.output_file) == "string" then task.output_file else nil,
 				artifact_exists = task.artifact_exists == true,
 				state = state,
+				execution_label = delivery.exec_label(state),
 				done = done,
+				delivery = if type(task.delivery) == "table" then task.delivery else nil,
+				delivery_receipt = parsed_rcpt,
+				delivery_status = parsed_rcpt.status,
+				delivery_label = parsed_rcpt.label,
+				delivery_error = parsed_rcpt.error,
+				delivery_history = d_history,
 				retry_of = if type(raw.retry_of) == "table"
 					then text(raw.retry_of.job_id) .. " #" .. tostring(raw.retry_of.index)
 					else optional_text(task.retry_of),
@@ -285,6 +383,312 @@ function M.refresh(s: any): boolean
 		projects[project or "未知"] = true
 		dispatchers[row.job.dispatcher] = true
 		bot_names[row.bot] = true
+	end
+	-- FIRST cross-check independent review / verify rows against their referenced implementation task's
+	-- actual models/chain so authoritative verdict precedence runs BEFORE superseding decisions.
+	for _, row: any in any_rows do
+		if row.review_of and row.delivery_receipt and not row.delivery_error then
+			local impl_key = row.review_of.job_id .. ":" .. tostring(row.review_of.index)
+			local impl_row = d.by_key[impl_key]
+			local rcpt = row.delivery_receipt
+			if impl_row then
+				local vres = policy.verify_review_result(row, impl_row, nil)
+				if vres.status == "blocked" then
+					rcpt.model_check_status = "blocked"
+					rcpt.model_check_reasons = vres.reasons
+					row.delivery_status = "review_blocked"
+					row.delivery_label = delivery.verdict_label("review_blocked", math.max(1, rcpt.open_blocking_count))
+				elseif vres.status == "unverified" then
+					rcpt.model_check_status = "unverified"
+					rcpt.model_check_reasons = vres.reasons
+					if
+						row.delivery_status == "passed"
+						or row.delivery_status == "pending_verification"
+						or row.delivery_status == "pending_confirm"
+					then
+						row.delivery_status = "unverified"
+						row.delivery_label = delivery.verdict_label("unverified")
+					end
+				elseif vres.status == "ok" and rcpt.model_check_status == nil then
+					rcpt.model_check_status = "ok"
+					if type(row.delivery) == "table" and row.task_type == "review" then
+						local eval_rcpt: any = table.clone(row.delivery)
+						eval_rcpt.model_check = { status = "ok", reasons = vres.reasons }
+						local eval_task: any = table.clone(row)
+						eval_task.delivery = eval_rcpt
+						local reparsed = delivery.parse_receipt(eval_task)
+						if not reparsed.error then
+							row.delivery_status = reparsed.status
+							row.delivery_label = reparsed.label
+						end
+					end
+				end
+			end
+		end
+	end
+	-- Mark superseded review/rework rounds while keeping old evidence fully viewable.
+	-- Program-enforced rule: an unreturned, error, unverified, undetermined, mismatched, or blocker-omitting
+	-- review NEVER supersedes an old blocked review.
+	local function all_open_blockers_disposed(old_row: any, new_row: any): boolean
+		local old_rcpt = old_row and old_row.delivery_receipt
+		if not old_rcpt or type(old_rcpt.blockers) ~= "table" then return true end
+		local open_ids: { string } = {}
+		for _, b in old_rcpt.blockers do
+			if type(b) == "table" and b.status ~= "resolved" and (b.severity == "high" or b.severity == "medium") then
+				table.insert(open_ids, tostring(b.id or ""))
+			end
+		end
+		if #open_ids == 0 then return true end
+		local new_rcpt = new_row and new_row.delivery_receipt
+		if not new_rcpt or type(new_rcpt.blockers) ~= "table" then return false end
+		local by_id: { [string]: any } = {}
+		for _, nb in new_rcpt.blockers do
+			if type(nb) == "table" and type(nb.id) == "string" and nb.id ~= "" then by_id[nb.id] = nb end
+		end
+		for _, bid in open_ids do
+			local nb = by_id[bid]
+			if not nb then return false end
+			if new_row.delivery_status == "review_blocked" then
+				if nb.status ~= "resolved" and nb.status ~= "open" then return false end
+			else
+				if nb.status ~= "resolved" then return false end
+			end
+		end
+		return true
+	end
+	local function valid_rework_for_blocked(src: any, rwk: any): boolean
+		if not src or not rwk or not rwk.rework_of then return false end
+		if src.delivery_status ~= "review_blocked" then return false end
+		if rwk.task_type ~= "implement" then return false end
+		if rwk.state ~= "succeeded" or rwk.done ~= true then return false end
+		if not src.cwd or not rwk.cwd or rwk.cwd ~= src.cwd then return false end
+		if not src.version or src.version == "" then return false end
+		if not rwk.version or rwk.version == "" then return false end
+		if rwk.rework_of.version ~= src.version then return false end
+		if rwk.version == src.version then return false end
+		return true
+	end
+	local function is_trusted_replacement(
+		old_row: any,
+		cand: any,
+		expected_cwd: string?,
+		expected_ver: string?,
+		is_rework_ver: boolean
+	): boolean
+		if not old_row or not cand or cand == old_row then return false end
+		if cand.task_type ~= "review" then return false end
+		if cand.state ~= "succeeded" or cand.done ~= true then return false end
+		if cand.delivery_error or not cand.delivery_receipt then return false end
+		if not expected_cwd or cand.cwd ~= expected_cwd then return false end
+		if not expected_ver or expected_ver == "" or cand.version ~= expected_ver then return false end
+		local rcpt_ver = cand.delivery_receipt.version
+		if not rcpt_ver or rcpt_ver ~= expected_ver then return false end
+		if is_rework_ver and old_row.version and cand.version == old_row.version then return false end
+		if cand.delivery_receipt.model_check_status ~= "ok" then return false end
+		if
+			cand.delivery_status == "undetermined"
+			or cand.delivery_status == "unverified"
+			or cand.delivery_status == "pending_review"
+			or cand.delivery_status == "pending_confirm"
+		then
+			return false
+		end
+		if old_row.delivery_status == "review_blocked" then
+			if not all_open_blockers_disposed(old_row, cand) then return false end
+		end
+		return true
+	end
+	local rework_for_review: { [string]: any } = {}
+	for _, row: any in any_rows do
+		if row.rework_of then
+			local src_key = row.rework_of.job_id .. ":" .. tostring(row.rework_of.index)
+			local src_row = d.by_key[src_key]
+			if valid_rework_for_blocked(src_row, row) then
+				local prev_rwk = rework_for_review[src_key]
+				if not prev_rwk or review_newer(row, prev_rwk) then rework_for_review[src_key] = row end
+			end
+		end
+	end
+	local reviews_for_impl_list: { [string]: { any } } = {}
+	for _, row: any in any_rows do
+		if row.task_type == "review" or row.task_type == "verify" then
+			row.superseded = nil
+			row.superseded_by = nil
+		end
+		if row.review_of and row.task_type == "review" then
+			local impl_key = row.review_of.job_id .. ":" .. tostring(row.review_of.index)
+			local list = reviews_for_impl_list[impl_key]
+			if not list then
+				list = {}
+				reviews_for_impl_list[impl_key] = list
+			end
+			table.insert(list, row)
+		end
+	end
+	for _, list in reviews_for_impl_list do
+		table.sort(list, review_newer)
+	end
+	for _, row: any in any_rows do
+		local best_cand: any = nil
+		if row.review_of and row.task_type == "review" then
+			local impl_key = row.review_of.job_id .. ":" .. tostring(row.review_of.index)
+			local list = reviews_for_impl_list[impl_key] or {}
+			for _, cand in list do
+				if
+					cand ~= row
+					and review_newer(cand, row)
+					and is_trusted_replacement(row, cand, row.cwd, row.version, false)
+				then
+					best_cand = cand
+					break
+				end
+			end
+		end
+		if
+			(row.task_type == "review" or row.task_type == "verify" or row.task_type == nil)
+			and rework_for_review[row.key]
+		then
+			local rwk = rework_for_review[row.key]
+			local list = reviews_for_impl_list[rwk.key] or {}
+			for _, cand in list do
+				if is_trusted_replacement(row, cand, rwk.cwd, rwk.version, true) then
+					if not best_cand or review_newer(cand, best_cand) then best_cand = cand end
+					break
+				end
+			end
+		end
+		if best_cand then
+			row.superseded = true
+			row.superseded_by = best_cand.key
+		end
+	end
+	-- Re-check verify rows against their linked review's current revision and superseding state.
+	for _, row: any in any_rows do
+		if row.task_type == "verify" then
+			local rcpt = if row.delivery_receipt and not row.delivery_error then row.delivery_receipt else nil
+			local vref = row.verify_of
+			local rref = row.review_of
+			local v_status: string? = nil
+			local v_code: string? = nil
+			local v_reason: string? = nil
+			local v_superseded_by: string? = nil
+			if not vref or not rref then
+				v_status, v_reason = "unverified", "实测缺少 review_of 或 verify_of 绑定"
+			else
+				local rev_row = d.by_key[vref.job_id .. ":" .. tostring(vref.index)]
+				local impl_row = d.by_key[rref.job_id .. ":" .. tostring(rref.index)]
+				if not rev_row or not impl_row then
+					v_status, v_reason = "unverified", "无法定位关联的独立复审或实现任务"
+				elseif row.bot == impl_row.bot then
+					v_status, v_reason = "blocked", "实测验收不能由实现者自己承担"
+				elseif rev_row.cwd ~= row.cwd or impl_row.cwd ~= row.cwd then
+					v_status, v_reason = "blocked", "实测项目目录与实现/复审不一致"
+				elseif not row.version or rev_row.version ~= row.version or impl_row.version ~= row.version then
+					v_status, v_reason = "blocked", "实测版本与实现/复审不一致"
+				elseif
+					not rev_row.review_of
+					or rev_row.review_of.job_id ~= rref.job_id
+					or rev_row.review_of.index ~= rref.index
+					or rev_row.review_of.version ~= row.version
+				then
+					v_status, v_reason = "blocked", "关联复审与实测指向的不是同一实现任务"
+				elseif vref.attempt == nil or vref.attempt ~= rev_row.delivery_rev or rev_row.delivery_rev < 1 then
+					v_status, v_reason = "blocked", "verify_of.attempt 与复审当前 revision 不一致"
+				elseif rev_row.superseded == true then
+					local sup_by_key = rev_row.superseded_by
+					local sup_row = if type(sup_by_key) == "string" then d.by_key[sup_by_key] else nil
+					local sup_ver = if sup_row and type(sup_row.version) == "string" then sup_row.version else nil
+					local diff_version = sup_ver ~= nil and row.version ~= nil and sup_ver ~= row.version
+					local self_blocked = rcpt ~= nil
+						and (
+							rcpt.runtime_test_result == "failed"
+							or rcpt.open_blocking_count > 0
+							or rcpt.model_check_status == "blocked"
+							or rcpt.raw_status == "review_blocked"
+						)
+					if row.superseded == true then
+						-- Direct Case 2 rework targeting this verify row already passed a trusted re-review
+						-- that disposed its blockers. Keep it; do not overwrite with Case 1 VERIFY_SELF_BLOCKED_ACTIVE.
+						v_superseded_by = row.superseded_by
+						v_status, v_code, v_reason =
+							"blocked",
+							"VERIFY_REVIEW_SUPERSEDED",
+							"本实测已被返修后新版复审（"
+								.. tostring(v_superseded_by or "新版")
+								.. "）替代，旧实测证据仅作只读保留"
+					elseif self_blocked and not diff_version then
+						-- Same-version review replacement (Case 1) MUST NOT swallow an active verify failure/blocker.
+						v_status = "blocked"
+						v_code = "VERIFY_SELF_BLOCKED_ACTIVE"
+						v_reason = "关联复审虽已被同版本新版复审（"
+							.. tostring(sup_by_key or "新版")
+							.. "）替代，但本实测仍存在未处置的阻塞/失败，保留为活跃阻塞"
+					else
+						v_superseded_by = sup_by_key or "新版"
+						v_status, v_code, v_reason =
+							"blocked",
+							"VERIFY_REVIEW_SUPERSEDED",
+							"关联复审已被新版复审（"
+								.. tostring(v_superseded_by)
+								.. "）替代，旧实测证据仅作只读保留，请重新针对新版复审发起实测"
+					end
+				elseif rev_row.delivery_status == "review_blocked" then
+					v_status, v_reason = "blocked", "关联复审处于阻塞状态"
+				elseif rev_row.delivery_status ~= "pending_verification" then
+					v_status, v_reason =
+						"unverified",
+						"关联复审状态非可信待实测（当前：" .. tostring(rev_row.delivery_status) .. "）"
+				end
+			end
+			if v_code == "VERIFY_REVIEW_SUPERSEDED" then
+				row.superseded = true
+				row.superseded_by = v_superseded_by
+				if rcpt then
+					rcpt.verify_check_status = "blocked"
+					if v_reason then rcpt.verify_check_reasons = { v_reason } end
+					if
+						row.delivery_status == "passed"
+						or row.delivery_status == "pending_verification"
+						or row.delivery_status == "pending_confirm"
+					then
+						row.delivery_status = "unverified"
+						row.delivery_label = delivery.verdict_label("unverified")
+					end
+				end
+			elseif rcpt and v_status == "blocked" then
+				rcpt.verify_check_status = "blocked"
+				if v_reason then rcpt.verify_check_reasons = { v_reason } end
+				row.delivery_status = "review_blocked"
+				row.delivery_label = delivery.verdict_label("review_blocked", math.max(1, rcpt.open_blocking_count))
+			elseif rcpt and v_status == "unverified" then
+				rcpt.verify_check_status = "unverified"
+				if v_reason then rcpt.verify_check_reasons = { v_reason } end
+				if
+					row.delivery_status == "passed"
+					or row.delivery_status == "pending_verification"
+					or row.delivery_status == "pending_confirm"
+				then
+					row.delivery_status = "unverified"
+					row.delivery_label = delivery.verdict_label("unverified")
+				end
+			elseif rcpt and v_status == nil and rcpt.verify_check_status == nil then
+				rcpt.verify_check_status = "ok"
+				if type(row.delivery) == "table" then
+					local eval_rcpt: any = table.clone(row.delivery)
+					eval_rcpt.verify_check = { status = "ok" }
+					if rcpt.model_check_status then
+						eval_rcpt.model_check = { status = rcpt.model_check_status, reasons = rcpt.model_check_reasons }
+					end
+					local eval_task: any = table.clone(row)
+					eval_task.delivery = eval_rcpt
+					local reparsed = delivery.parse_receipt(eval_task)
+					if not reparsed.error then
+						row.delivery_status = reparsed.status
+						row.delivery_label = reparsed.label
+					end
+				end
+			end
+		end
 	end
 	d.options, d.total = { project = projects, dispatcher = dispatchers, bot = bot_names }, total
 	d.loaded, d.error = true, if #errors > 0 then table.concat(errors, "\n") else nil
@@ -756,6 +1160,85 @@ function M.event(s: any, ev: any, dispatch_window: any, confirm_action: any): bo
 		d.retry_target = nil
 		return confirmed_run(s, dispatch_window, row, "retry", prompt)
 	end
+	if
+		act == "task-confirm-passed"
+		or act == "task-confirm-pending-verify"
+		or act == "task-confirm-resolve-blockers"
+	then
+		-- Fail closed: do not synthesize user authority or cancel runtime-test / blocker gates without
+		-- an unforgeable host user-confirmation capability.
+		d.error =
+			"宿主未提供可证明的人工确认入口（同 UID 文件权限不构成 OS 隔离，不可凭请求布尔值授权）；当前验收状态与实测门槛保持不变。请通过同版独立 verify 任务写入实测证据。"
+		d.notice = nil
+		return true
+	end
+	if act == "task-rework-open" then
+		local row = M.selected(s)
+		if not row then return stale_error(d, "请先选择任务。") end
+		if type(dispatch_window) ~= "function" then
+			return stale_error(d, "当前页面未集成返修派单入口。")
+		end
+		if type(confirm_action) ~= "function" then return stale_error(d, "返修派单需要确认界面。") end
+		local next_owner = (row.delivery_receipt and row.delivery_receipt.next_owner)
+			or (if row.rework_of then row.bot else nil)
+			or row.bot
+		local detail = "基于审查阻塞 "
+			.. row.job_id
+			.. " #"
+			.. tostring(row.index)
+			.. (if row.version then " · 版本 " .. row.version else "")
+			.. "\n将由「"
+			.. next_owner
+			.. "」发起返修任务（不自动重发原指令，不改写全局默认预设）。"
+		local confirm: any = confirm_action
+		confirm(s, "确认派发返修任务？", detail, "确认派返修", function()
+			local current = M.locate(s, row.job_id, row.index)
+			if not current or current ~= row then
+				stale_error(d, "任务记录已更新，请刷新后重试。")
+				return
+			end
+			local ok, sent = pcall(dispatch_window, s, {
+				op = "dispatch_rework",
+				source_job_id = row.job_id,
+				source_index = row.index,
+				bot = next_owner,
+				cwd = row.cwd,
+				version = row.version,
+				review_bot = row.bot,
+			})
+			if not ok or sent == false then
+				d.error = "未能提交返修派单：" .. tostring(sent)
+			else
+				d.notice = "已发起返修派单请求（等待执行确认）"
+				d.error = nil
+			end
+		end)
+		return true
+	end
+	if act == "task-rereview-open" then
+		local row = M.selected(s)
+		if not row then return stale_error(d, "请先选择任务。") end
+		if type(dispatch_window) ~= "function" then
+			return stale_error(d, "当前页面未集成复审派单入口。")
+		end
+		local ok, sent = pcall(dispatch_window, s, {
+			op = "open_dispatch_check",
+			impl_job_id = row.job_id,
+			impl_index = row.index,
+			impl_bot = row.bot,
+			impl_model = row.actual_model or row.model,
+			impl_model_source = if row.actual_model then "actual" else "configured",
+			impl_model_chain = row.model_chain,
+			version = row.version,
+			cwd = row.cwd,
+		})
+		if not ok or sent == false then
+			d.error = "未能打开复审预检：" .. tostring(sent)
+		else
+			d.error = nil
+		end
+		return true
+	end
 	local action = string.match(act, "^task%-(jump)$")
 		or string.match(act, "^task%-(interrupt)$")
 		or string.match(act, "^task%-(resume)$")
@@ -783,16 +1266,15 @@ function M.init(s: any): any
 	return d
 end
 
-function M.state_label(state: string): string
-	return ({
-		queued = "排队中",
-		working = "运行中",
-		waiting_input = "待确认",
-		failed = "失败",
-		timeout = "超时",
-		lost = "失联",
-		succeeded = "成功",
-	})[state] or "未知"
+function M.board_summary(s: any, diag: any): delivery.BoardSummary
+	local d = s.tasks or s
+	return delivery.summarize_board(diag, d.rows)
 end
+
+function M.delivery_label(status: string?, open_blocking_count: number?): string
+	return delivery.verdict_label(status, open_blocking_count)
+end
+
+function M.state_label(state: string): string return delivery.exec_label(state) end
 
 return M

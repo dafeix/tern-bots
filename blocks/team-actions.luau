@@ -129,7 +129,7 @@ local function task_action(cx: any, p: any)
 			if not allowed then error(why) end
 		end
 		local token = bots.new_session_id()
-		local id = "job-" .. token
+		local id = "job-" .. bots.new_session_id()
 		local chosen = if p.use_fallback then assert(t.fallback_model, "没有备用模型") else t.model
 		jobs.launch(
 			cx,
@@ -138,7 +138,24 @@ local function task_action(cx: any, p: any)
 				retry_of = { job_id = job.job_id, index = p.index },
 				ancestors = job.ancestors,
 				depth = job.depth,
-				tasks = { { bot = t.bot, prompt = p.prompt, cwd = t.cwd, keep_pane = true, model = chosen } },
+				tasks = {
+					{
+						bot = t.bot,
+						prompt = p.prompt,
+						cwd = t.cwd,
+						keep_pane = true,
+						model = chosen,
+						fallback_model = if p.use_fallback then nil else t.fallback_model,
+						task_type = t.task_type,
+						version = t.version,
+						review_of = t.review_of,
+						rework_of = t.rework_of,
+						verify_of = t.verify_of,
+						require_hard_readonly = t.require_hard_readonly,
+						requires_runtime_test = t.requires_runtime_test,
+						route_profile = p.route_profile or t.route_profile,
+					},
+				},
 			},
 			job.dispatcher,
 			token,
@@ -157,12 +174,121 @@ local function task_action(cx: any, p: any)
 	end
 end
 
+local function record_delivery(cx: any, _p: any)
+	-- Fail closed: Tern does not provide an unforgeable user-confirmation capability to plugin child processes.
+	-- Same-UID file permissions (0600) are not OS isolation, and request booleans cannot confer user authority.
+	local msg =
+		"宿主未提供可证明的人工确认入口（不可凭请求布尔值授权；同 UID 文件权限不构成 OS 隔离），未修改当前结论、未取消实测门槛"
+	if cx then cx:toast("error", "人工确认已拒绝（缺少宿主权威入口）", msg) end
+	error(msg)
+end
+
+local function dispatch_rework(cx: any, p: any)
+	if type(p.bot) ~= "string" or not bots.is_bot(p.bot) then error("找不到返修目标 Bot") end
+	if type(p.source_job_id) ~= "string" or type(p.source_index) ~= "number" then error("缺少返修源任务") end
+	if type(p.prompt) ~= "string" or not p.prompt:find("%S") then error("请填写明确的返修指令") end
+	local new_ver = if type(p.version) == "string" then string.match(p.version, "^%s*(.-)%s*$") else ""
+	if not new_ver or new_ver == "" then error("请填写新产物版本号（不可沿用旧版）") end
+	local src_ver = if type(p.source_version) == "string" then string.match(p.source_version, "^%s*(.-)%s*$") else nil
+	if src_ver and src_ver ~= "" and new_ver == src_ver then
+		error("新产物版本（" .. new_ver .. "）须区别于原阻塞版本")
+	end
+	local token = bots.new_session_id()
+	local id = "job-" .. bots.new_session_id()
+	jobs.launch(
+		cx,
+		{
+			job_id = id,
+			route_profile = p.route_profile,
+			tasks = {
+				{
+					bot = p.bot,
+					prompt = p.prompt,
+					cwd = p.cwd or bots.dir(p.bot),
+					keep_pane = true,
+					task_type = "implement",
+					version = new_ver,
+					route_profile = p.route_profile,
+					rework_of = {
+						job_id = p.source_job_id,
+						index = p.source_index,
+						version = if src_ver and src_ver ~= "" then src_ver else nil,
+					},
+				},
+			},
+		},
+		"本机用户",
+		token,
+		function() return true end,
+		function(res, now)
+			if now then
+				now:toast(
+					if res.error then "error" else "info",
+					if res.error then "返修派单被拦截或失败" else "已派发返修任务",
+					res.error or id
+				)
+			end
+			return true
+		end
+	)
+end
+
+local function dispatch_review(cx: any, p: any)
+	if type(p.bot) ~= "string" or not bots.is_bot(p.bot) then error("找不到审查目标 Bot") end
+	if type(p.impl_job_id) ~= "string" or type(p.impl_index) ~= "number" then
+		error("缺少送审关联实现任务")
+	end
+	if type(p.prompt) ~= "string" or not p.prompt:find("%S") then error("请填写明确的审查指令") end
+	local token = bots.new_session_id()
+	local id = "job-" .. bots.new_session_id()
+	jobs.launch(
+		cx,
+		{
+			job_id = id,
+			route_profile = p.route_profile,
+			tasks = {
+				{
+					bot = p.bot,
+					prompt = p.prompt,
+					cwd = p.cwd or bots.dir(p.bot),
+					keep_pane = true,
+					task_type = "review",
+					independent_review = true,
+					version = p.version,
+					require_hard_readonly = p.require_hard_readonly == true,
+					route_profile = p.route_profile,
+					review_of = { job_id = p.impl_job_id, index = p.impl_index, version = p.version },
+				},
+			},
+		},
+		"本机用户",
+		token,
+		function() return true end,
+		function(res, now)
+			if now then
+				now:toast(
+					if res.error then "error" else "info",
+					if res.error then "独立送审被拦截" else "已派发独立审查任务",
+					res.error or id
+				)
+			end
+			return true
+		end
+	)
+end
+
 function actions.run(cx: any, p: any)
 	local ok, err = pcall(function()
 		if p.op == "team_batch" then
 			batch(cx, p)
 		elseif p.op == "team_pane" then
 			pane_action(cx, p)
+		elseif p.op == "record_delivery" then
+			record_delivery(cx, p)
+		elseif p.op == "dispatch_rework" then
+			dispatch_rework(cx, p)
+		elseif p.op == "dispatch_review" then
+			dispatch_review(cx, p)
 		else
 			task_action(cx, p)
 		end

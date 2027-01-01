@@ -12,6 +12,8 @@ Usage:
   botctl.sh close <pane...> [--force]
   botctl.sh gc [--idle-sec N] [--bot 名字]
   botctl.sh profile list | use <id|none> | save <id> <name> [--note "..."] [--no-activate] | delete <id>
+  botctl.sh health
+  botctl.sh check < tasks.json
   botctl.sh dispatch [--async] < tasks.json
   botctl.sh status <job_id>
   botctl.sh wait <job_id> [timeout_sec]
@@ -23,10 +25,13 @@ peers / say / ask / log / close / gc:
   log   查看 ~/bots/.intercom/log.jsonl 统一对讲流水（零开销，不唤醒 Bot）；
   close 主动关闭指定 dispatch 分块（保护手动会话；非空闲需 --force）；
   gc    清理空闲达到 N 秒（默认 0）的后台停靠 dispatch 分块；
-  profile 管理 ~/bots/profiles.json 预设（叠加层，不覆盖各 bot.json；仅对新会话生效）。
+  profile 管理 ~/bots/profiles.json 预设（叠加层，不覆盖各 bot.json；仅对新会话生效）；
+  health  只读预览全部预设的岗位、模型、冲突、只读降级、缺备、网关与旧会话（不写配置）；
+  check   只读预检派单请求并返回原因、条件、下一步与合格一次性路线（不启动分块）。
+  说明：交付结论仅由可信宿主终态回执或人工确认界面写入，不保留 CLI 自证写入入口。
 
 tasks.json:
-  {"timeout":秒(10-3600，默认115),"async":false,"tasks":[{"bot":"名字","cwd":"/绝对目录","prompt":"…","pane":可选复用分块ID,"keep_pane":false,"model":"可选","fallback_model":"可选"}]}
+  {"timeout":秒(10-3600，默认115),"async":false,"route_profile":"可选一次性预设ID","tasks":[{"bot":"名字","cwd":"/绝对目录","prompt":"…","pane":可选复用分块ID,"keep_pane":false,"model":"可选","fallback_model":"可选","task_type":"chat|implement|review|verify","version":"可选版本","require_hard_readonly":false,"review_of":{"job_id":"…","index":1,"version":"…"},"rework_of":{"job_id":"…","index":1,"version":"…"},"verify_of":{"job_id":"…","index":1,"version":"…","attempt":1}}]}
   传 pane 可显式复用同 Bot/同目录/同策略的空闲热分块（保留上下文）；省略则干净新开。
   派单成功且结果已保存后，自动关闭仍在后台停靠的分块（重载不失忆）；keep_pane:true 保留分块。
   status 读取成功返回 0（不代表任务成功）；wait 返回 0 成功、3 批次已结束但有非成功项、124 本次等待超时。
@@ -198,6 +203,15 @@ PY
       *) usage ;;
     esac
     ;;
+  health)
+    [[ $# == 0 ]] || usage
+    ;;
+  check)
+    [[ $# == 0 ]] || usage
+    if [[ -t 0 ]]; then
+      printf 'check 需要从 stdin 读入任务 JSON\n' >&2; usage
+    fi
+    ;;
   dispatch)
     while [[ $# -gt 0 ]]; do
       case $1 in
@@ -231,7 +245,7 @@ esac
 
 umask 077
 use_ic_queue=false
-if [[ $op == peers || $op == say || $op == ask || $op == close || $op == gc || $op == profile ]]; then
+if [[ $op == peers || $op == say || $op == ask || $op == close || $op == gc || $op == profile || $op == health || $op == check ]]; then
   use_ic_queue=true
   mkdir -p "$HOME/bots/.ic-queue"
   chmod 700 "$HOME/bots/.ic-queue"
@@ -286,6 +300,20 @@ elif [[ $op == gc ]]; then
     --arg pane "${TERN_PANE-}" \
     '{op:"gc",idle_sec:$idle_sec,bot:(if $bot == "" then null else $bot end),anchor:(if $pane == "" then null else ($pane | tonumber) end)} | del(.bot | select(. == null)) | del(.anchor | select(. == null))' \
     > "$request_dir/request.json"
+elif [[ $op == health ]]; then
+  timeout=30
+  jq -nc --arg pane "${TERN_PANE-}" \
+    '{op:"health",anchor:(if $pane == "" then null else ($pane | tonumber) end)} | del(.anchor | select(. == null))' \
+    > "$request_dir/request.json"
+elif [[ $op == check ]]; then
+  timeout=30
+  if ! jq -sce --arg pane "${TERN_PANE-}" '
+      if length == 1 and (.[0] | type) == "object" then .[0] else error("bad") end
+      | .op = "check_dispatch"
+      | .anchor = (if $pane == "" then null else ($pane | tonumber) end)
+      | del(.anchor | select(. == null))' > "$request_dir/request.json" 2>/dev/null; then
+    printf '{"error":"stdin 须为单个 JSON 对象"}\n'; exit 1
+  fi
 elif [[ $op == profile ]]; then
   timeout=30
   jq -nc --arg sub "$profile_sub" --arg id "$profile_id" --arg name "$profile_name" \

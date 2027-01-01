@@ -2,6 +2,826 @@
 -- Selection is advisory. Window actions repeat the same predicates on fresh host data.
 local policy = {}
 
+export type ModelIdentity = {
+	raw: string?,
+	gateway: string?,
+	base: string?,
+	canonical: string?,
+	known: boolean,
+	aliased: boolean,
+	reason: string?,
+}
+
+export type ReadonlyStatus = {
+	read_only_intent: boolean,
+	read_only_enforcement: string, -- "tool_restricted" | "soft_only" | "none"
+	enforcement_note: string,
+	require_hard_readonly: boolean,
+	effective_tools: { string }?,
+	effective_mcp_policy: string,
+	prompt_mode: string, -- "direct_reply" | "artifact"
+	allowed: boolean,
+	code: string?,
+	reason: string?,
+	next_step: string?,
+}
+
+export type PreflightResult = {
+	allowed: boolean,
+	status: string, -- "ok" | "blocked" | "unverified" | "not_applicable"
+	code: string?,
+	reasons: { string },
+	conditions: { string },
+	next_steps: { string },
+	is_independent_review: boolean,
+	impl_ref: string?,
+	impl_version: string?,
+	impl_model: ModelIdentity?,
+	review_model: ModelIdentity?,
+	fallback_conflict: boolean,
+	gateway_relation: string,
+	read_only_intent: boolean,
+	read_only_enforcement: string,
+	enforcement_note: string,
+	require_hard_readonly: boolean,
+	prompt_mode: string,
+	profile_id: string?,
+}
+
+export type ReviewVerifyResult = {
+	verified: boolean,
+	status: string, -- "ok" | "blocked" | "unverified"
+	code: string?,
+	reasons: { string },
+	impl_models: { string },
+	review_models: { string },
+}
+
+local UNKNOWN_MODEL_TOKENS: { [string]: boolean } = {
+	default = true,
+	auto = true,
+	unknown = true,
+	none = true,
+}
+
+local WRITE_CAPABLE_TOOLS: { [string]: boolean } = {
+	write = true,
+	edit = true,
+	bash = true,
+	sh = true,
+	shell = true,
+	exec = true,
+	lsp = true,
+	ast_edit = true,
+	debug = true,
+	patch = true,
+	delete = true,
+	move = true,
+	rename = true,
+	run_command = true,
+	write_file = true,
+	edit_file = true,
+	eval = true,
+	retain = true,
+	memory_edit = true,
+	learn = true,
+	manage_skill = true,
+	github = true,
+	gitlab = true,
+}
+
+policy.WRITE_CAPABLE_TOOLS = WRITE_CAPABLE_TOOLS
+
+local function trim(s: string): string return (string.gsub(string.gsub(s, "^%s+", ""), "%s+$", "")) end
+
+local function has_native_readonly(agent: string): boolean return agent == "omp" or agent == "pi" end
+
+local function normalize_tool_list(tools: any): { string }?
+	if type(tools) == "string" then
+		local out: { string } = {}
+		for part in string.gmatch(tools, "[^,%s]+") do
+			table.insert(out, string.lower(part))
+		end
+		return out
+	elseif type(tools) == "table" then
+		local out: { string } = {}
+		for _, item in tools do
+			if type(item) == "string" and trim(item) ~= "" then table.insert(out, string.lower(trim(item))) end
+		end
+		return out
+	end
+	return nil
+end
+
+function policy.tools_have_write(tools: any): (boolean, string?)
+	local list = normalize_tool_list(tools)
+	if not list or #list == 0 then return true, "未确认生效的工具清单" end
+	for _, tool_name in list do
+		if WRITE_CAPABLE_TOOLS[tool_name] then
+			return true, "工具集包含写入/执行能力工具：" .. tool_name
+		end
+	end
+	return false, nil
+end
+
+function policy.chain_signature(chain: any): string
+	if type(chain) ~= "table" or #chain == 0 then return "" end
+	local out: { string } = {}
+	for _, item in chain do
+		if type(item) == "string" and item ~= "" then table.insert(out, item) end
+	end
+	return table.concat(out, "->")
+end
+
+-- Detects explicit write-file / artifact demands in a prompt sent to a read-only Bot.
+function policy.check_readonly_prompt(prompt: any, read_only_intent: boolean?): (boolean, string?)
+	if read_only_intent ~= true or type(prompt) ~= "string" then return true, nil end
+	local lowered = string.lower(prompt)
+	local patterns = {
+		"写文件",
+		"写入文件",
+		"写入产物",
+		"完整交付写入",
+		"落盘",
+		"保存到",
+		"输出到文件",
+		"创建文件",
+		"修改文件",
+		"删除文件",
+		"write_file",
+		"edit_file",
+		"output_file",
+		"git commit",
+		"git push",
+	}
+	for _, pat in patterns do
+		if string.find(lowered, pat, 1, true) then
+			return false, "只读派单禁止包含写文件/修改指令（命中：" .. pat .. "）"
+		end
+	end
+	return true, nil
+end
+
+-- Normalizes a model selector without treating distinct provider prefixes as distinct models.
+-- Only exact normalized leaf names or entries in an explicit alias_map are resolved.
+function policy.model_identity(model: any, alias_map: { [string]: string }?): ModelIdentity
+	if type(model) ~= "string" then
+		return {
+			raw = nil,
+			gateway = nil,
+			base = nil,
+			canonical = nil,
+			known = false,
+			aliased = false,
+			reason = "未指定模型",
+		}
+	end
+	local raw = trim(model)
+	if raw == "" then
+		return {
+			raw = nil,
+			gateway = nil,
+			base = nil,
+			canonical = nil,
+			known = false,
+			aliased = false,
+			reason = "模型为空",
+		}
+	end
+	local lowered = string.lower(raw)
+	local gateway = string.match(lowered, "^([^/]+)/")
+	local leaf = string.match(lowered, "([^/]+)$") or lowered
+	if UNKNOWN_MODEL_TOKENS[lowered] or UNKNOWN_MODEL_TOKENS[leaf] then
+		return {
+			raw = raw,
+			gateway = gateway,
+			base = leaf,
+			canonical = nil,
+			known = false,
+			aliased = false,
+			reason = "模型标识为占位符或未知：" .. raw,
+		}
+	end
+	local aliased = false
+	local canonical = leaf
+	if type(alias_map) == "table" then
+		local mapped = alias_map[raw] or alias_map[lowered] or alias_map[leaf]
+		if type(mapped) == "string" and trim(mapped) ~= "" then
+			local mlow = string.lower(trim(mapped))
+			canonical = string.match(mlow, "([^/]+)$") or mlow
+			aliased = true
+			if UNKNOWN_MODEL_TOKENS[canonical] then
+				return {
+					raw = raw,
+					gateway = gateway,
+					base = leaf,
+					canonical = nil,
+					known = false,
+					aliased = true,
+					reason = "别名映射指向未知模型：" .. raw,
+				}
+			end
+		end
+	end
+	return {
+		raw = raw,
+		gateway = gateway,
+		base = leaf,
+		canonical = canonical,
+		known = true,
+		aliased = aliased,
+		reason = nil,
+	}
+end
+
+-- Classifies upstream gateway relationship between two models without probing paid APIs.
+-- Distinct prefixes without an authoritative gateway_map are reported as "unknown".
+function policy.gateway_relation(primary_model: any, secondary_model: any, gateway_map: { [string]: string }?): string
+	local p = policy.model_identity(primary_model)
+	local s = policy.model_identity(secondary_model)
+	if not p.raw or not s.raw then return "missing" end
+	local pg = p.gateway
+	local sg = s.gateway
+	if type(gateway_map) == "table" then
+		local po = if pg then gateway_map[pg] else gateway_map[p.raw]
+		local so = if sg then gateway_map[sg] else gateway_map[s.raw]
+		if type(po) == "string" and po ~= "" and type(so) == "string" and so ~= "" then
+			return if string.lower(po) == string.lower(so) then "same_origin" else "distinct"
+		end
+	end
+	if pg and sg and pg == sg then return "same_origin" end
+	return "unknown"
+end
+
+-- Evaluates read-only intent vs actual effective toolset & MCP restriction vs task requirement.
+-- Never grants tool_restricted purely by agent name: write-capable tools (e.g. lsp) or unverified/inherited MCP degrade to soft_only.
+-- Tool restriction is explicitly documented as NOT a system sandbox.
+function policy.readonly_status(
+	agent: string?,
+	read_only_intent: boolean?,
+	require_hard_readonly: boolean?,
+	effective_tools: any?,
+	effective_mcp_policy: string?
+): ReadonlyStatus
+	local eff_agent = if type(agent) == "string" and agent ~= "" then agent else "omp"
+	local intent = read_only_intent == true
+	local need_hard = require_hard_readonly == true
+	local tools = normalize_tool_list(effective_tools)
+	local mcp_pol = if type(effective_mcp_policy) == "string" and effective_mcp_policy ~= ""
+		then effective_mcp_policy
+		else "inherit"
+	local enforcement = "none"
+	local degrade_reason: string? = nil
+	if intent then
+		if not has_native_readonly(eff_agent) then
+			enforcement = "soft_only"
+			degrade_reason = "Agent（" .. eff_agent .. "）不支持原生工具只读限制"
+		else
+			local has_write, w_why = policy.tools_have_write(tools)
+			if has_write then
+				enforcement = "soft_only"
+				degrade_reason = w_why or "生效工具集未排除写入能力"
+			elseif mcp_pol ~= "disabled" then
+				enforcement = "soft_only"
+				degrade_reason = if mcp_pol == "allowlist"
+					then "MCP 白名单未核验只读性，降级为软只读"
+					else "仍可能继承默认 MCP（未显式禁用），降级为软只读"
+			else
+				enforcement = "tool_restricted"
+			end
+		end
+	end
+	local note = if enforcement == "tool_restricted"
+		then "工具限制（非系统沙箱；已排除写入工具并禁用 MCP）"
+		elseif enforcement == "soft_only" then "仅软只读（"
+			.. tostring(degrade_reason or "提示词约束")
+			.. "，非强制工具限制或系统沙箱）"
+		else "可写"
+	local prompt_mode = if intent then "direct_reply" else "artifact"
+	if need_hard and enforcement ~= "tool_restricted" then
+		local reason = if not intent
+			then "任务要求强制工具只读限制，但目标 Bot 未开启只读意图"
+			else "任务要求强制工具只读限制，但未满足：" .. tostring(
+				degrade_reason or "实际仅为软只读"
+			)
+		return {
+			read_only_intent = intent,
+			read_only_enforcement = enforcement,
+			enforcement_note = note,
+			require_hard_readonly = need_hard,
+			effective_tools = tools,
+			effective_mcp_policy = mcp_pol,
+			prompt_mode = prompt_mode,
+			allowed = false,
+			code = "READONLY_ENFORCEMENT_REQUIRED",
+			reason = reason,
+			next_step = "请选择 OMP/Pi 开启只读、排除写入工具且禁用 MCP（mcps: []）的路线，或调整本次任务要求",
+		}
+	end
+	return {
+		read_only_intent = intent,
+		read_only_enforcement = enforcement,
+		enforcement_note = note,
+		require_hard_readonly = need_hard,
+		effective_tools = tools,
+		effective_mcp_policy = mcp_pol,
+		prompt_mode = prompt_mode,
+		allowed = true,
+		code = nil,
+		reason = nil,
+		next_step = nil,
+	}
+end
+
+local function is_explicit_review(req: any): boolean
+	if type(req) ~= "table" then return false end
+	return req.task_type == "review" or req.independent_review == true or req.review_of ~= nil
+end
+
+local function append_unique(list: { string }, text: string)
+	if not table.find(list, text) then table.insert(list, text) end
+end
+
+-- Unified preflight check shared by CLI dispatch, UI dispatch, retry, hot-reuse, switch_model, and health preview.
+-- Ordinary chat/Q&A requests (no explicit review flag/ref) are never blocked by independent-review rules.
+function policy.check_dispatch_preflight(req: any): PreflightResult
+	local ro = policy.readonly_status(
+		req.agent,
+		req.read_only_intent == true,
+		req.require_hard_readonly == true,
+		req.effective_tools,
+		req.effective_mcp_policy
+	)
+	local review_mode = is_explicit_review(req)
+	local reasons: { string } = {}
+	local conditions: { string } = {}
+	local next_steps: { string } = {}
+	local status = if review_mode then "ok" else "not_applicable"
+	local code: string? = nil
+	local allowed = true
+
+	if ro.read_only_intent then
+		local p_ok, p_err = policy.check_readonly_prompt(req.prompt, true)
+		if not p_ok then
+			allowed = false
+			status = "blocked"
+			code = "READONLY_PROMPT_CONFLICT"
+			append_unique(reasons, p_err or "只读派单禁止包含写文件指令")
+			append_unique(next_steps, "移除写文件/修改指令，改为要求直接回复")
+		end
+		if ro.read_only_enforcement == "soft_only" then
+			append_unique(
+				conditions,
+				"岗位为软只读：禁止下发写文件指令（非工具限制或系统沙箱）"
+			)
+		else
+			append_unique(
+				conditions,
+				"岗位为工具只读（非系统沙箱，已排除写入工具并禁用 MCP）：禁止写文件"
+			)
+		end
+	end
+	if not ro.allowed then
+		allowed = false
+		status = "blocked"
+		if code == nil then code = ro.code end
+		if ro.reason then append_unique(reasons, ro.reason) end
+		if ro.next_step then append_unique(next_steps, ro.next_step) end
+	end
+
+	local impl_ref: string? = nil
+	local impl_version: string? = nil
+	local impl_model: ModelIdentity? = nil
+	local review_model = policy.model_identity(req.model, req.alias_map)
+	local fb_conflict = false
+	local gw_rel = policy.gateway_relation(req.model, req.fallback_model, req.gateway_map)
+
+	if review_mode then
+		if type(req.review_of) == "table" and type(req.review_of.job_id) == "string" and req.review_of.job_id ~= "" then
+			local idx = req.review_of.index
+			if type(idx) == "number" and idx >= 1 and math.floor(idx) == idx then
+				impl_ref = req.review_of.job_id .. ":" .. tostring(idx)
+			end
+			if type(req.review_of.version) == "string" and trim(req.review_of.version) ~= "" then
+				impl_version = trim(req.review_of.version)
+			end
+		end
+		local req_version = if type(req.version) == "string" and trim(req.version) ~= "" then trim(req.version) else nil
+		if impl_version == nil then impl_version = req_version end
+
+		if not impl_ref and req.skip_ref_check ~= true then
+			allowed = false
+			status = "blocked"
+			if code == nil then code = "REVIEW_REF_MISSING" end
+			append_unique(reasons, "独立送审必须显式关联实现任务（review_of.job_id / index）")
+			append_unique(next_steps, "补齐 review_of 关联字段，或改为普通对话任务")
+		end
+		if impl_ref and not impl_version and req.skip_ref_check ~= true then
+			allowed = false
+			status = "blocked"
+			if code == nil then code = "REVIEW_VERSION_MISSING" end
+			append_unique(reasons, "独立送审必须绑定变更版本（review_of.version 或 version）")
+			append_unique(next_steps, "提供当前变更版本/提交号后重新检查")
+		end
+		if impl_ref and req.skip_ref_check ~= true then
+			if req.impl_exists == false then
+				allowed = false
+				status = "blocked"
+				if code == nil then code = "REVIEW_REF_INVALID" end
+				append_unique(reasons, "关联的实现任务不存在：" .. tostring(impl_ref))
+				append_unique(next_steps, "确认 review_of.job_id 和 index 指向真实存在的实现任务")
+			elseif req.impl_exists == true then
+				if req.impl_task_type ~= nil and req.impl_task_type ~= "implement" then
+					allowed = false
+					status = "blocked"
+					if code == nil then code = "REVIEW_REF_NOT_IMPL" end
+					append_unique(
+						reasons,
+						"review_of 目标不是实现任务（当前类型：" .. tostring(req.impl_task_type) .. "）"
+					)
+					append_unique(next_steps, "将 review_of 指向已完成的实现任务")
+				end
+				if req.impl_done == false or (req.impl_state ~= nil and req.impl_state ~= "succeeded") then
+					allowed = false
+					status = "blocked"
+					if code == nil then code = "REVIEW_IMPL_NOT_DONE" end
+					append_unique(
+						reasons,
+						"关联的实现任务尚未成功返回（状态：" .. tostring(req.impl_state) .. "）"
+					)
+					append_unique(next_steps, "等待实现任务执行已返回后再发起独立送审")
+				end
+				if
+					type(req.impl_cwd) == "string"
+					and req.impl_cwd ~= ""
+					and type(req.cwd) == "string"
+					and req.cwd ~= ""
+					and req.impl_cwd ~= req.cwd
+				then
+					allowed = false
+					status = "blocked"
+					if code == nil then code = "REVIEW_CWD_MISMATCH" end
+					append_unique(
+						reasons,
+						"送审项目目录（"
+							.. req.cwd
+							.. "）与实现任务目录（"
+							.. req.impl_cwd
+							.. "）不一致"
+					)
+					append_unique(next_steps, "保持审查任务 cwd 与实现任务一致")
+				end
+				local iv = if type(req.impl_version) == "string" and trim(req.impl_version) ~= ""
+					then trim(req.impl_version)
+					else nil
+				if not iv then
+					allowed = false
+					status = "blocked"
+					if code == nil then code = "REVIEW_VERSION_MISSING" end
+					append_unique(reasons, "关联的实现任务缺少 version 字段，无法锁定同一版本")
+					append_unique(next_steps, "先确保实现任务带有明确的 version 标识")
+				elseif
+					(impl_version and iv ~= impl_version)
+					or (req_version and iv ~= req_version)
+					or (req_version and impl_version and req_version ~= impl_version)
+				then
+					allowed = false
+					status = "blocked"
+					if code == nil then code = "REVIEW_VERSION_MISMATCH" end
+					append_unique(
+						reasons,
+						"送审版本（"
+							.. tostring(req_version or impl_version)
+							.. "）与实现任务版本（"
+							.. tostring(iv)
+							.. "）不一致"
+					)
+					append_unique(next_steps, "对齐 review_of.version、任务 version 与实现任务 version")
+				end
+			end
+		end
+		if
+			type(req.impl_bot) == "string"
+			and req.impl_bot ~= ""
+			and type(req.bot) == "string"
+			and req.bot == req.impl_bot
+		then
+			allowed = false
+			status = "blocked"
+			if code == nil then code = "REVIEW_SAME_BOT" end
+			append_unique(reasons, "独立审查不能由实现者自己承担（" .. req.bot .. "）")
+			append_unique(next_steps, "请选择其他独立审查 Bot 或合格的一次性路线")
+		end
+
+		impl_model = policy.model_identity(req.impl_model, req.alias_map)
+		if req.impl_model_source == "actual" then
+			append_unique(conditions, "实现侧按实际模型核对：" .. tostring(req.impl_model))
+		elseif req.impl_model_source == "configured" then
+			append_unique(
+				conditions,
+				"实现侧暂无实际模型，预检暂按配置模型核对：" .. tostring(req.impl_model)
+			)
+		end
+
+		if not impl_model.known then
+			allowed = false
+			if status ~= "blocked" then status = "unverified" end
+			if code == nil then code = "REVIEW_MODEL_UNKNOWN" end
+			append_unique(reasons, "实现侧模型未知或不可核实：" .. (impl_model.reason or "缺失"))
+			append_unique(next_steps, "补齐实现侧明确模型后再发起独立送审")
+		end
+		if not review_model.known then
+			allowed = false
+			if status ~= "blocked" then status = "unverified" end
+			if code == nil then code = "REVIEW_MODEL_UNKNOWN" end
+			append_unique(reasons, "审查侧模型未知或不可核实：" .. (review_model.reason or "缺失"))
+			append_unique(next_steps, "为审查侧显式选择已知模型或合格的一次性路线")
+		end
+
+		if impl_model.known and review_model.known then
+			if impl_model.canonical == review_model.canonical then
+				allowed = false
+				status = "blocked"
+				if code == nil then code = "REVIEW_MODEL_CONFLICT" end
+				append_unique(
+					reasons,
+					"实现与审查同模型冲突（"
+						.. tostring(impl_model.raw)
+						.. " vs "
+						.. tostring(review_model.raw)
+						.. "）；不同供应商前缀不等于不同模型"
+				)
+				append_unique(
+					next_steps,
+					"显式选择异模型审查的一次性候选路线并重新检查（不修改全局默认）"
+				)
+			else
+				append_unique(
+					conditions,
+					"异模型通过："
+						.. tostring(impl_model.canonical)
+						.. " → "
+						.. tostring(review_model.canonical)
+				)
+			end
+		end
+
+		-- Check configured auto-fallback collision against implementer model(s).
+		if impl_model.known then
+			local impl_canon_set: { [string]: string } = { [impl_model.canonical :: string] = tostring(impl_model.raw) }
+			if type(req.impl_model_chain) == "table" then
+				for _, m in req.impl_model_chain do
+					local id = policy.model_identity(m, req.alias_map)
+					if id.known and id.canonical then
+						impl_canon_set[id.canonical] = tostring(id.raw)
+					elseif review_model.known and id.raw then
+						append_unique(conditions, "实现侧历史链含未知模型：" .. tostring(id.raw))
+					end
+				end
+			end
+			if
+				review_model.known
+				and impl_canon_set[review_model.canonical :: string]
+				and review_model.canonical ~= impl_model.canonical
+			then
+				allowed = false
+				status = "blocked"
+				if code == nil then code = "REVIEW_MODEL_CONFLICT" end
+				append_unique(
+					reasons,
+					"审查模型与实现侧回退链中的模型冲突：" .. tostring(review_model.raw)
+				)
+				append_unique(next_steps, "选择未与实现回退链重叠的审查模型")
+			end
+			local auto_models: { string } = {}
+			if type(req.auto_chain) == "table" and #req.auto_chain > 0 then
+				for _, m in req.auto_chain do
+					if type(m) == "string" and m ~= "" then table.insert(auto_models, m) end
+				end
+			elseif type(req.fallback_model) == "string" and req.fallback_model ~= "" then
+				local same_agent = req.fallback_agent == nil or req.fallback_agent == req.agent
+				if req.fallback_auto ~= false and same_agent then table.insert(auto_models, req.fallback_model) end
+			end
+			for _, am in auto_models do
+				local fb = policy.model_identity(am, req.alias_map)
+				if fb.known and fb.canonical and impl_canon_set[fb.canonical] then
+					fb_conflict = true
+					allowed = false
+					status = "blocked"
+					if code == nil then code = "REVIEW_FALLBACK_CONFLICT" end
+					append_unique(
+						reasons,
+						"审查自动备用模型与实现撞模（"
+							.. tostring(fb.raw)
+							.. "），运行中回退会破坏独立性"
+					)
+					append_unique(
+						next_steps,
+						"选择无回退撞模的一次性路线，或关闭自动回退后重新检查"
+					)
+				end
+			end
+			if #auto_models == 0 and type(req.fallback_model) == "string" and req.fallback_model ~= "" then
+				local fb = policy.model_identity(req.fallback_model, req.alias_map)
+				if fb.known and fb.canonical and impl_canon_set[fb.canonical] then
+					fb_conflict = true
+					append_unique(
+						conditions,
+						"备用模型与实现同模（当前非自动切换，手动切换时会被复核拦截）"
+					)
+				end
+			end
+		end
+		append_unique(
+			conditions,
+			"结束后仍须核对双方实际模型与回退链，不足以确认时标为待核实"
+		)
+	end
+
+	return {
+		allowed = allowed,
+		status = status,
+		code = code,
+		reasons = reasons,
+		conditions = conditions,
+		next_steps = next_steps,
+		is_independent_review = review_mode,
+		impl_ref = impl_ref,
+		impl_version = impl_version,
+		impl_model = impl_model,
+		review_model = review_model,
+		fallback_conflict = fb_conflict,
+		gateway_relation = gw_rel,
+		read_only_intent = ro.read_only_intent,
+		read_only_enforcement = ro.read_only_enforcement,
+		enforcement_note = ro.enforcement_note,
+		require_hard_readonly = ro.require_hard_readonly,
+		prompt_mode = ro.prompt_mode,
+		profile_id = req.profile_id,
+	}
+end
+
+local function collect_used_models(task: any): ({ string }, boolean, string?)
+	local models: { string } = {}
+	if type(task) ~= "table" then return models, false, "任务记录缺失" end
+	local init_clean = if type(task.host_init_model) == "string" and trim(task.host_init_model) ~= ""
+		then trim(task.host_init_model)
+		else nil
+	-- Preserve ordered transitions including mid-run A -> B -> A switches!
+	if type(task.model_chain) == "table" then
+		for _, m in task.model_chain do
+			if type(m) == "string" and trim(m) ~= "" then
+				local val = trim(m)
+				if models[#models] ~= val then table.insert(models, val) end
+			end
+		end
+	end
+	if type(task.actual_model) == "string" and trim(task.actual_model) ~= "" then
+		local val = trim(task.actual_model)
+		if models[#models] ~= val then table.insert(models, val) end
+	end
+	-- Include ALL confirmed non-init host observations so runner_chain never shadows a host-observed collision.
+	if type(task.host_observed_models) == "table" then
+		for _, m in task.host_observed_models do
+			if type(m) == "string" and trim(m) ~= "" then
+				local val = trim(m)
+				if (not init_clean or val ~= init_clean) and not table.find(models, val) then
+					table.insert(models, val)
+				end
+			end
+		end
+	end
+	if #models == 0 then return models, false, "缺少实际模型记录" end
+	if type(task.model_evidence_gap) == "string" and trim(task.model_evidence_gap) ~= "" then
+		return models, false, trim(task.model_evidence_gap)
+	end
+	local source = task.model_evidence_source
+	if source == "host_snapshot" then
+		return models,
+			false,
+			"宿主仅提供单点 AgentBlock.model 快照（不反映 current_model_update，可能是显示名而非完整模型 ID），无法证明全程未切备"
+	end
+	if source == "runner_partial" then
+		return models, false, "runner 仅返回部分助手消息模型记录，无法证明全程未切备"
+	end
+	if source == "pi_branch_observation" then
+		return models,
+			false,
+			"Pi 会话分支/助手消息仅作观测（未接入可信运行时完整模型事件链），不能通过模型验收"
+	end
+	if source == "none" then return models, false, "缺少完整的模型执行证据来源" end
+	if source ~= "runner_chain" then
+		return models, false, "模型证据来源非可信完整运行时事件链（仅接受 runner_chain）"
+	end
+	if task.fallback_used == true and #models < 2 then
+		return models, false, "发生模型回退但切换历史不完整"
+	end
+	if task.manual_model_switch == true and source ~= "runner_chain" then
+		return models,
+			false,
+			"任务期间发生手动切换模型且宿主未提供完整有序切换链，无法确认未撞模"
+	end
+	if task.recovered_mid_run == true and source ~= "runner_chain" then
+		return models,
+			false,
+			"任务期间发生重载恢复且宿主未提供完整有序切换链，无法确认重载期间未切模"
+	end
+	-- When automatic fallback was enabled, an ending model alone cannot prove no mid-run collision occurred.
+	if task.auto_fallback_enabled == true and task.model_evidence_complete ~= true then
+		return models,
+			false,
+			"启用了自动回退但宿主未提供完整有序切换链，无法确认中途未撞模"
+	end
+	if task.model_evidence_complete ~= true then
+		return models, false, "模型执行证据不完整或未标记完整"
+	end
+	return models, true, nil
+end
+
+-- Post-run independent review verification using actual models and fallback chains.
+-- Never returns ok when actual model, alias mapping, or fallback chain evidence is missing.
+function policy.verify_review_result(
+	review_task: any,
+	impl_task: any,
+	alias_map: { [string]: string }?
+): ReviewVerifyResult
+	local reasons: { string } = {}
+	local impl_models, impl_ok, impl_err = collect_used_models(impl_task)
+	local rev_models, rev_ok, rev_err = collect_used_models(review_task)
+	if not impl_ok then table.insert(reasons, "实现侧：" .. tostring(impl_err)) end
+	if not rev_ok then table.insert(reasons, "审查侧：" .. tostring(rev_err)) end
+	local impl_ids: { ModelIdentity } = {}
+	for _, m in impl_models do
+		table.insert(impl_ids, policy.model_identity(m, alias_map))
+	end
+	local rev_ids: { ModelIdentity } = {}
+	for _, m in rev_models do
+		table.insert(rev_ids, policy.model_identity(m, alias_map))
+	end
+	-- A confirmed collision among already-observed models always blocks, even when full chain evidence is incomplete.
+	for _, iid in impl_ids do
+		for _, rid in rev_ids do
+			if iid.known and rid.known and iid.canonical == rid.canonical then
+				table.insert(
+					reasons,
+					1,
+					"运行结果撞模（"
+						.. tostring(iid.raw)
+						.. " vs "
+						.. tostring(rid.raw)
+						.. "）；不同供应商前缀不等于不同模型"
+				)
+				return {
+					verified = false,
+					status = "blocked",
+					code = "REVIEW_RUNTIME_MODEL_CONFLICT",
+					reasons = reasons,
+					impl_models = impl_models,
+					review_models = rev_models,
+				}
+			end
+		end
+	end
+	if not impl_ok or not rev_ok then
+		return {
+			verified = false,
+			status = "unverified",
+			code = "REVIEW_EVIDENCE_MISSING",
+			reasons = reasons,
+			impl_models = impl_models,
+			review_models = rev_models,
+		}
+	end
+	for _, id in impl_ids do
+		if not id.known then
+			table.insert(reasons, "实现侧模型不可核实：" .. tostring(id.reason or id.raw))
+		end
+	end
+	for _, id in rev_ids do
+		if not id.known then
+			table.insert(reasons, "审查侧模型不可核实：" .. tostring(id.reason or id.raw))
+		end
+	end
+	if #reasons > 0 then
+		return {
+			verified = false,
+			status = "unverified",
+			code = "REVIEW_MODEL_UNKNOWN",
+			reasons = reasons,
+			impl_models = impl_models,
+			review_models = rev_models,
+		}
+	end
+	return {
+		verified = true,
+		status = "ok",
+		code = nil,
+		reasons = {},
+		impl_models = impl_models,
+		review_models = rev_models,
+	}
+end
+
 function policy.reusable(entries: { any }, bot: string, cwd: string, reserved: { [number]: any }): any?
 	for _, e in entries do
 		if
@@ -83,14 +903,54 @@ function policy.can_reuse_pane(live: any, meta: any, req: any): (boolean, string
 	if (meta.policy.readOnly == true) ~= (req.readOnly == true) then
 		return false, "目标分块只读权限已变更，请省略 pane 新开"
 	end
+	if req.require_hard_readonly == true then
+		local ro = policy.readonly_status(
+			meta.policy.agent,
+			meta.policy.readOnly == true,
+			true,
+			meta.effective_tools,
+			meta.effective_mcp_policy
+		)
+		if not ro.allowed then return false, ro.reason or "目标分块不满足工具只读限制" end
+	end
+	if req.auto_fallback_enabled ~= nil and meta.auto_fallback_enabled ~= nil then
+		if meta.auto_fallback_enabled ~= req.auto_fallback_enabled then
+			return false, "目标分块自动回退开关已变更，请省略 pane 新开"
+		end
+	end
+	if req.auto_chain ~= nil and meta.auto_chain ~= nil then
+		if policy.chain_signature(meta.auto_chain) ~= policy.chain_signature(req.auto_chain) then
+			return false, "目标分块已启动的自动备用链与本次路线不一致，请省略 pane 新开"
+		end
+	end
+	if req.effective_mcp_policy ~= nil and meta.effective_mcp_policy ~= nil then
+		if meta.effective_mcp_policy ~= req.effective_mcp_policy then
+			return false, "目标分块 MCP 策略与本次路线不一致，请省略 pane 新开"
+		end
+	end
+	if req.profile_id ~= nil and meta.profile_id ~= req.profile_id then
+		return false,
+			"目标分块沿用旧预设路线（"
+				.. tostring(meta.profile_id or "无预设")
+				.. "），与本次预设（"
+				.. tostring(req.profile_id)
+				.. "）不一致，请省略 pane 新开"
+	end
+	local active_model = live.launched_model or meta.launched_model or live.model or meta.policy.model
 	if req.model ~= nil and req.model ~= "" then
-		local active_model = live.launched_model or meta.launched_model or live.model or meta.policy.model
 		if active_model ~= req.model then
 			return false,
 				"目标分块模型（"
 					.. tostring(active_model)
 					.. "）与本次指定模型不一致，请省略 pane 新开"
 		end
+	elseif req.expected_model ~= nil and req.expected_model ~= "" and active_model ~= req.expected_model then
+		return false,
+			"目标分块沿用旧路由模型（"
+				.. tostring(active_model)
+				.. "），与当前生效模型（"
+				.. tostring(req.expected_model)
+				.. "）不一致，请省略 pane 新开"
 	end
 	return true, nil
 end

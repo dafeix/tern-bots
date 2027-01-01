@@ -157,8 +157,24 @@ local function filters(d: any): (any, any?)
 	return ui.el("div", { key = "filters", class = "tb-toolbar tb-wrap" }, children), picker
 end
 
+local function delivery_tone(status: string?): string
+	if status == "review_blocked" then return "err" end
+	if status == "passed" then return "ok" end
+	if
+		status == "pending_verification"
+		or status == "pending_confirm"
+		or status == "pending_review"
+		or status == "unverified"
+	then
+		return "warn"
+	end
+	return "info"
+end
+
 local function task_row(row: any, checked: any): any
 	local state = view.state_label(row.state)
+	local d_label = row.delivery_label or view.delivery_label(row.delivery_status)
+	local d_tone = delivery_tone(row.delivery_status)
 	local project = view.project(row)
 	local summary = row.bot
 		.. " · "
@@ -170,6 +186,7 @@ local function task_row(row: any, checked: any): any
 		.. view.duration(row.started_at, if row.done then row.updated_at else os.time())
 		.. " · "
 		.. (if row.actual_model then "实际 " .. row.actual_model else "配置 " .. row.model)
+		.. (if row.version then " · v:" .. row.version else "")
 		.. " · "
 		.. row.job_id
 		.. " ("
@@ -182,7 +199,7 @@ local function task_row(row: any, checked: any): any
 		local cut = utf8.offset(text, 0, 161)
 		text = text:sub(1, (cut or 161) - 1) .. "…"
 	end
-	local title = summary .. "\n" .. meta .. "\n" .. text
+	local title = summary .. " · " .. d_label .. "\n" .. meta .. "\n" .. text
 	local selected = checked and checked[row.key]
 	local selectable = checked and row.eligible
 	local action = if selectable then "task-check=" .. row.key elseif not checked then "task-detail=" .. row.key else nil
@@ -195,15 +212,16 @@ local function task_row(row: any, checked: any): any
 		ui.el("div", {
 			class = "tb-task-card" .. (if selected then " checked" elseif not action then " unavailable" else ""),
 			title = if checked then hint .. "：" .. title else title,
-			aria = row.bot .. "，" .. state .. "，" .. hint,
+			aria = row.bot .. "，" .. state .. "，" .. d_label .. "，" .. hint,
 			actions = if action then { click = action } else nil,
 		}, {
-			ui.el("div", { class = "tb-wrap" }, {
+			ui.el("div", { class = "tb-wrap tb-task-head" }, {
 				ui.el("span", {
 					text = (
 						if not checked then "" elseif not selectable then "— " elseif selected then "☑ " else "☐ "
 					) .. summary,
 				}),
+				ui.el("span", { class = "tb-badge tb-delivery-badge " .. d_tone, text = d_label }),
 				ui.el("span", {
 					class = "tb-note",
 					text = " #" .. tostring(row.index) .. (if row.archived then " · 已归档" else ""),
@@ -255,12 +273,274 @@ local function details(d: any): any
 			),
 		})
 	end
-	local contents = {
-		ui.el("div", { class = "tb-toolbar" }, {
-			ui.el("span", { class = "tb-label tb-grow", text = row.bot .. " · " .. view.state_label(row.state) }),
-			btn("", "task-close-detail", { icon = "x", variant = "ghost", title = "关闭任务详情" }),
+	local rcpt = row.delivery_receipt
+	local d_label = row.delivery_label or view.delivery_label(row.delivery_status)
+	local d_tone = delivery_tone(row.delivery_status)
+	local ro_desc = if row.read_only_enforcement == "tool_restricted"
+		then "工具限制（非系统沙箱）"
+		elseif
+			row.read_only_enforcement == "soft_only"
+		then "仅软只读（提示词约束，非工具限制或系统沙箱）"
+		else "可写"
+	local chain_text = if type(row.model_chain) == "table" and #row.model_chain > 0
+		then table.concat(row.model_chain, " → ")
+		elseif row.fallback_used then "发生切换但切换链缺失（待核实）"
+		else "无回退记录"
+	local link_lines: { string } = {}
+	if row.review_of then
+		table.insert(
+			link_lines,
+			"送审关联："
+				.. row.review_of.job_id
+				.. " #"
+				.. tostring(row.review_of.index)
+				.. (if row.review_of.version then " · 版本 " .. row.review_of.version else "")
+		)
+	end
+	if row.rework_of then
+		table.insert(
+			link_lines,
+			"返修来源："
+				.. row.rework_of.job_id
+				.. " #"
+				.. tostring(row.rework_of.index)
+				.. (if row.rework_of.version then " · 版本 " .. row.rework_of.version else "")
+		)
+	end
+	if row.verify_of then
+		table.insert(
+			link_lines,
+			"实测关联复审："
+				.. row.verify_of.job_id
+				.. " #"
+				.. tostring(row.verify_of.index)
+				.. (if row.verify_of.version then " · 版本 " .. row.verify_of.version else "")
+				.. (if row.verify_of.attempt then " · attempt " .. tostring(row.verify_of.attempt) else "")
+		)
+	end
+	if row.retry_of then table.insert(link_lines, "重试自：" .. row.retry_of) end
+
+	local delivery_kids: { any } = {
+		ui.el("div", { class = "tb-toolbar tb-wrap" }, {
+			ui.el("span", { class = "tb-label", text = "交付结论" }),
+			ui.el("span", { class = "tb-badge tb-delivery-badge " .. d_tone, text = d_label }),
 		}),
-		note("任务 #" .. tostring(row.index) .. " · Job " .. row.job_id),
+	}
+	if row.delivery_error then
+		table.insert(
+			delivery_kids,
+			ui_kit.banner(ui, "warn", {
+				key = "delivery-err",
+				wrap = true,
+				text = "结构化结论损坏："
+					.. tostring(row.delivery_error)
+					.. "（原回复仍可读，不会自动重派）",
+			})
+		)
+	end
+	local rcpt_meta: { string } = {
+		"执行状态：" .. view.state_label(row.state),
+		"交付结论：" .. d_label,
+	}
+	if rcpt then
+		if rcpt.check_label then table.insert(rcpt_meta, "检查类型：" .. rcpt.check_label) end
+		if rcpt.version then table.insert(rcpt_meta, "对应版本：" .. rcpt.version) end
+		if rcpt.source_name then
+			table.insert(
+				rcpt_meta,
+				"来源："
+					.. tostring(rcpt.source_kind or "未知")
+					.. " / "
+					.. rcpt.source_name
+					.. (if rcpt.source_role then "（" .. rcpt.source_role .. "）" else "")
+			)
+		end
+		if rcpt.next_owner then table.insert(rcpt_meta, "下一责任人：" .. rcpt.next_owner) end
+		if rcpt.model_check_status then
+			table.insert(
+				rcpt_meta,
+				"模型核对："
+					.. rcpt.model_check_status
+					.. (
+						if rcpt.model_check_reasons and #rcpt.model_check_reasons > 0
+							then "（" .. table.concat(rcpt.model_check_reasons, "；") .. "）"
+							else ""
+					)
+			)
+		end
+		if rcpt.verify_check_status then
+			table.insert(
+				rcpt_meta,
+				"实测绑定核对："
+					.. rcpt.verify_check_status
+					.. (
+						if rcpt.verify_check_reasons and #rcpt.verify_check_reasons > 0
+							then "（" .. table.concat(rcpt.verify_check_reasons, "；") .. "）"
+							else ""
+					)
+			)
+		end
+		if rcpt.runtime_test_result then table.insert(rcpt_meta, "实测结果：" .. rcpt.runtime_test_result) end
+		if rcpt.check_type == "static_review" and rcpt.requires_runtime_test and not rcpt.runtime_test_done then
+			table.insert(
+				rcpt_meta,
+				"实测状态：静态审查已返回，要求的实际操作尚未完成，不代签业务验收"
+			)
+		end
+	end
+	if type(row.model_evidence_gap) == "string" and row.model_evidence_gap ~= "" then
+		table.insert(rcpt_meta, "模型证据缺口：" .. row.model_evidence_gap)
+	end
+	table.insert(delivery_kids, note(table.concat(rcpt_meta, "\n")))
+
+	if rcpt and #rcpt.blockers > 0 then
+		table.insert(delivery_kids, ui.el("span", { class = "tb-label", text = "阻塞与风险明细" }))
+		for idx, b in rcpt.blockers do
+			local bcls = if b.status == "resolved"
+				then "ok"
+				elseif b.severity == "high" or b.severity == "medium" then "err"
+				else "warn"
+			local btext = "["
+				.. tostring(b.severity)
+				.. "/"
+				.. (if b.status == "resolved" then "已解除" else "未解除")
+				.. "] "
+				.. b.summary
+				.. (if b.file then " · " .. b.file else "")
+			table.insert(
+				delivery_kids,
+				ui.el("div", { key = "blk:" .. tostring(idx), class = "tb-blocker-row " .. bcls, text = btext })
+			)
+		end
+	end
+
+	if rcpt and #rcpt.evidence > 0 then
+		table.insert(delivery_kids, ui.el("span", { class = "tb-label", text = "证据引用" }))
+		for idx, ev in rcpt.evidence do
+			local ev_text = ev.label
+				.. (if ev.ref then " · " .. ev.ref else "")
+				.. (if ev.path then " · " .. ev.path else "")
+			table.insert(delivery_kids, note(ev_text, "tb-history-note"))
+			if ev.path and ev.path_safe == true then
+				table.insert(
+					delivery_kids,
+					btn("打开证据 #" .. tostring(idx), "task-open-artifact", {
+						size = "sm",
+						variant = "ghost",
+						icon = "open",
+						disabled = not row.artifact_exists,
+						title = ev.path,
+					})
+				)
+			end
+		end
+	end
+	if row.superseded then
+		table.insert(
+			delivery_kids,
+			note(
+				"该轮次已被新版替代（"
+					.. tostring(row.superseded_by or "新版")
+					.. "），保留证据但不计入当前待办。"
+			)
+		)
+	end
+	if row.human_accepted then
+		table.insert(
+			delivery_kids,
+			note("人工业务确认：已确认（独立性核验结果以 model_check 为准，不互相替代）")
+		)
+	end
+	if type(row.delivery_history) == "table" and #row.delivery_history > 0 then
+		table.insert(
+			delivery_kids,
+			ui.el("span", { class = "tb-label", text = "历史与迟到回执（可查证，不覆盖新版）" })
+		)
+		for _, h in row.delivery_history do
+			local h_tag = if h.stale then "旧版/迟到证据 · 未覆盖新版" else "已被新版替换"
+			local h_text = h_tag
+				.. " · "
+				.. tostring(view.delivery_label(h.status))
+				.. (if h.version then " · v:" .. tostring(h.version) else "")
+				.. (if h.stale_reason then " · 原因：" .. tostring(h.stale_reason) else "")
+			table.insert(delivery_kids, note(h_text, "tb-history-note"))
+		end
+	end
+
+	local delivery_actions: { any } = {}
+	-- Ordinary chat (not_required) never shows acceptance, rework, or review actions.
+	if row.delivery_status ~= "not_required" then
+		if
+			not row.superseded
+			and (row.delivery_status == "review_blocked" or (rcpt and rcpt.open_blocking_count > 0))
+		then
+			table.insert(
+				delivery_actions,
+				btn("确认派返修…", "task-rework-open", {
+					icon = "redo",
+					variant = "danger",
+					title = "明确确认后基于此阻塞项派发返修任务",
+				})
+			)
+			table.insert(
+				delivery_actions,
+				btn("确认解除阻塞", "task-confirm-resolve-blockers", {
+					icon = "check",
+					disabled = true,
+					title = "宿主未提供可证明的人工确认入口（不可凭请求布尔值授权）；验收与阻塞门槛保持不变",
+				})
+			)
+		end
+		table.insert(
+			delivery_actions,
+			btn("发起新版复审…", "task-rereview-open", {
+				icon = "shield",
+				title = "打开独立复审预检并显式选择合格的一次性路线",
+			})
+		)
+		if row.delivery_status ~= "pending_verification" and row.delivery_status ~= "passed" then
+			table.insert(
+				delivery_actions,
+				btn("标为待实测", "task-confirm-pending-verify", {
+					icon = "clock",
+					disabled = true,
+					title = "宿主未提供可证明的人工确认入口；检查类型与实测门槛由任务记录派生",
+				})
+			)
+		end
+		if row.delivery_status ~= "passed" and row.delivery_status ~= "review_blocked" then
+			table.insert(
+				delivery_actions,
+				btn("确认通过", "task-confirm-passed", {
+					icon = "check",
+					disabled = true,
+					title = "宿主未提供可证明的人工确认入口；须通过同版独立 verify 任务写入实测证据",
+				})
+			)
+		end
+	end
+	if #delivery_actions > 0 then
+		table.insert(delivery_kids, ui.el("div", { class = "tb-toolbar tb-wrap" }, delivery_actions))
+	end
+
+	local head = ui.el("div", { key = "task-detail-head", class = "tb-task-detail-head" }, {
+		ui.el("span", {
+			class = "tb-label tb-task-detail-title",
+			text = row.bot .. " · " .. view.state_label(row.state),
+			title = row.bot .. " · " .. view.state_label(row.state),
+		}),
+		ui.el("span", { class = "tb-badge tb-delivery-badge " .. d_tone, text = d_label }),
+		btn("", "task-close-detail", { icon = "x", variant = "ghost", title = "关闭任务详情" }),
+	})
+	local contents = {
+		note(
+			"任务 #"
+				.. tostring(row.index)
+				.. " · Job "
+				.. row.job_id
+				.. (if row.task_type then " · 类型 " .. row.task_type else "")
+		),
+		ui.el("div", { key = "delivery-card", class = "tb-delivery-card" }, delivery_kids),
 		note(
 			"项目："
 				.. (row.cwd or "未知")
@@ -268,10 +548,18 @@ local function details(d: any): any
 				.. row.job.dispatcher
 				.. "\nAgent："
 				.. row.agent
-				.. "\n模型："
+				.. "\n预设路线："
+				.. (row.profile_id or "默认/未记录")
+				.. "\n配置模型："
 				.. row.model
 				.. (if row.actual_model then "\n实际模型：" .. row.actual_model else "\n实际模型：未知")
+				.. "\n回退链："
+				.. chain_text
 				.. (if row.fallback_model then "\n备用模型（仅手动重试）：" .. row.fallback_model else "")
+				.. "\n只读意图："
+				.. (if row.read_only_intent then "是" else "否")
+				.. "\n权限限制："
+				.. ro_desc
 				.. "\n开始："
 				.. view.stamp(row.started_at)
 				.. "\n更新："
@@ -282,12 +570,12 @@ local function details(d: any): any
 				.. (if row.pane then tostring(row.pane) else "未知")
 				.. "\n会话："
 				.. (row.sid or row.job.session or "未知")
-				.. (if row.retry_of then "\n重试自：" .. row.retry_of else "")
+				.. (if #link_lines > 0 then "\n" .. table.concat(link_lines, "\n") else "")
 				.. (if row.archived then "\n已逻辑归档；交付物仍保留。" else "")
 		),
 		ui.el("span", { class = "tb-label", text = "错误" }),
 		note(row.error or "无记录"),
-		ui.el("span", { class = "tb-label", text = "回复" }),
+		ui.el("span", { class = "tb-label", text = "回复原文" }),
 		note(row.reply or "尚无回复"),
 		ui.el("div", { class = "tb-toolbar tb-wrap" }, {
 			btn("跳转分块", "task-jump", {
@@ -336,13 +624,15 @@ local function details(d: any): any
 		),
 	}
 	if d.retry_target then
-		return ui.node(
-			"scroll",
-			{ key = "task-retry", role = "tern-bots.tasks.retry", gap = "sm", grow = 1 },
-			{ contents[1], contents[2], retry_editor(d) }
-		)
+		return head,
+			ui.node(
+				"scroll",
+				{ key = "task-retry", role = "tern-bots.tasks.retry", gap = "sm", grow = 1 },
+				{ contents[1], retry_editor(d) }
+			)
 	end
-	return ui.node("scroll", { key = "task-detail", role = "tern-bots.tasks.detail", gap = "sm", grow = 1 }, contents)
+	return head,
+		ui.node("scroll", { key = "task-detail", role = "tern-bots.tasks.detail", gap = "sm", grow = 1 }, contents)
 end
 
 local function settings(d: any): any
@@ -479,7 +769,9 @@ function M.render(s: any, _btn: any?): any
 	if d.settings then add(settings(d)) end
 	if d.error then add(ui_kit.banner(ui, "error", { key = "task-err", wrap = true, text = d.error })) end
 	if view.selected(d) then
-		add(details(d))
+		local detail_head, detail_body = details(d)
+		add(detail_head)
+		add(detail_body)
 	else
 		add(ui.node("scroll", { key = "task-list", role = "tern-bots.tasks.list", gap = "sm", grow = 1 }, rows))
 	end

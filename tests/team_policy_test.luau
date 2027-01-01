@@ -176,4 +176,340 @@ local pinned_live = table.clone(base_live)
 pinned_live.pinned = true
 assert(not policy.can_explicit_close(pinned_live, base_meta, 99, true), "pinned pane protected even with --force")
 
-print("PASS team session selection, ownership, wait, expiry, manual restore, pinning and batch isolation")
+-- P0-1: model identity & gateway relation
+do
+	local a = policy.model_identity("envision/gpt-6.2-sol")
+	local b = policy.model_identity("envision_xbpm/gpt-6.2-sol")
+	local c = policy.model_identity("aiclient2api-codex/gpt-6.2-sol")
+	assert(a.known and b.known and c.known)
+	assert(a.canonical == b.canonical and b.canonical == c.canonical)
+
+	local u1 = policy.model_identity("default")
+	local u2 = policy.model_identity(nil)
+	local u3 = policy.model_identity("   ")
+	assert(not u1.known and not u2.known and not u3.known)
+
+	local aliased = policy.model_identity("vendor/my-sol-alias", { ["my-sol-alias"] = "gpt-6.2-sol" })
+	assert(aliased.known and aliased.aliased and aliased.canonical == "gpt-6.2-sol")
+
+	assert(policy.gateway_relation("envision/a", "envision/b") == "same_origin")
+	assert(policy.gateway_relation("envision/a", "envision_xbpm/b") == "unknown")
+	assert(policy.gateway_relation("envision/a", nil) == "missing")
+	assert(policy.gateway_relation("envision/a", "envision_xbpm/b", {
+		envision = "gw-main",
+		envision_xbpm = "gw-main",
+	}) == "same_origin")
+	assert(policy.gateway_relation("envision/a", "other/b", {
+		envision = "gw-main",
+		other = "gw-second",
+	}) == "distinct")
+end
+
+-- P0-1: read-only intent vs effective tools & MCP policy vs task requirement
+do
+	local hard = policy.readonly_status("omp", true, true, "read,grep,glob,web_search,todo,ask", "disabled")
+	assert(hard.allowed and hard.read_only_enforcement == "tool_restricted" and hard.prompt_mode == "direct_reply")
+	assert(string.find(hard.enforcement_note, "非系统沙箱", 1, true) ~= nil)
+
+	-- lsp in tool list must degrade to soft_only even on omp!
+	local lsp_deg = policy.readonly_status("omp", true, true, "read,grep,lsp", "disabled")
+	assert(not lsp_deg.allowed and lsp_deg.read_only_enforcement == "soft_only")
+
+	-- inherited or unverified allowlist MCP must degrade to soft_only even on omp/pi!
+	local mcp_inh = policy.readonly_status("pi", true, true, "read,grep,find,ls", "inherit")
+	assert(not mcp_inh.allowed and mcp_inh.read_only_enforcement == "soft_only")
+	local mcp_allow = policy.readonly_status("omp", true, true, "read,grep,glob", "allowlist")
+	assert(not mcp_allow.allowed and mcp_allow.read_only_enforcement == "soft_only")
+
+	local soft_ok = policy.readonly_status("agy", true, false, nil, "inherit")
+	assert(soft_ok.allowed and soft_ok.read_only_enforcement == "soft_only" and soft_ok.prompt_mode == "direct_reply")
+
+	local soft_block = policy.readonly_status("agy", true, true, nil, "inherit")
+	assert(not soft_block.allowed and soft_block.code == "READONLY_ENFORCEMENT_REQUIRED")
+	assert(soft_block.prompt_mode == "direct_reply")
+
+	-- Read-only prompt conflict rejected
+	local bad_prompt = policy.check_dispatch_preflight({
+		task_type = "chat",
+		bot = "审查员",
+		agent = "omp",
+		read_only_intent = true,
+		effective_tools = "read,grep,glob",
+		effective_mcp_policy = "disabled",
+		prompt = "请把完整交付写入 /tmp/out.md",
+	})
+	assert(not bad_prompt.allowed and bad_prompt.code == "READONLY_PROMPT_CONFLICT")
+end
+
+-- P0-1: unified dispatch preflight for independent review vs ordinary chat
+do
+	-- Ordinary chat unaffected by same model
+	local chat = policy.check_dispatch_preflight({
+		task_type = "chat",
+		bot = "审查员",
+		agent = "omp",
+		model = "envision/gpt-6.2-sol",
+		impl_model = "envision_xbpm/gpt-6.2-sol",
+	})
+	assert(chat.allowed and chat.status == "not_applicable")
+
+	-- Same model different gateway rejected
+	local same_gw = policy.check_dispatch_preflight({
+		task_type = "review",
+		review_of = { job_id = "impl-1", index = 1, version = "v1" },
+		impl_bot = "实现者",
+		impl_model = "envision/gpt-6.2-sol",
+		impl_model_source = "actual",
+		bot = "审查者",
+		agent = "omp",
+		model = "envision_xbpm/gpt-6.2-sol",
+		read_only_intent = true,
+		require_hard_readonly = true,
+		effective_tools = "read,grep,glob",
+		effective_mcp_policy = "disabled",
+	})
+	assert(not same_gw.allowed and same_gw.code == "REVIEW_MODEL_CONFLICT")
+
+	-- Different models pass preflight (with verified tools & disabled MCP)
+	local diff = policy.check_dispatch_preflight({
+		task_type = "review",
+		review_of = { job_id = "impl-1", index = 1, version = "v1" },
+		impl_exists = true,
+		impl_state = "succeeded",
+		impl_done = true,
+		impl_task_type = "implement",
+		impl_cwd = "/repo",
+		impl_version = "v1",
+		cwd = "/repo",
+		impl_bot = "实现者",
+		impl_model = "envision/gpt-6.2-sol",
+		impl_model_source = "actual",
+		bot = "审查者",
+		agent = "omp",
+		model = "envision/glm-5.3",
+		fallback_model = "envision/deepseek-v4-pro",
+		fallback_auto = true,
+		read_only_intent = true,
+		require_hard_readonly = true,
+		effective_tools = "read,grep,glob,web_search,todo,ask",
+		effective_mcp_policy = "disabled",
+	})
+	assert(diff.allowed and diff.status == "ok")
+
+	-- Review targeting non-existent or unfinished or version-mismatched impl rejected
+	local bad_ref = policy.check_dispatch_preflight({
+		task_type = "review",
+		review_of = { job_id = "missing", index = 1, version = "v1" },
+		impl_exists = false,
+		bot = "审查者",
+		agent = "omp",
+		model = "envision/glm-5.3",
+		impl_model = "envision/gpt-6.2-sol",
+	})
+	assert(not bad_ref.allowed and bad_ref.code == "REVIEW_REF_INVALID")
+
+	local ver_mismatch = policy.check_dispatch_preflight({
+		task_type = "review",
+		review_of = { job_id = "impl-1", index = 1, version = "v2" },
+		impl_exists = true,
+		impl_state = "succeeded",
+		impl_done = true,
+		impl_task_type = "implement",
+		impl_version = "v1",
+		bot = "审查者",
+		agent = "omp",
+		model = "envision/glm-5.3",
+		impl_model = "envision/gpt-6.2-sol",
+	})
+	assert(not ver_mismatch.allowed and ver_mismatch.code == "REVIEW_VERSION_MISMATCH")
+
+	-- Auto-fallback colliding with impl model rejected
+	local fb_clash = policy.check_dispatch_preflight({
+		task_type = "review",
+		review_of = { job_id = "impl-1", index = 1, version = "v1" },
+		impl_bot = "实现者",
+		impl_model = "envision/gpt-6.2-sol",
+		impl_model_source = "actual",
+		bot = "审查者",
+		agent = "omp",
+		model = "envision/glm-5.3",
+		fallback_model = "envision_xbpm/gpt-6.2-sol",
+		fallback_auto = true,
+		read_only_intent = true,
+	})
+	assert(not fb_clash.allowed and fb_clash.code == "REVIEW_FALLBACK_CONFLICT")
+
+	-- Unknown model rejected as unverified
+	local unk = policy.check_dispatch_preflight({
+		task_type = "review",
+		review_of = { job_id = "impl-1", index = 1, version = "v1" },
+		impl_bot = "实现者",
+		impl_model = "default",
+		bot = "审查者",
+		agent = "omp",
+		model = "envision/glm-5.3",
+	})
+	assert(not unk.allowed and unk.status == "unverified" and unk.code == "REVIEW_MODEL_UNKNOWN")
+
+	-- Missing review_of or version rejected
+	local no_ref = policy.check_dispatch_preflight({
+		task_type = "review",
+		bot = "审查者",
+		agent = "omp",
+		model = "envision/glm-5.3",
+		impl_model = "envision/gpt-6.2-sol",
+	})
+	assert(not no_ref.allowed and no_ref.code == "REVIEW_REF_MISSING")
+
+	local no_ver = policy.check_dispatch_preflight({
+		task_type = "review",
+		review_of = { job_id = "impl-1", index = 1 },
+		bot = "审查者",
+		agent = "omp",
+		model = "envision/glm-5.3",
+		impl_model = "envision/gpt-6.2-sol",
+	})
+	assert(not no_ver.allowed and no_ver.code == "REVIEW_VERSION_MISSING")
+
+	-- Self review rejected
+	local self_rev = policy.check_dispatch_preflight({
+		task_type = "review",
+		review_of = { job_id = "impl-1", index = 1, version = "v1" },
+		impl_bot = "X",
+		bot = "X",
+		agent = "omp",
+		model = "envision/glm-5.3",
+		impl_model = "envision/gpt-6.2-sol",
+	})
+	assert(not self_rev.allowed and self_rev.code == "REVIEW_SAME_BOT")
+end
+
+-- P0-1: post-run verification of actual models & fallback chain
+do
+	local ok_v = policy.verify_review_result({
+		actual_model = "envision/glm-5.3",
+		model_chain = { "envision/glm-5.3" },
+		model_evidence_source = "runner_chain",
+		model_evidence_complete = true,
+	}, {
+		actual_model = "envision/gpt-6.2-sol",
+		model_chain = { "envision/gpt-6.2-sol" },
+		model_evidence_source = "runner_chain",
+		model_evidence_complete = true,
+	})
+	assert(ok_v.verified and ok_v.status == "ok")
+
+	local clash_v = policy.verify_review_result({
+		actual_model = "envision_xbpm/gpt-6.2-sol",
+		model_chain = { "envision/glm-5.3", "envision_xbpm/gpt-6.2-sol" },
+	}, { actual_model = "envision/gpt-6.2-sol" })
+	assert(not clash_v.verified and clash_v.status == "blocked" and clash_v.code == "REVIEW_RUNTIME_MODEL_CONFLICT")
+
+	local miss_v = policy.verify_review_result(
+		{ actual_model = "envision/glm-5.3" },
+		{ model = "envision/gpt-6.2-sol" }
+	)
+	assert(not miss_v.verified and miss_v.status == "unverified" and miss_v.code == "REVIEW_EVIDENCE_MISSING")
+
+	local incomplete_chain = policy.verify_review_result(
+		{ actual_model = "envision/glm-5.3", fallback_used = true, model_chain = { "envision/glm-5.3" } },
+		{ actual_model = "envision/gpt-6.2-sol" }
+	)
+	assert(not incomplete_chain.verified and incomplete_chain.status == "unverified")
+
+	-- Mid-run A -> B -> A collision caught even when ending model looks distinct!
+	local aba = policy.verify_review_result({
+		actual_model = "envision/glm-5.3",
+		model_chain = { "envision/glm-5.3", "envision_xbpm/gpt-6.2-sol", "envision/glm-5.3" },
+		fallback_used = true,
+		model_evidence_complete = true,
+	}, { actual_model = "envision/gpt-6.2-sol", model_evidence_complete = true })
+	assert(not aba.verified and aba.status == "blocked" and aba.code == "REVIEW_RUNTIME_MODEL_CONFLICT")
+
+	-- Auto-fallback enabled without complete chain must stay unverified!
+	local unverified_auto = policy.verify_review_result({
+		actual_model = "envision/glm-5.3",
+		auto_fallback_enabled = true,
+		model_evidence_complete = false,
+	}, { actual_model = "envision/gpt-6.2-sol", model_evidence_complete = true })
+	assert(not unverified_auto.verified and unverified_auto.status == "unverified")
+
+	-- host_snapshot, runner_partial, pi_branch_observation, none, and missing source always stay unverified.
+	for _, src in { "host_snapshot", "runner_partial", "pi_branch_observation", "none" } do
+		local snap = policy.verify_review_result({
+			actual_model = "envision/glm-5.3",
+			model_chain = { "envision/glm-5.3" },
+			model_evidence_source = src,
+			model_evidence_complete = true,
+		}, {
+			actual_model = "envision/gpt-6.2-sol",
+			model_evidence_source = "runner_chain",
+			model_evidence_complete = true,
+		})
+		assert(not snap.verified and snap.status == "unverified", src)
+	end
+	local no_src = policy.verify_review_result({
+		actual_model = "envision/glm-5.3",
+		model_chain = { "envision/glm-5.3" },
+		model_evidence_complete = true,
+	}, {
+		actual_model = "envision/gpt-6.2-sol",
+		model_evidence_source = "runner_chain",
+		model_evidence_complete = true,
+	})
+	assert(not no_src.verified and no_src.status == "unverified", "missing model_evidence_source")
+	local with_gap = policy.verify_review_result({
+		actual_model = "envision/glm-5.3",
+		model_chain = { "envision/glm-5.3" },
+		model_evidence_source = "runner_chain",
+		model_evidence_complete = true,
+		model_evidence_gap = "缺少 user 边界",
+	}, {
+		actual_model = "envision/gpt-6.2-sol",
+		model_evidence_source = "runner_chain",
+		model_evidence_complete = true,
+	})
+	assert(not with_gap.verified and with_gap.status == "unverified")
+
+	-- Colliding non-init host_observed_models blocks even when runner_chain looks clean.
+	local shadow = policy.verify_review_result({
+		actual_model = "envision/glm-5.3",
+		model_chain = { "envision/glm-5.3" },
+		model_evidence_source = "runner_chain",
+		model_evidence_complete = true,
+		host_init_model = "Adapter Title",
+		host_observed_models = { "Adapter Title", "envision_xbpm/gpt-6.2-sol", "envision/glm-5.3" },
+	}, { actual_model = "envision/gpt-6.2-sol", model_evidence_complete = true })
+	assert(not shadow.verified and shadow.status == "blocked" and shadow.code == "REVIEW_RUNTIME_MODEL_CONFLICT")
+end
+
+-- P0-1: profile switch blocks reusing stale pane
+do
+	local stale_meta: any = {
+		bot = "铁柱",
+		dispatch = true,
+		profile_id = "old-prof",
+		launched_model = "envision/gpt-6.2-sol",
+		policy = { agent = "omp", readOnly = false, model = "envision/gpt-6.2-sol" },
+	}
+	local stale_live: any = {
+		pane = 9,
+		bot = "铁柱",
+		cwd = "/repo",
+		state = "idle",
+		owned = true,
+		parked = true,
+		launched_model = "envision/gpt-6.2-sol",
+	}
+	local ok_p, err_p = policy.can_reuse_pane(stale_live, stale_meta, {
+		bot = "铁柱",
+		cwd = "/repo",
+		agent = "omp",
+		readOnly = false,
+		profile_id = "new-prof",
+		expected_model = "envision/gpt-6.3-astra",
+	})
+	assert(not ok_p and type(err_p) == "string")
+end
+
+print("PASS team session selection, ownership, wait, expiry, manual restore, pinning, batch isolation, P0-1 policy")

@@ -132,13 +132,16 @@ local function read_git_info(cx: WindowCx, cwd: string): { branch: string, files
 	git_cache[cwd] = { at = now, pending = true, data = if cached then cached.data else nil }
 	pcall(function()
 		cx.git:repo(cwd):next(function(repo, err, active_cx)
-			local cur_cx = active_cx or cx
+			if not active_cx then
+				git_cache[cwd] = { at = os.time(), pending = false, data = if cached then cached.data else nil }
+				return
+			end
 			if err or not repo or type(repo.root) ~= "string" then
 				git_cache[cwd] = { at = os.time(), pending = false, data = nil }
 				return
 			end
 			local branch = repo.branch or "HEAD"
-			cur_cx.git:status(repo):next(function(st, err2, st_cx)
+			active_cx.git:status(repo):next(function(st, err2, st_cx)
 				if err2 or not st then
 					git_cache[cwd] = {
 						at = os.time(),
@@ -148,8 +151,7 @@ local function read_git_info(cx: WindowCx, cwd: string): { branch: string, files
 				else
 					git_cache[cwd] = { at = os.time(), pending = false, data = summarize_git_status(branch, st) }
 				end
-				local qcx = st_cx or cur_cx
-				if qcx and pending_git_sync then pending_git_sync(qcx) end
+				if st_cx and pending_git_sync then pending_git_sync(st_cx) end
 			end)
 		end)
 	end)
@@ -415,6 +417,9 @@ local function collect_live_bots(
 					)) and (not entry.deadline or tern.now() < entry.deadline),
 					model = a.model,
 					launched_model = meta and meta.launched_model,
+					agent = meta and meta.policy and meta.policy.agent,
+					profile_id = meta and meta.profile_id,
+					read_only_enforcement = meta and meta.read_only_enforcement,
 				})
 			end
 		end
@@ -905,8 +910,15 @@ local function start_bot(
 	if not bots.is_bot(name) then error("no bot named " .. name) end
 	local tsid = current_session_id(cx)
 	local target_cwd = if type(cwd_override) == "string" and cwd_override ~= "" then cwd_override else bots.dir(name)
-	local config, err = bots.read_json(name)
+	local config: { [string]: any }, err: string?, raw_config: { [string]: any }, eff_profile_id: string?
+	if launch and launch.config_override then
+		config, err, raw_config, eff_profile_id =
+			launch.config_override, nil, launch.raw_config or launch.config_override, launch.profile_id
+	else
+		config, err, raw_config, eff_profile_id = bots.read_json_for_profile(name, launch and launch.route_profile)
+	end
 	if err then error(err) end
+	local route_override = if launch then launch.route else nil
 	local cmd, sid, agent, launched_model = bots.build_command(
 		name,
 		session_id,
@@ -917,7 +929,9 @@ local function start_bot(
 		target_cwd,
 		launch and launch.model,
 		launch and launch.use_backup,
-		launch and launch.agent
+		launch and launch.agent,
+		if launch and (launch.config_override or launch.route_profile) then config else nil,
+		route_override
 	)
 	local pane: number? = nil
 	local anchor = split_anchor or anchor_pane(cx)
@@ -946,6 +960,8 @@ local function start_bot(
 		if tab then background_tabs[tab] = true end
 	end
 	register_live_pane(pane, name)
+	local eff_route = route_override
+		or bots.resolve_route(config, raw_config, launch, launch and launch.use_backup == true, eff_profile_id)
 	local meta = {
 		identity = if launch and launch.identity then launch.identity else bots.new_session_id(),
 		window = cx:window_key(),
@@ -957,6 +973,16 @@ local function start_bot(
 		resumed = session_id ~= nil,
 		job_id = launch and launch.job_id,
 		launched_model = launched_model,
+		profile_id = eff_profile_id,
+		read_only_enforcement = eff_route.read_only_enforcement,
+		effective_mcp_policy = eff_route.effective_mcp_policy,
+		effective_tools = eff_route.effective_tools,
+		auto_fallback_enabled = eff_route.auto_fallback_enabled,
+		auto_chain = eff_route.auto_chain,
+		task_type = launch and launch.task_type,
+		version = launch and launch.version,
+		review_of = launch and launch.review_of,
+		verify_of = launch and launch.verify_of,
 		ancestors = tracker and tracker.ancestors,
 		depth = tracker and tracker.depth,
 		policy = {
@@ -1179,9 +1205,10 @@ local function reuse_bot(
 ): (number, string, string?)
 	if not bots.is_bot(name) then error("no bot named " .. name, 0) end
 	local target_cwd = if type(cwd_override) == "string" and cwd_override ~= "" then cwd_override else bots.dir(name)
-	local config, err = bots.read_json(name)
+	local config, err, raw_config, eff_profile_id = bots.read_json_for_profile(name, launch and launch.route_profile)
 	if err then error(err, 0) end
-	local agent = config.agent or "omp"
+	local eff_route = (launch and launch.route) or bots.resolve_route(config, raw_config, launch, false, eff_profile_id)
+	local agent = eff_route.agent
 	if jobs.has_active(pane) then
 		error("目标分块 #" .. tostring(pane) .. " 仍有未完成的任务，无法复用", 0)
 	end
@@ -1192,7 +1219,13 @@ local function reuse_bot(
 		cwd = target_cwd,
 		agent = agent,
 		readOnly = config.readOnly == true,
+		require_hard_readonly = launch and launch.require_hard_readonly == true,
+		profile_id = eff_profile_id,
+		expected_model = eff_route.model,
 		model = launch and launch.explicit_model,
+		auto_fallback_enabled = eff_route.auto_fallback_enabled,
+		auto_chain = eff_route.auto_chain,
+		effective_mcp_policy = eff_route.effective_mcp_policy,
 		reserved = reserved[pane] == true or ic_reserved[pane] ~= nil or sync_reserved[pane] ~= nil,
 	})
 	if not ok_reuse then error(why or "目标分块不可复用", 0) end
@@ -1279,34 +1312,29 @@ jobs.init({
 		return meta and meta.identity == tr.identity and meta.bot == tr.bot and meta.job_id == tr.id
 	end,
 	saved = dispatch_result_saved,
-	start = function(cx, t, prompt, anchor, tr)
+	start = function(cx, t, prompt, anchor, tr, launch_cfg)
 		local pane, sid
 		local reused = t.reuse_pane ~= nil
+		local launch_opts = {
+			identity = t.identity,
+			model = t.model,
+			explicit_model = t.explicit_model,
+			job_id = tr.id,
+			route_profile = t.route_profile,
+			profile_id = t.profile_id,
+			require_hard_readonly = t.require_hard_readonly,
+			task_type = t.task_type,
+			version = t.version,
+			review_of = t.review_of,
+			verify_of = t.verify_of,
+			config_override = if launch_cfg then launch_cfg.config else nil,
+			raw_config = if launch_cfg then launch_cfg.raw else nil,
+			route = if launch_cfg then launch_cfg.route else nil,
+		}
 		if reused then
-			pane, _, sid = reuse_bot(
-				cx,
-				t.reuse_pane,
-				t.bot,
-				prompt,
-				t.cwd,
-				anchor,
-				{ identity = t.identity, model = t.model, explicit_model = t.explicit_model, job_id = tr.id },
-				tr
-			)
+			pane, _, sid = reuse_bot(cx, t.reuse_pane, t.bot, prompt, t.cwd, anchor, launch_opts, tr)
 		else
-			pane, _, sid = start_bot(
-				cx,
-				t.bot,
-				prompt,
-				t.cwd,
-				nil,
-				anchor,
-				t.reply_file,
-				nil,
-				true,
-				{ identity = t.identity, model = t.model, job_id = tr.id },
-				tr
-			)
+			pane, _, sid = start_bot(cx, t.bot, prompt, t.cwd, nil, anchor, t.reply_file, nil, true, launch_opts, tr)
 		end
 		park_dispatch(
 			cx,
@@ -1415,6 +1443,8 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 			and peek.op ~= "close"
 			and peek.op ~= "gc"
 			and peek.op ~= "profile"
+			and peek.op ~= "health"
+			and peek.op ~= "check_dispatch"
 		then
 			return
 		end
@@ -1869,6 +1899,123 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 			})
 			return
 		end
+		if request.op == "health" then
+			local diag = bots.diagnose_profiles(collect_live_bots(cx))
+			respond({
+				ok = true,
+				active_id = diag.active_id,
+				active_name = diag.active_name,
+				active_review_available = diag.active_review_available,
+				active_status_label = diag.active_status_label,
+				recommended_profile_id = diag.recommended_profile_id,
+				recommended_profile_name = diag.recommended_profile_name,
+				errors = tern.json.array(diag.errors),
+				stale_sessions = tern.json.array(diag.stale_sessions),
+				profiles = tern.json.array(diag.profiles),
+			})
+			return
+		end
+		if request.op == "check_dispatch" then
+			local check_tasks = request.tasks
+			if type(check_tasks) ~= "table" or #check_tasks == 0 or #check_tasks > 8 then
+				error("check_dispatch 须提供 1–8 项任务", 0)
+			end
+			local check_anchor = request.anchor
+			if check_anchor ~= nil and (type(check_anchor) ~= "number" or not find_pane(cx, check_anchor)) then
+				error("找不到发起预检的 Tern 分块", 0)
+			end
+			local check_dispatcher = if check_anchor ~= nil then bot_of_pane(cx, check_anchor) else nil
+			local check_ancestors, check_depth = dispatch_ancestors(cx, check_anchor)
+			local dispatcher_cfg = nil
+			if check_dispatcher then
+				local dcfg, derr = bots.read_json(check_dispatcher)
+				if derr then error(derr, 0) end
+				dispatcher_cfg = dcfg
+			end
+			local checks = {}
+			local all_allowed = true
+			for i, task in check_tasks do
+				if type(task) ~= "table" or type(task.bot) ~= "string" or not bots.is_bot(task.bot) then
+					error("任务须指定已存在的 Bot", 0)
+				end
+				if type(task.prompt) ~= "string" or not string.find(task.prompt, "%S") then
+					error("任务 prompt 不能为空：" .. task.bot, 0)
+				end
+				if
+					task.cwd ~= nil
+					and (
+						type(task.cwd) ~= "string"
+						or string.sub(task.cwd, 1, 1) ~= "/"
+						or not pcall(tern.fs.list, task.cwd)
+					)
+				then
+					error("cwd 须为存在的绝对目录：" .. tostring(task.cwd), 0)
+				end
+				local req_profile = task.route_profile or request.route_profile
+				local cfg, cerr, raw_cfg, eff_pid = bots.read_json_for_profile(task.bot, req_profile)
+				if cerr then error(cerr, 0) end
+				local pf, cands, route = jobs.preflight_task(task, request, cfg, raw_cfg, eff_pid)
+				local reasons: { string } = table.clone(pf.reasons)
+				local allowed = pf.allowed
+				local code = pf.code
+				if check_dispatcher then
+					local d_ok, d_why =
+						bots.check_dispatch(check_dispatcher, task.bot, check_ancestors, check_depth, dispatcher_cfg)
+					if not d_ok then
+						allowed = false
+						if code == nil then code = "DISPATCH_PERMISSION_DENIED" end
+						table.insert(reasons, d_why or "无权派单")
+					end
+				end
+				if task.pane ~= nil then
+					local live = live_entry(cx, task.pane)
+					local meta = owner(task.pane)
+					local r_ok, r_why = policy.can_reuse_pane(live, meta, {
+						bot = task.bot,
+						cwd = task.cwd or bots.dir(task.bot),
+						agent = route.agent,
+						readOnly = cfg.readOnly == true,
+						require_hard_readonly = task.require_hard_readonly == true,
+						profile_id = eff_pid,
+						expected_model = route.model,
+						model = task.model,
+						auto_fallback_enabled = route.auto_fallback_enabled,
+						auto_chain = route.auto_chain,
+						effective_mcp_policy = route.effective_mcp_policy,
+						reserved = reserved[task.pane] == true
+							or ic_reserved[task.pane] ~= nil
+							or sync_reserved[task.pane] ~= nil,
+					})
+					if not r_ok then
+						allowed = false
+						if code == nil then code = "REUSE_REJECTED" end
+						table.insert(reasons, r_why or "目标分块不可复用")
+					end
+				end
+				if not allowed then all_allowed = false end
+				table.insert(checks, {
+					index = i,
+					bot = task.bot,
+					profile_id = eff_pid,
+					allowed = allowed,
+					status = if allowed then pf.status else "blocked",
+					code = code,
+					reasons = tern.json.array(reasons),
+					conditions = tern.json.array(pf.conditions),
+					next_steps = tern.json.array(pf.next_steps),
+					read_only_intent = pf.read_only_intent,
+					read_only_enforcement = pf.read_only_enforcement,
+					require_hard_readonly = pf.require_hard_readonly,
+					candidate_routes = tern.json.array(cands),
+				})
+			end
+			respond({
+				ok = all_allowed,
+				allowed = all_allowed,
+				checks = tern.json.array(checks),
+			})
+			return
+		end
 		if request.op == "profile" then
 			local sub = request.sub
 			if sub == "list" then
@@ -2017,23 +2164,70 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 					if not policy.model(task.model) or task.fallback_model then
 						error("同步任务仅支持单次 model；备用模型请用异步派单")
 					end
+					if
+						task.task_type == "review"
+						or task.task_type == "verify"
+						or task.independent_review == true
+						or task.review_of ~= nil
+						or task.verify_of ~= nil
+					then
+						result.code = "SYNC_REVIEW_UNSUPPORTED"
+						error(
+							"独立送审/实测验收须使用 --async 走可信任务账本，同步模式不生成可关联的任务与模型证据",
+							0
+						)
+					end
+					local req_profile = task.route_profile or request.route_profile
+					local cfg, cerr, raw_cfg, eff_pid = bots.read_json_for_profile(task.bot, req_profile)
+					if cerr then error(cerr, 0) end
+					local pf, cands, route = jobs.preflight_task(task, request, cfg, raw_cfg, eff_pid)
+					if not pf.allowed then
+						local cand_json: { any } = {}
+						for _, c in cands do
+							table.insert(cand_json, {
+								profile_id = c.profile_id,
+								profile_name = c.profile_name,
+								impl_bot = c.impl_bot,
+								review_bot = c.review_bot,
+								impl_model = c.impl_model,
+								review_model = c.review_model,
+								read_only_enforcement = c.read_only_enforcement,
+								active = c.active,
+							})
+						end
+						result.code = pf.code
+						result.reasons = tern.json.array(pf.reasons)
+						result.conditions = tern.json.array(pf.conditions)
+						result.next_steps = tern.json.array(pf.next_steps)
+						result.candidate_routes = tern.json.array(cand_json)
+						error(table.concat(pf.reasons, "；"), 0)
+					end
 					local file = prefix .. "pi-" .. i .. ".json"
+					local sync_prompt = task.prompt
+						.. (
+							if pf.read_only_intent
+								then "\n\n【只读派单契约】禁止创建、修改、删除任何文件或执行写入操作；直接回复完整结论，无需写文件。"
+								else ""
+						)
 					local pane, agent
 					local reused = task.pane ~= nil
 					if reused then
-						pane, agent = reuse_bot(
-							lcx,
-							task.pane,
-							task.bot,
-							task.prompt,
-							task.cwd,
-							anchor,
-							{ explicit_model = task.model, model = task.model },
-							nil
-						)
+						pane, agent = reuse_bot(lcx, task.pane, task.bot, sync_prompt, task.cwd, anchor, {
+							explicit_model = task.model,
+							model = task.model,
+							route_profile = req_profile,
+							require_hard_readonly = task.require_hard_readonly,
+							route = route,
+						}, nil)
 					else
-						pane, agent =
-							start_bot(lcx, task.bot, task.prompt, task.cwd, nil, anchor, file, nil, true, task)
+						pane, agent = start_bot(lcx, task.bot, sync_prompt, task.cwd, nil, anchor, file, nil, true, {
+							model = task.model,
+							route_profile = req_profile,
+							profile_id = eff_pid,
+							config_override = cfg,
+							raw_config = raw_cfg,
+							route = route,
+						})
 					end
 					locked_pane = pane
 					sync_reserved[pane] = sync_token
@@ -3575,7 +3769,14 @@ tern.route.link(function(link: any, cx: WindowCx)
 		cx:toast("error", "项目已变化，未发送")
 		return { handled = true }
 	end
-	if payload.op == "task_action" or payload.op == "team_batch" or payload.op == "team_pane" then
+	if
+		payload.op == "task_action"
+		or payload.op == "team_batch"
+		or payload.op == "team_pane"
+		or payload.op == "record_delivery"
+		or payload.op == "dispatch_rework"
+		or payload.op == "dispatch_review"
+	then
 		team_actions.run(cx, payload)
 	elseif payload.op == "feishu_open" and type(payload.session) == "string" and type(payload.name) == "string" then
 		local action = if type(payload.action) == "string" then payload.action else "open"
@@ -3643,7 +3844,47 @@ tern.route.link(function(link: any, cx: WindowCx)
 			local agent = meta.policy and meta.policy.agent or config.agent or "omp"
 			local primary_agent = config.agent or "omp"
 			local backup_agent = bots.fallback_agent(config)
+			local to_backup_agent = backup_agent ~= primary_agent and agent ~= backup_agent
+			local target_agent = if to_backup_agent then backup_agent else primary_agent
+			local target_model = if backup_agent ~= primary_agent
+				then (if to_backup_agent then backup else config.model)
+				else (if (meta.launched_model or config.model) == backup then config.model else backup)
+			local raw_cfg = bots.read_raw_json(e.bot)
+			-- Re-run full policy preflight (both read-only AND independence if active review task!).
+			if meta.review_of ~= nil or meta.task_type == "review" then
+				local pf = jobs.preflight_task({
+					bot = e.bot,
+					agent = target_agent,
+					model = target_model,
+					cwd = e.cwd,
+					task_type = "review",
+					independent_review = true,
+					review_of = meta.review_of,
+					version = meta.version,
+					require_hard_readonly = meta.read_only_enforcement == "tool_restricted",
+				}, { version = meta.version }, config, raw_cfg, meta.profile_id)
+				if not pf.allowed then error(table.concat(pf.reasons, "；"), 0) end
+			else
+				local target_route = bots.resolve_route(
+					config,
+					raw_cfg,
+					{ agent = target_agent, model = target_model },
+					false,
+					meta.profile_id
+				)
+				if
+					meta.read_only_enforcement == "tool_restricted"
+					and target_route.read_only_enforcement ~= "tool_restricted"
+				then
+					error(
+						target_route.enforcement_note
+							or "目标备用 Agent 不满足工具只读限制，已拒绝切换",
+						0
+					)
+				end
+			end
 			if backup_agent ~= primary_agent then
+				jobs.mark_manual_switch(payload.pane)
 				-- Cross-agent: a new conversation on the other agent, seeded with recent turns; the old pane stays.
 				local to_backup = agent ~= backup_agent
 				local lines: { string } = {
@@ -3689,6 +3930,7 @@ tern.route.link(function(link: any, cx: WindowCx)
 				return
 			end
 			if not e.sid then error("没有可恢复的会话记录", 0) end
+			jobs.mark_manual_switch(payload.pane)
 			local current = meta.launched_model or config.model
 			local target = if current == backup then config.model else backup
 			start_bot(cx, e.bot, "", e.cwd, e.sid, nil, nil, agent, nil, { model = target })

@@ -4,6 +4,7 @@
 
 local tern_types = require("./tern_types")
 local profiles = require("./profiles")
+local delivery = require("./delivery")
 type Child = tern_types.Child
 type TimerHandle = tern_types.TimerHandle
 type WindowCx = tern_types.WindowCx
@@ -84,7 +85,9 @@ bots.THINKING_CHOICES = { "", "off", "minimal", "low", "medium", "high", "xhigh"
 bots.SKILL_MODES = { "inherit", "allowlist", "denylist" }
 bots.SKILL_MODE_LABELS = { inherit = "继承全局", allowlist = "专属白名单", denylist = "全局排除" }
 -- OMP rejects the entire launch if `find` is requested without a native judge model.
-bots.OMP_READ_ONLY_TOOLS = "read,grep,glob,lsp,web_search,todo,ask,recall,reflect"
+-- Excluded write-capable tools (including `lsp` and memory writes) so read-only enforcement is verifiable.
+bots.OMP_READ_ONLY_TOOLS = "read,grep,glob,web_search,todo,ask"
+bots.PI_READ_ONLY_TOOLS = "read,grep,find,ls"
 
 -- Hindsight extracts facts under this mission, so one-off task state and unverified findings stay out of the bank.
 bots.RETAIN_MISSION =
@@ -373,6 +376,59 @@ function bots.read_json(name: string): (Config, string?)
 	local raw, err = read_config(bots.dir(name))
 	local store, perr = profiles.read(bots.ROOT)
 	return overlay_with_store(name, raw, err, store, perr)
+end
+
+-- Resolves effective config for an explicit one-off profile (or "__none__" for raw bot.json).
+-- Never mutates profiles.json or bot.json.
+function bots.read_json_for_profile(name: string, profile_id: string?): (Config, string?, Config, string?)
+	local raw, err = read_config(bots.dir(name))
+	if profile_id == "__none__" then return table.clone(raw), err, raw, "__none__" end
+	local store, perr = profiles.read(bots.ROOT)
+	if perr then return raw, err or perr, raw, nil end
+	if profile_id ~= nil and profile_id ~= "" then
+		if not store.profiles[profile_id] then return raw, "找不到指定预设：" .. profile_id, raw, profile_id end
+		return profiles.resolve(store, name, raw, profile_id), err, raw, profile_id
+	end
+	local eff_id = store.active or "__none__"
+	local out = if store.active then profiles.resolve(store, name, raw) else table.clone(raw)
+	if err then config_errors[out] = err end
+	return out, err, raw, eff_id
+end
+
+function bots.read_all_raw_bots(): ({ [string]: Config }, { string })
+	local out: { [string]: Config } = {}
+	local errs: { string } = {}
+	for _, n in bots.list_names() do
+		local raw, rerr = read_config(bots.dir(n))
+		out[n] = raw
+		if rerr then table.insert(errs, n .. "：" .. rerr) end
+	end
+	return out, errs
+end
+
+function bots.diagnose_profiles(live_entries: { any }?, opts: any?): delivery.HealthDiagnosis
+	local st, perr = profiles.read(bots.ROOT)
+	local raw_bots, bot_errs = bots.read_all_raw_bots()
+	local errs: { string } = {}
+	if perr then table.insert(errs, "profiles.json：" .. perr) end
+	for _, e in bot_errs do
+		table.insert(errs, e)
+	end
+	local merged = if type(opts) == "table" then table.clone(opts) else {}
+	if type(merged.errors) == "table" then
+		for _, e in merged.errors do
+			if type(e) == "string" and e ~= "" then table.insert(errs, e) end
+		end
+	end
+	merged.errors = errs
+	return delivery.diagnose_profiles(st, raw_bots, live_entries, merged)
+end
+
+function bots.candidate_routes(impl_bot: string, review_bot: string, opts: any?): { delivery.CandidateRoute }
+	local st, perr = profiles.read(bots.ROOT)
+	if perr then return {} end
+	local raw_bots = bots.read_all_raw_bots()
+	return delivery.candidate_routes(st, raw_bots, impl_bot, review_bot, opts)
 end
 
 local function read_all_raw_bots(): { [string]: Config }
@@ -1031,18 +1087,162 @@ function bots.resolve_skills(
 	return { mode = cfg.mode, no_skills = true, paths = paths, names = names, missing = missing }
 end
 
+-- Reads optional shared model alias map from ~/bots/model-aliases.json. Never guesses aliases.
+function bots.read_alias_map(): { [string]: string }
+	local path = BOTS .. "/model-aliases.json"
+	local ok, raw = pcall(tern.fs.read, path, 65536)
+	if not ok or type(raw) ~= "string" then return {} end
+	local decoded, data = pcall(tern.json.decode, raw)
+	if not decoded or type(data) ~= "table" then return {} end
+	local out: { [string]: string } = {}
+	for k, v in data do
+		if type(k) == "string" and type(v) == "string" and v ~= "" then out[k] = v end
+	end
+	return out
+end
+
 function bots.read_mcps(json: { [string]: any }): { string }?
 	if type(json.mcps) ~= "table" then return nil end
 	return string_list(json.mcps)
 end
 
--- OMP accepts a named allowlist. Pi implements only a full disable or inherited defaults.
-function bots.mcp_policy(agent: string, mcps: { string }?): string
+-- OMP accepts a named allowlist, or full disable via --no-tools when read_only is enabled.
+-- Pi implements full disable (--no-mcp) for both read-only and writable sessions.
+function bots.mcp_policy(agent: string, mcps: { string }?, read_only: boolean?): string
 	if mcps then
+		if #mcps == 0 and (agent == "pi" or (agent == "omp" and read_only == true)) then return "disabled" end
 		if agent == "omp" and #mcps > 0 then return "allowlist" end
-		if agent == "pi" and #mcps == 0 then return "disabled" end
 	end
 	return "inherit"
+end
+
+export type ResolvedRoute = {
+	profile_id: string?,
+	agent: string,
+	model: string?,
+	fallback_agent: string,
+	fallback_model: string?,
+	manual_backup_model: string?,
+	auto_fallback_enabled: boolean,
+	auto_chain: { string },
+	read_only_intent: boolean,
+	effective_tools: { string }?,
+	effective_mcp_policy: string,
+	read_only_enforcement: string,
+	enforcement_note: string,
+}
+
+-- Single route resolver consumed identically by preflight, launch, build_command, hot-reuse, retry, and switch_model.
+function bots.resolve_route(
+	json: { [string]: any },
+	raw_json: { [string]: any }?,
+	task_override: any?,
+	use_backup: boolean?,
+	profile_id: string?
+): ResolvedRoute
+	local configured_agent = agent_for(json)
+	local agent = if task_override
+			and type(task_override.agent) == "string"
+			and bots.AGENT_LABELS[task_override.agent]
+		then task_override.agent
+		elseif use_backup then bots.fallback_agent(json)
+		else configured_agent
+	local primary = if type(json.model) == "string" and json.model ~= "" then json.model else nil
+	local cfg_fb_agent = bots.fallback_agent(json)
+	local cfg_fb = if cfg_fb_agent == agent then bots.fallback_model(json) else nil
+	local task_fb = if task_override
+			and type(task_override.fallback_model) == "string"
+			and task_override.fallback_model ~= ""
+		then task_override.fallback_model
+		else nil
+	local explicit_model = if task_override
+			and type(task_override.model) == "string"
+			and task_override.model ~= ""
+		then task_override.model
+		else nil
+
+	local model: string? = nil
+	local fallback_model: string? = nil
+	if use_backup then
+		model = cfg_fb or task_fb or bots.fallback_model(json)
+		local allow_return = not (task_override and task_override.allow_return_primary == false)
+		fallback_model = if allow_return
+				and cfg_fb_agent == agent
+				and primary
+				and primary ~= model
+			then primary
+			else nil
+	else
+		model = explicit_model or primary
+		if task_fb ~= nil then
+			fallback_model = if task_fb ~= model then task_fb else nil
+		elseif cfg_fb and model then
+			fallback_model = if model == cfg_fb then primary else cfg_fb
+		end
+	end
+
+	local auto_fb = agent == "omp"
+		and json.fallbackAuto ~= false
+		and model ~= nil
+		and fallback_model ~= nil
+		and fallback_model ~= model
+		and not (task_override and task_override.disable_auto_fallback == true)
+	local auto_chain: { string } = {}
+	if auto_fb and fallback_model then table.insert(auto_chain, fallback_model) end
+
+	local ro_intent = (raw_json and raw_json.readOnly == true) or json.readOnly == true
+	local mcps = bots.read_mcps(json)
+	local mcp_pol = bots.mcp_policy(agent, mcps, ro_intent)
+	local eff_tools: { string }? = nil
+	if ro_intent then
+		if agent == "omp" then
+			eff_tools = {}
+			for part in string.gmatch(bots.OMP_READ_ONLY_TOOLS, "[^,]+") do
+				table.insert(eff_tools, part)
+			end
+		elseif agent == "pi" then
+			eff_tools = {}
+			for part in string.gmatch(bots.PI_READ_ONLY_TOOLS, "[^,]+") do
+				table.insert(eff_tools, part)
+			end
+		end
+	end
+	local ro_status = require("./team_policy").readonly_status(agent, ro_intent, false, eff_tools, mcp_pol)
+	return {
+		profile_id = profile_id,
+		agent = agent,
+		model = model,
+		fallback_agent = if task_fb then agent else cfg_fb_agent,
+		fallback_model = fallback_model,
+		manual_backup_model = task_fb or bots.fallback_model(json),
+		auto_fallback_enabled = auto_fb,
+		auto_chain = auto_chain,
+		read_only_intent = ro_intent,
+		effective_tools = eff_tools,
+		effective_mcp_policy = mcp_pol,
+		read_only_enforcement = ro_status.read_only_enforcement,
+		enforcement_note = ro_status.enforcement_note,
+	}
+end
+
+-- Builds the unified preflight policy request from a ResolvedRoute so CLI, launch, and UI evaluate identical inputs.
+function bots.preflight_request_for_route(route: ResolvedRoute, task: any?, extra: any?): { [string]: any }
+	local req: { [string]: any } = if type(extra) == "table" then table.clone(extra) else {}
+	req.agent = route.agent
+	req.model = route.model
+	req.fallback_model = route.fallback_model
+	req.fallback_agent = route.fallback_agent
+	req.fallback_auto = route.auto_fallback_enabled
+	req.auto_chain = route.auto_chain
+	req.read_only_intent = route.read_only_intent
+	req.require_hard_readonly = if task and task.require_hard_readonly ~= nil
+		then task.require_hard_readonly == true
+		else req.require_hard_readonly == true
+	req.effective_tools = route.effective_tools
+	req.effective_mcp_policy = route.effective_mcp_policy
+	req.profile_id = route.profile_id or req.profile_id
+	if req.alias_map == nil then req.alias_map = bots.read_alias_map() end
+	return req
 end
 
 function bots.agent_policy_error(json: Config, target: string): string?
@@ -1656,13 +1856,21 @@ function bots.build_command(
 	cwd: string?,
 	model_override: string?,
 	use_backup: boolean?,
-	agent_override: string?
+	agent_override: string?,
+	config_override: Config?,
+	route_override: ResolvedRoute?
 ): (string, string?, string, string?)
-	local json, config_err = bots.read_json(name)
+	local json: Config, config_err: string?
+	if config_override ~= nil then
+		json, config_err = config_override, config_errors[config_override]
+	else
+		json, config_err = bots.read_json(name)
+	end
 	if config_err then error(name .. " 的配置不可用：" .. config_err, 0) end
 	local configured_agent = agent_for(json)
 	local agent = if sid
 		then (resume_agent or "omp")
+		elseif route_override then route_override.agent
 		elseif use_backup then bots.fallback_agent(json)
 		else agent_override or configured_agent
 	if not bots.AGENT_LABELS[agent] then error("未知的历史 Agent：" .. agent, 0) end
@@ -1673,7 +1881,7 @@ function bots.build_command(
 	local caps = bots.capabilities(agent)
 	local read_only = bots.capabilities(configured_agent).read_only and json.readOnly == true
 	local mcps = bots.read_mcps(json)
-	local mcp = bots.mcp_policy(configured_agent, mcps)
+	local mcp = bots.mcp_policy(configured_agent, mcps, read_only)
 	-- AGY Bots run YOLO; `--typed` passes agy's own flags through Tern's ACP chat.
 	local cmd = if agent == "omp"
 		then "omp"
@@ -1688,7 +1896,10 @@ function bots.build_command(
 		end
 	end
 	local model, other_model = nil, nil
-	if settings_match or use_backup then
+	if route_override then
+		model = route_override.model
+		other_model = if route_override.auto_fallback_enabled then route_override.auto_chain[1] else nil
+	elseif settings_match or use_backup then
 		model, other_model = bots.launch_models(json, model_override, use_backup)
 	else
 		model = model_override
@@ -1714,15 +1925,22 @@ function bots.build_command(
 			.. "\n  retainMission: "
 			.. tern.json.encode(bots.RETAIN_MISSION)
 			.. "\n"
-		if json.fallbackAuto == false then
+		local auto_off = if route_override then not route_override.auto_fallback_enabled else json.fallbackAuto == false
+		if auto_off then
 			text ..= "retry:\n  modelFallback: false\n"
 		elseif model and other_model then
-			-- Chains run both ways so a session that already fell back can return when its model fails too.
-			text ..= "retry:\n  modelFallback: true\n  fallbackOn: any\n  fallbackChains:\n    " .. tern.json.encode(
-				model
-			) .. ": [" .. tern.json.encode(other_model) .. "]\n    " .. tern.json.encode(other_model) .. ": [" .. tern.json.encode(
-				model
-			) .. "]\n"
+			-- Chains run both ways unless route_override explicitly pins one direction.
+			if route_override and route_override.auto_chain then
+				text ..= "retry:\n  modelFallback: true\n  fallbackOn: any\n  fallbackChains:\n    " .. tern.json.encode(
+					model
+				) .. ": " .. tern.json.encode(tern.json.array(route_override.auto_chain)) .. "\n"
+			else
+				text ..= "retry:\n  modelFallback: true\n  fallbackOn: any\n  fallbackChains:\n    " .. tern.json.encode(
+					model
+				) .. ": [" .. tern.json.encode(other_model) .. "]\n    " .. tern.json.encode(other_model) .. ": [" .. tern.json.encode(
+					model
+				) .. "]\n"
+			end
 		end
 		tern.fs.write(overlay, text)
 		cmd = "TERN_BOT_HINDSIGHT_CONFIG=" .. bots.shq(overlay) .. " " .. bots.shq(tern.plugin.dir .. "/lib/omp-bot.sh")
@@ -1740,7 +1958,10 @@ function bots.build_command(
 			cmd ..= " --skill " .. bots.shq(skill_dir)
 		end
 		if read_only then
-			cmd ..= " --tools " .. bots.shq(bots.OMP_READ_ONLY_TOOLS)
+			if mcp == "disabled" then
+				cmd ..= " --no-tools"
+			end
+			cmd ..= " --no-lsp --tools " .. bots.shq(bots.OMP_READ_ONLY_TOOLS)
 		end
 		if mcp == "allowlist" and mcps then
 			cmd ..= " --only-mcp " .. bots.shq(table.concat(mcps, ","))

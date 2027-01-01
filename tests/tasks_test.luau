@@ -701,5 +701,1285 @@ test("facet counts respect non-state filters and match clicked state filter resu
 	assert(find_text(rendered_no_wait, "失联 0"))
 end)
 
+test(
+	"P0-2 separates execution returned from delivery conclusions and handles corrupt/stale/runtime-collision",
+	function()
+		reset(true)
+		local s = setup()
+		put(
+			"impl.json",
+			job("impl", {
+				task({
+					bot = "impl-bot",
+					state = "succeeded",
+					done = true,
+					model = "envision/gpt-6.2-sol",
+					actual_model = "envision/gpt-6.2-sol",
+					version = "v2",
+					reply = "已修复",
+				}),
+			}, { done = true })
+		)
+		put(
+			"rev_blocked.json",
+			job("rev_blocked", {
+				task({
+					bot = "rev-bot",
+					state = "succeeded",
+					done = true,
+					model = "envision/glm-5.3",
+					actual_model = "envision/glm-5.3",
+					version = "v1",
+					reply = "发现两项中风险",
+					delivery = {
+						status = "review_blocked",
+						check_type = "static_review",
+						version = "v1",
+						source = { kind = "bot", name = "rev-bot", role = "review" },
+						blockers = {
+							{ id = "b1", severity = "medium", summary = "问题1", status = "open" },
+							{ id = "b2", severity = "medium", summary = "问题2", status = "open" },
+						},
+						next_owner = "impl-bot",
+					},
+					delivery_history = {
+						{ status = "passed", version = "v0", stale = true, stale_reason = "version_mismatch" },
+					},
+				}),
+			}, { done = true })
+		)
+		put(
+			"rev_pending_rt.json",
+			job("rev_pending_rt", {
+				task({
+					bot = "rev-bot",
+					state = "succeeded",
+					done = true,
+					model = "envision/glm-5.3",
+					actual_model = "envision/glm-5.3",
+					version = "v2",
+					reply = "静态审查通过",
+					delivery = {
+						status = "passed",
+						check_type = "static_review",
+						version = "v2",
+						requires_runtime_test = true,
+						runtime_test_done = false,
+						model_check = { status = "ok" },
+						source = { kind = "bot", name = "rev-bot", role = "review" },
+					},
+				}),
+			}, { done = true })
+		)
+		put(
+			"rev_clash.json",
+			job("rev_clash", {
+				task({
+					bot = "rev-bot",
+					state = "succeeded",
+					done = true,
+					model = "envision/glm-5.3",
+					actual_model = "envision_xbpm/gpt-6.2-sol",
+					model_chain = { "envision/glm-5.3", "envision_xbpm/gpt-6.2-sol" },
+					fallback_used = true,
+					version = "v2",
+					review_of = { job_id = "impl", index = 1, version = "v2" },
+					delivery = {
+						status = "passed",
+						check_type = "static_review",
+						version = "v2",
+						model_check = { status = "ok" },
+						source = { kind = "bot", name = "rev-bot", role = "review" },
+					},
+				}),
+			}, { done = true })
+		)
+		put(
+			"corrupt_delivery.json",
+			job("corrupt_delivery", {
+				task({
+					bot = "old-bot",
+					state = "succeeded",
+					done = true,
+					reply = "原始回复仍可读",
+					delivery = { status = "not-a-valid-status" },
+				}),
+			}, { done = true })
+		)
+		assert(tasks.refresh(s))
+		local rb = model.locate(s, "rev_blocked", 1)
+		assert(rb.state == "succeeded" and rb.execution_label == "执行已返回")
+		assert(rb.delivery_status == "review_blocked" and rb.delivery_label == "审查阻塞 2 项")
+
+		local prt = model.locate(s, "rev_pending_rt", 1)
+		assert(prt.delivery_status == "pending_verification" and prt.delivery_label == "待实测")
+
+		-- Cross-check downgrades fake passed receipt when runtime fallback collided with impl model!
+		local rc = model.locate(s, "rev_clash", 1)
+		assert(rc.delivery_status == "review_blocked")
+
+		local cd = model.locate(s, "corrupt_delivery", 1)
+		assert(
+			cd.reply == "原始回复仍可读" and cd.delivery_status == "undetermined" and cd.delivery_error ~= nil
+		)
+
+		-- Summary ignores task page filter!
+		assert(tasks.event(s, { act = "task-filter-state=failed" }, noop_dispatch, noop_confirm))
+		local sum = model.board_summary(s, nil)
+		assert(sum.blocker_count == 2)
+		assert(sum.pending_accept == 2) -- rev_pending_rt + corrupt_delivery
+
+		-- Invalid rework_of (same version / wrong cwd / non-implement) must NOT supersede rev_blocked!
+		put(
+			"rework_bad_ver.json",
+			job("rework_bad_ver", {
+				task({
+					bot = "impl-bot",
+					task_type = "implement",
+					version = "v1",
+					state = "succeeded",
+					done = true,
+					rework_of = { job_id = "rev_blocked", index = 1, version = "v1" },
+				}),
+			}, { done = true })
+		)
+		put(
+			"rereview_bad_ver.json",
+			job("rereview_bad_ver", {
+				task({
+					bot = "rev-bot",
+					task_type = "review",
+					version = "v1",
+					state = "succeeded",
+					done = true,
+					review_of = { job_id = "rework_bad_ver", index = 1, version = "v1" },
+					delivery = {
+						status = "pending_verification",
+						check_type = "static_review",
+						version = "v1",
+						model_check = { status = "ok" },
+						source = { kind = "bot", name = "rev-bot", role = "review" },
+					},
+				}),
+			}, { done = true })
+		)
+		put(
+			"rework_bad_cwd.json",
+			job("rework_bad_cwd", {
+				task({
+					bot = "impl-bot",
+					task_type = "implement",
+					cwd = "/other/repo",
+					version = "v2",
+					state = "succeeded",
+					done = true,
+					rework_of = { job_id = "rev_blocked", index = 1, version = "v1" },
+				}),
+			}, { done = true })
+		)
+		put(
+			"rereview_bad_cwd.json",
+			job("rereview_bad_cwd", {
+				task({
+					bot = "rev-bot",
+					task_type = "review",
+					cwd = "/other/repo",
+					version = "v2",
+					state = "succeeded",
+					done = true,
+					review_of = { job_id = "rework_bad_cwd", index = 1, version = "v2" },
+					delivery = {
+						status = "pending_verification",
+						check_type = "static_review",
+						version = "v2",
+						model_check = { status = "ok" },
+						source = { kind = "bot", name = "rev-bot", role = "review" },
+					},
+				}),
+			}, { done = true })
+		)
+		assert(tasks.refresh(s))
+		local still_rb = model.locate(s, "rev_blocked", 1)
+		assert(still_rb.superseded ~= true, "unverified rework_of must NOT supersede blocked review")
+
+		-- Unreturned, unverified, and blocker-omitting new-version reviews MUST NOT supersede rev_blocked!
+		put(
+			"rework_v2.json",
+			job("rework_v2", {
+				task({
+					bot = "impl-bot",
+					task_type = "implement",
+					version = "v2",
+					state = "succeeded",
+					done = true,
+					model = "envision/gpt-6.2-sol",
+					actual_model = "envision/gpt-6.2-sol",
+					model_chain = { "envision/gpt-6.2-sol" },
+					model_evidence_source = "runner_chain",
+					model_evidence_complete = true,
+					rework_of = { job_id = "rev_blocked", index = 1, version = "v1" },
+				}),
+			}, { done = true })
+		)
+		put(
+			"rereview_v2_working.json",
+			job("rereview_v2_working", {
+				task({
+					bot = "rev-bot",
+					task_type = "review",
+					version = "v2",
+					state = "working",
+					done = false,
+					review_of = { job_id = "rework_v2", index = 1, version = "v2" },
+				}),
+			}, { done = false })
+		)
+		put(
+			"rereview_v2_unverified.json",
+			job("rereview_v2_unverified", {
+				task({
+					bot = "rev-bot",
+					task_type = "review",
+					version = "v2",
+					state = "succeeded",
+					done = true,
+					model = "envision/glm-5.3",
+					actual_model = "envision/glm-5.3",
+					model_chain = { "envision/glm-5.3" },
+					model_evidence_source = "host_snapshot",
+					model_evidence_complete = false,
+					review_of = { job_id = "rework_v2", index = 1, version = "v2" },
+					delivery = {
+						status = "pending_verification",
+						check_type = "static_review",
+						version = "v2",
+						model_check = { status = "ok" },
+						blockers = {
+							{ id = "b1", severity = "medium", summary = "问题1", status = "resolved" },
+							{ id = "b2", severity = "medium", summary = "问题2", status = "resolved" },
+						},
+						source = { kind = "bot", name = "rev-bot", role = "review" },
+					},
+				}),
+			}, { done = true })
+		)
+		put(
+			"rereview_v2_omit.json",
+			job("rereview_v2_omit", {
+				task({
+					bot = "rev-bot",
+					task_type = "review",
+					version = "v2",
+					state = "succeeded",
+					done = true,
+					model = "envision/glm-5.3",
+					actual_model = "envision/glm-5.3",
+					model_chain = { "envision/glm-5.3" },
+					model_evidence_source = "runner_chain",
+					model_evidence_complete = true,
+					review_of = { job_id = "rework_v2", index = 1, version = "v2" },
+					delivery = {
+						status = "pending_verification",
+						check_type = "static_review",
+						version = "v2",
+						model_check = { status = "ok" },
+						blockers = {},
+						source = { kind = "bot", name = "rev-bot", role = "review" },
+					},
+				}),
+			}, { done = true })
+		)
+		assert(tasks.refresh(s))
+		local unv_rev = model.locate(s, "rereview_v2_unverified", 1)
+		assert(
+			unv_rev.delivery_status == "unverified",
+			"pending_verification with host_snapshot must downgrade to unverified"
+		)
+		assert(
+			model.locate(s, "rev_blocked", 1).superseded ~= true,
+			"unreturned/unverified/blocker-omitting review must NOT supersede rev_blocked"
+		)
+
+		-- Trusted, linked, new-version review that explicitly disposes b1 & b2 supersedes rev_blocked!
+		put(
+			"rereview_v2.json",
+			job("rereview_v2", {
+				task({
+					bot = "rev-bot",
+					task_type = "review",
+					version = "v2",
+					state = "succeeded",
+					done = true,
+					model = "envision/glm-5.3",
+					actual_model = "envision/glm-5.3",
+					model_chain = { "envision/glm-5.3" },
+					model_evidence_source = "runner_chain",
+					model_evidence_complete = true,
+					review_of = { job_id = "rework_v2", index = 1, version = "v2" },
+					delivery = {
+						status = "pending_verification",
+						check_type = "static_review",
+						version = "v2",
+						model_check = { status = "ok" },
+						blockers = {
+							{ id = "b1", severity = "medium", summary = "问题1", status = "resolved" },
+							{ id = "b2", severity = "medium", summary = "问题2", status = "resolved" },
+						},
+						source = { kind = "bot", name = "rev-bot", role = "review" },
+					},
+				}),
+			}, { done = true })
+		)
+		assert(tasks.refresh(s))
+		local old_rb = model.locate(s, "rev_blocked", 1)
+		assert(old_rb.superseded == true and old_rb.superseded_by == "rereview_v2:1")
+		local sum_after = model.board_summary(s, nil)
+		assert(sum_after.blocker_count == 1) -- rev_clash only; rev_blocked is superseded!
+
+		-- Verify detail panel keeps close button [title="关闭任务详情"] outside the scroll container!
+		assert(tasks.event(s, { act = "task-filter-clear" }, noop_dispatch, noop_confirm))
+		assert(tasks.event(s, { act = "task-detail=rev_blocked:1" }, noop_dispatch, noop_confirm))
+		local tree = tasks.render(s)
+		assert(find_text(tree, "执行已返回"))
+		assert(find_text(tree, "审查阻塞 2 项"))
+		assert(find_text(tree, "旧版/迟到证据"))
+		assert(find_text(tree, "已被新版替代"))
+		local found_pinned_head, found_in_scroll = false, false
+		local function walk_head(node: any, in_scroll: boolean)
+			if type(node) ~= "table" then return end
+			local next_scroll = in_scroll or node.kind == "scroll"
+			if node.props and node.props.class == "tb-task-detail-head" then
+				if in_scroll then
+					found_in_scroll = true
+				else
+					found_pinned_head = true
+				end
+			end
+			for _, child in (node.children or {}) do
+				walk_head(child, next_scroll)
+			end
+		end
+		walk_head(tree, false)
+		assert(
+			found_pinned_head and not found_in_scroll,
+			"detail header with close button must be pinned outside scroll container"
+		)
+
+		-- Manual confirm actions fail closed without sending host_user_confirm / manual_accept.
+		local sent_confirm = false
+		for _, act in { "task-confirm-passed", "task-confirm-pending-verify", "task-confirm-resolve-blockers" } do
+			assert(tasks.event(s, { act = act }, function()
+				sent_confirm = true
+				return true
+			end, function() sent_confirm = true end))
+			assert(not sent_confirm, act .. " must fail closed")
+			assert(type(s.tasks.error) == "string" and string.find(s.tasks.error, "人工确认", 1, true) ~= nil)
+		end
+	end
+)
+
+test("superseded review marks linked verify superseded without rework button or active blocker", function()
+	reset(true)
+	local ts_base = 1798700000
+	put(
+		"impl-v1.json",
+		job("impl-v1", {
+			task({
+				bot = "impl-bot",
+				cwd = "/work/demo",
+				task_type = "implement",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts_base - 10,
+				model = "envision/gpt-6.2-sol",
+				actual_model = "envision/gpt-6.2-sol",
+				model_chain = { "envision/gpt-6.2-sol" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+			}),
+		}, { done = true, created_at = ts_base - 10, updated_at = ts_base - 10 })
+	)
+	put(
+		"rev-v1.json",
+		job("rev-v1", {
+			task({
+				bot = "rev-bot",
+				cwd = "/work/demo",
+				task_type = "review",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts_base,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-v1", index = 1, version = "v1" },
+				model = "envision/glm-5.3",
+				actual_model = "envision/glm-5.3",
+				model_chain = { "envision/glm-5.3" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				delivery = {
+					status = "pending_verification",
+					check_type = "static_review",
+					version = "v1",
+					revision = 1,
+					requires_runtime_test = true,
+					runtime_test_done = false,
+					model_check = { status = "ok" },
+					source = { kind = "bot", name = "rev-bot", role = "review" },
+				},
+			}),
+		}, { done = true, created_at = ts_base, updated_at = ts_base })
+	)
+	put(
+		"verify-v1.json",
+		job("verify-v1", {
+			task({
+				bot = "qa-bot",
+				cwd = "/work/demo",
+				task_type = "verify",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts_base,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-v1", index = 1, version = "v1" },
+				verify_of = { job_id = "rev-v1", index = 1, version = "v1", attempt = 1 },
+				model = "envision/deepseek-v4",
+				actual_model = "envision/deepseek-v4",
+				model_chain = { "envision/deepseek-v4" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				delivery = {
+					status = "passed",
+					check_type = "runtime_test",
+					version = "v1",
+					revision = 1,
+					runtime_test_done = true,
+					runtime_test_result = "passed",
+					model_check = { status = "ok" },
+					verify_check = { status = "ok" },
+					evidence = { { label = "旧轮次实测", ref = "verify-v1#1", path = "tests/v1.log" } },
+					source = { kind = "bot", name = "qa-bot", role = "verify" },
+				},
+			}),
+		}, { done = true, created_at = ts_base, updated_at = ts_base })
+	)
+	-- Before any replacement: verify-v1 is passed and not superseded.
+	local s = setup()
+	local v1_before = assert(model.locate(s, "verify-v1", 1))
+	assert(v1_before.delivery_status == "passed" and v1_before.superseded ~= true)
+
+	-- An unverified newer review must NOT supersede rev-v1 or verify-v1.
+	put(
+		"rev-v1-unv.json",
+		job("rev-v1-unv", {
+			task({
+				bot = "rev-bot",
+				cwd = "/work/demo",
+				task_type = "review",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts_base + 5,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-v1", index = 1, version = "v1" },
+				model = "envision/glm-5.3",
+				actual_model = "envision/glm-5.3",
+				model_chain = { "envision/glm-5.3" },
+				model_evidence_source = "host_snapshot",
+				model_evidence_complete = false,
+				delivery = {
+					status = "pending_verification",
+					check_type = "static_review",
+					version = "v1",
+					revision = 1,
+					requires_runtime_test = true,
+					runtime_test_done = false,
+					model_check = { status = "ok" },
+					source = { kind = "bot", name = "rev-bot", role = "review" },
+				},
+			}),
+		}, { done = true, created_at = ts_base + 5, updated_at = ts_base + 5 })
+	)
+	assert(tasks.refresh(s))
+	assert(model.locate(s, "rev-v1", 1).superseded ~= true)
+	assert(model.locate(s, "verify-v1", 1).superseded ~= true)
+	assert(model.locate(s, "verify-v1", 1).delivery_status == "passed")
+
+	-- Trusted newer review supersedes rev-v1 AND synchronously supersedes verify-v1 (no red review_blocked, no rework button).
+	put(
+		"rev-v1-b.json",
+		job("rev-v1-b", {
+			task({
+				bot = "rev-bot",
+				cwd = "/work/demo",
+				task_type = "review",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts_base + 10,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-v1", index = 1, version = "v1" },
+				model = "envision/glm-5.3",
+				actual_model = "envision/glm-5.3",
+				model_chain = { "envision/glm-5.3" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				delivery = {
+					status = "pending_verification",
+					check_type = "static_review",
+					version = "v1",
+					revision = 1,
+					requires_runtime_test = true,
+					runtime_test_done = false,
+					model_check = { status = "ok" },
+					source = { kind = "bot", name = "rev-bot", role = "review" },
+				},
+			}),
+		}, { done = true, created_at = ts_base + 10, updated_at = ts_base + 10 })
+	)
+	assert(tasks.refresh(s))
+	local r1_after = assert(model.locate(s, "rev-v1", 1))
+	local v1_after = assert(model.locate(s, "verify-v1", 1))
+	assert(r1_after.superseded == true and r1_after.superseded_by == "rev-v1-b:1")
+	assert(v1_after.superseded == true and v1_after.superseded_by == "rev-v1-b:1")
+	assert(v1_after.delivery_status == "unverified", "got " .. tostring(v1_after.delivery_status))
+	assert(v1_after.delivery_receipt.verify_check_status == "blocked")
+	assert(#v1_after.delivery_receipt.evidence == 1 and v1_after.delivery_receipt.evidence[1].ref == "verify-v1#1")
+	local sum = model.board_summary(s, nil)
+	assert(sum.blocker_count == 0, "superseded verify must not enter active blockers")
+	assert(tasks.event(s, { act = "task-detail=verify-v1:1" }, noop_dispatch, noop_confirm))
+	local detail = tasks.render(s)
+	assert(find_text(detail, "该轮次已被新版替代（rev-v1-b:1）"))
+	assert(find_text(detail, "旧轮次实测"))
+	assert(action(detail, "task-rework-open") == nil, "superseded verify must NOT show rework button")
+	assert(action(detail, "task-confirm-resolve-blockers") == nil)
+end)
+
+test("same-second dual reviews use unified (ts, job_id, index) descending tie-break", function()
+	reset(true)
+	local ts_tie = 1798700000
+	put(
+		"impl-tie.json",
+		job("impl-tie", {
+			task({
+				bot = "impl-bot",
+				cwd = "/work/demo",
+				task_type = "implement",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts_tie - 10,
+				model = "envision/gpt-6.2-sol",
+				actual_model = "envision/gpt-6.2-sol",
+				model_chain = { "envision/gpt-6.2-sol" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+			}),
+		}, { done = true, created_at = ts_tie - 10, updated_at = ts_tie - 10 })
+	)
+	put(
+		"rev-tie-100.json",
+		job("rev-tie-100", {
+			task({
+				bot = "rev-bot",
+				cwd = "/work/demo",
+				task_type = "review",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts_tie,
+				delivery_rev = 2,
+				review_of = { job_id = "impl-tie", index = 1, version = "v1" },
+				model = "envision/glm-5.3",
+				actual_model = "envision/glm-5.3",
+				model_chain = { "envision/glm-5.3" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				delivery = {
+					status = "pending_verification",
+					check_type = "static_review",
+					version = "v1",
+					revision = 2,
+					requires_runtime_test = true,
+					runtime_test_done = false,
+					model_check = { status = "ok" },
+					source = { kind = "bot", name = "rev-bot", role = "review" },
+				},
+			}),
+		}, { done = true, created_at = ts_tie, updated_at = ts_tie })
+	)
+	put(
+		"rev-tie-200.json",
+		job("rev-tie-200", {
+			task({
+				bot = "rev-bot",
+				cwd = "/work/demo",
+				task_type = "review",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts_tie,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-tie", index = 1, version = "v1" },
+				model = "envision/glm-5.3",
+				actual_model = "envision/glm-5.3",
+				model_chain = { "envision/glm-5.3" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				delivery = {
+					status = "pending_verification",
+					check_type = "static_review",
+					version = "v1",
+					revision = 1,
+					requires_runtime_test = true,
+					runtime_test_done = false,
+					model_check = { status = "ok" },
+					source = { kind = "bot", name = "rev-bot", role = "review" },
+				},
+			}),
+		}, { done = true, created_at = ts_tie, updated_at = ts_tie })
+	)
+	put(
+		"verify-tie-100.json",
+		job("verify-tie-100", {
+			task({
+				bot = "qa-bot",
+				cwd = "/work/demo",
+				task_type = "verify",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts_tie,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-tie", index = 1, version = "v1" },
+				verify_of = { job_id = "rev-tie-100", index = 1, version = "v1", attempt = 2 },
+				model = "envision/deepseek-v4",
+				actual_model = "envision/deepseek-v4",
+				model_chain = { "envision/deepseek-v4" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				delivery = {
+					status = "passed",
+					check_type = "runtime_test",
+					version = "v1",
+					revision = 1,
+					runtime_test_done = true,
+					runtime_test_result = "passed",
+					model_check = { status = "ok" },
+					verify_check = { status = "ok" },
+					evidence = { { label = "旧轮次实测", ref = "verify-tie-100#1", path = "tests/v1.log" } },
+					source = { kind = "bot", name = "qa-bot", role = "verify" },
+				},
+			}),
+		}, { done = true, created_at = ts_tie, updated_at = ts_tie })
+	)
+	put(
+		"verify-tie-200.json",
+		job("verify-tie-200", {
+			task({
+				bot = "qa-bot",
+				cwd = "/work/demo",
+				task_type = "verify",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts_tie,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-tie", index = 1, version = "v1" },
+				verify_of = { job_id = "rev-tie-200", index = 1, version = "v1", attempt = 1 },
+				model = "envision/deepseek-v4",
+				actual_model = "envision/deepseek-v4",
+				model_chain = { "envision/deepseek-v4" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				delivery = {
+					status = "passed",
+					check_type = "runtime_test",
+					version = "v1",
+					revision = 1,
+					runtime_test_done = true,
+					runtime_test_result = "passed",
+					model_check = { status = "ok" },
+					verify_check = { status = "ok" },
+					evidence = { { label = "新轮次实测", ref = "verify-tie-200#1", path = "tests/v1-b.log" } },
+					source = { kind = "bot", name = "qa-bot", role = "verify" },
+				},
+			}),
+		}, { done = true, created_at = ts_tie, updated_at = ts_tie })
+	)
+	put(
+		"verify-tie-100-fail.json",
+		job("verify-tie-100-fail", {
+			task({
+				bot = "qa-bot",
+				cwd = "/work/demo",
+				task_type = "verify",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts_tie,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-tie", index = 1, version = "v1" },
+				verify_of = { job_id = "rev-tie-100", index = 1, version = "v1", attempt = 2 },
+				model = "envision/deepseek-v4",
+				actual_model = "envision/deepseek-v4",
+				model_chain = { "envision/deepseek-v4" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				delivery = {
+					status = "review_blocked",
+					check_type = "runtime_test",
+					version = "v1",
+					revision = 1,
+					runtime_test_done = true,
+					runtime_test_result = "failed",
+					model_check = { status = "ok" },
+					blockers = { { id = "vb1", severity = "medium", summary = "旧失败记录", status = "open" } },
+					evidence = { { label = "旧失败日志", ref = "verify-tie-100-fail#1" } },
+					source = { kind = "bot", name = "qa-bot", role = "verify" },
+				},
+			}),
+		}, { done = true, created_at = ts_tie, updated_at = ts_tie })
+	)
+	local s = setup()
+	local r100 = assert(model.locate(s, "rev-tie-100", 1))
+	local r200 = assert(model.locate(s, "rev-tie-200", 1))
+	local v100 = assert(model.locate(s, "verify-tie-100", 1))
+	local v200 = assert(model.locate(s, "verify-tie-200", 1))
+	local v100f = assert(model.locate(s, "verify-tie-100-fail", 1))
+	assert(r100.superseded == true and r100.superseded_by == "rev-tie-200:1")
+	assert(r200.superseded ~= true)
+	assert(v100.superseded == true and v100.superseded_by == "rev-tie-200:1")
+	assert(v100.delivery_status == "unverified")
+	assert(v200.superseded ~= true and v200.delivery_status == "passed")
+	assert(v100f.superseded ~= true, "same-version review replacement must NOT swallow active failed verify")
+	assert(v100f.delivery_status == "review_blocked")
+	local sum = model.board_summary(s, nil)
+	assert(sum.blocker_count == 1, "active failed verify must remain in active blockers under same-version Case 1")
+	assert(tasks.event(s, { act = "task-detail=verify-tie-100-fail:1" }, noop_dispatch, noop_confirm))
+	local vf_detail = tasks.render(s)
+	assert(action(vf_detail, "task-rework-open") ~= nil, "active failed verify must keep rework button")
+	assert(find_text(vf_detail, "确认解除阻塞"), "active failed verify must keep resolve-blockers button")
+
+	-- Same-job dual reviews in the same second: larger index wins!
+	put(
+		"rev-batch-tie.json",
+		job("rev-batch-tie", {
+			task({
+				bot = "rev-bot",
+				cwd = "/work/demo",
+				task_type = "review",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts_tie + 20,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-tie", index = 1, version = "v1" },
+				model = "envision/glm-5.3",
+				actual_model = "envision/glm-5.3",
+				model_chain = { "envision/glm-5.3" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				delivery = {
+					status = "pending_verification",
+					check_type = "static_review",
+					version = "v1",
+					revision = 1,
+					requires_runtime_test = true,
+					runtime_test_done = false,
+					model_check = { status = "ok" },
+					source = { kind = "bot", name = "rev-bot", role = "review" },
+				},
+			}),
+			task({
+				bot = "rev-bot",
+				cwd = "/work/demo",
+				task_type = "review",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts_tie + 20,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-tie", index = 1, version = "v1" },
+				model = "envision/glm-5.3",
+				actual_model = "envision/glm-5.3",
+				model_chain = { "envision/glm-5.3" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				delivery = {
+					status = "pending_verification",
+					check_type = "static_review",
+					version = "v1",
+					revision = 1,
+					requires_runtime_test = true,
+					runtime_test_done = false,
+					model_check = { status = "ok" },
+					source = { kind = "bot", name = "rev-bot", role = "review" },
+				},
+			}),
+		}, { done = true, created_at = ts_tie + 20, updated_at = ts_tie + 20 })
+	)
+	assert(tasks.refresh(s))
+	local b1 = assert(model.locate(s, "rev-batch-tie", 1))
+	local b2 = assert(model.locate(s, "rev-batch-tie", 2))
+	assert(b1.superseded == true and b1.superseded_by == "rev-batch-tie:2")
+	assert(b2.superseded ~= true)
+end)
+
+test("B1: same-version re-review keeps failed verify active; cross-version rework propagates superseded", function()
+	reset(true)
+	local ts = 1798701000
+	put(
+		"impl-b1.json",
+		job("impl-b1", {
+			task({
+				bot = "impl-bot",
+				cwd = "/work/demo",
+				task_type = "implement",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts - 20,
+				model = "envision/gpt-6.2-sol",
+				actual_model = "envision/gpt-6.2-sol",
+				model_chain = { "envision/gpt-6.2-sol" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+			}),
+		}, { done = true, created_at = ts - 20, updated_at = ts - 20 })
+	)
+	put(
+		"rev-b1-r1.json",
+		job("rev-b1-r1", {
+			task({
+				bot = "rev-bot",
+				cwd = "/work/demo",
+				task_type = "review",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts - 10,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-b1", index = 1, version = "v1" },
+				model = "envision/glm-5.3",
+				actual_model = "envision/glm-5.3",
+				model_chain = { "envision/glm-5.3" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				delivery = {
+					status = "review_blocked",
+					check_type = "static_review",
+					version = "v1",
+					revision = 1,
+					requires_runtime_test = true,
+					runtime_test_done = false,
+					model_check = { status = "ok" },
+					blockers = { { id = "r1b1", severity = "medium", summary = "旧阻塞", status = "open" } },
+					source = { kind = "bot", name = "rev-bot", role = "review" },
+				},
+			}),
+		}, { done = true, created_at = ts - 10, updated_at = ts - 10 })
+	)
+	put(
+		"verify-b1-fail.json",
+		job("verify-b1-fail", {
+			task({
+				bot = "qa-bot",
+				cwd = "/work/demo",
+				task_type = "verify",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts - 5,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-b1", index = 1, version = "v1" },
+				verify_of = { job_id = "rev-b1-r1", index = 1, version = "v1", attempt = 1 },
+				model = "envision/deepseek-v4",
+				actual_model = "envision/deepseek-v4",
+				model_chain = { "envision/deepseek-v4" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				delivery = {
+					status = "review_blocked",
+					check_type = "runtime_test",
+					version = "v1",
+					revision = 1,
+					runtime_test_done = true,
+					runtime_test_result = "failed",
+					model_check = { status = "ok" },
+					blockers = { { id = "vb1", severity = "medium", summary = "实测失败", status = "open" } },
+					evidence = { { label = "失败日志", ref = "verify-b1-fail#1" } },
+					source = { kind = "bot", name = "qa-bot", role = "verify" },
+				},
+			}),
+		}, { done = true, created_at = ts - 5, updated_at = ts - 5 })
+	)
+	-- Case 1: same-version re-review supersedes rev-b1-r1, MUST NOT swallow verify-b1-fail!
+	put(
+		"rev-b1-r2.json",
+		job("rev-b1-r2", {
+			task({
+				bot = "rev-bot",
+				cwd = "/work/demo",
+				task_type = "review",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-b1", index = 1, version = "v1" },
+				model = "envision/glm-5.3",
+				actual_model = "envision/glm-5.3",
+				model_chain = { "envision/glm-5.3" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				delivery = {
+					status = "pending_verification",
+					check_type = "static_review",
+					version = "v1",
+					revision = 1,
+					requires_runtime_test = true,
+					runtime_test_done = false,
+					model_check = { status = "ok" },
+					blockers = { { id = "r1b1", severity = "medium", summary = "旧阻塞", status = "resolved" } },
+					source = { kind = "bot", name = "rev-bot", role = "review" },
+				},
+			}),
+		}, { done = true, created_at = ts, updated_at = ts })
+	)
+	local s = setup()
+	assert(model.locate(s, "rev-b1-r1", 1).superseded == true)
+	assert(model.locate(s, "rev-b1-r1", 1).superseded_by == "rev-b1-r2:1")
+	local vf1 = assert(model.locate(s, "verify-b1-fail", 1))
+	assert(vf1.superseded ~= true and vf1.delivery_status == "review_blocked")
+	assert(model.board_summary(s, nil).blocker_count == 1)
+	assert(tasks.event(s, { act = "task-detail=verify-b1-fail:1" }, noop_dispatch, noop_confirm))
+	assert(action(tasks.render(s), "task-rework-open") ~= nil)
+
+	-- Case 2: cross-version rework v2 + trusted review v2 DOES propagate superseded to verify-b1-fail!
+	put(
+		"impl-b1-v2.json",
+		job("impl-b1-v2", {
+			task({
+				bot = "impl-bot",
+				cwd = "/work/demo",
+				task_type = "implement",
+				version = "v2",
+				state = "succeeded",
+				done = true,
+				updated_at = ts + 10,
+				rework_of = { job_id = "rev-b1-r1", index = 1, version = "v1" },
+				model = "envision/gpt-6.2-sol",
+				actual_model = "envision/gpt-6.2-sol",
+				model_chain = { "envision/gpt-6.2-sol" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+			}),
+		}, { done = true, created_at = ts + 10, updated_at = ts + 10 })
+	)
+	put(
+		"rev-b1-v2.json",
+		job("rev-b1-v2", {
+			task({
+				bot = "rev-bot",
+				cwd = "/work/demo",
+				task_type = "review",
+				version = "v2",
+				state = "succeeded",
+				done = true,
+				updated_at = ts + 20,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-b1-v2", index = 1, version = "v2" },
+				model = "envision/glm-5.3",
+				actual_model = "envision/glm-5.3",
+				model_chain = { "envision/glm-5.3" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				delivery = {
+					status = "pending_verification",
+					check_type = "static_review",
+					version = "v2",
+					revision = 1,
+					requires_runtime_test = true,
+					runtime_test_done = false,
+					model_check = { status = "ok" },
+					blockers = { { id = "r1b1", severity = "medium", summary = "旧阻塞", status = "resolved" } },
+					source = { kind = "bot", name = "rev-bot", role = "review" },
+				},
+			}),
+		}, { done = true, created_at = ts + 20, updated_at = ts + 20 })
+	)
+	assert(tasks.refresh(s))
+	assert(model.locate(s, "rev-b1-r1", 1).superseded_by == "rev-b1-v2:1")
+	local vf2 = assert(model.locate(s, "verify-b1-fail", 1))
+	assert(vf2.superseded == true and vf2.superseded_by == "rev-b1-v2:1")
+	assert(vf2.delivery_status == "review_blocked")
+	assert(model.board_summary(s, nil).blocker_count == 0)
+	assert(tasks.event(s, { act = "task-detail=verify-b1-fail:1" }, noop_dispatch, noop_confirm))
+	assert(action(tasks.render(s), "task-rework-open") == nil)
+end)
+
+test("LC: direct rework of failed verify supersedes only on trusted review disposing vb1", function()
+	reset(true)
+	local ts = 1798703000
+	put(
+		"impl-lc.json",
+		job("impl-lc", {
+			task({
+				bot = "impl-bot",
+				cwd = "/work/demo",
+				task_type = "implement",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts - 20,
+				model = "envision/gpt-6.2-sol",
+				actual_model = "envision/gpt-6.2-sol",
+				model_chain = { "envision/gpt-6.2-sol" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+			}),
+		}, { done = true, created_at = ts - 20, updated_at = ts - 20 })
+	)
+	put(
+		"rev-lc-r1.json",
+		job("rev-lc-r1", {
+			task({
+				bot = "rev-bot",
+				cwd = "/work/demo",
+				task_type = "review",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts - 10,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-lc", index = 1, version = "v1" },
+				model = "envision/glm-5.3",
+				actual_model = "envision/glm-5.3",
+				model_chain = { "envision/glm-5.3" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				delivery = {
+					status = "review_blocked",
+					check_type = "static_review",
+					version = "v1",
+					revision = 1,
+					requires_runtime_test = true,
+					runtime_test_done = false,
+					model_check = { status = "ok" },
+					blockers = { { id = "r1b1", severity = "medium", summary = "旧阻塞", status = "open" } },
+					source = { kind = "bot", name = "rev-bot", role = "review" },
+				},
+			}),
+		}, { done = true, created_at = ts - 10, updated_at = ts - 10 })
+	)
+	put(
+		"verify-lc-fail.json",
+		job("verify-lc-fail", {
+			task({
+				bot = "qa-bot",
+				cwd = "/work/demo",
+				task_type = "verify",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts - 5,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-lc", index = 1, version = "v1" },
+				verify_of = { job_id = "rev-lc-r1", index = 1, version = "v1", attempt = 1 },
+				model = "envision/deepseek-v4",
+				actual_model = "envision/deepseek-v4",
+				model_chain = { "envision/deepseek-v4" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				delivery = {
+					status = "review_blocked",
+					check_type = "runtime_test",
+					version = "v1",
+					revision = 1,
+					runtime_test_done = true,
+					runtime_test_result = "failed",
+					model_check = { status = "ok" },
+					blockers = { { id = "vb1", severity = "medium", summary = "实测失败", status = "open" } },
+					evidence = { { label = "失败日志", ref = "verify-lc-fail#1" } },
+					source = { kind = "bot", name = "qa-bot", role = "verify" },
+				},
+			}),
+		}, { done = true, created_at = ts - 5, updated_at = ts - 5 })
+	)
+	put(
+		"rev-lc-r2.json",
+		job("rev-lc-r2", {
+			task({
+				bot = "rev-bot",
+				cwd = "/work/demo",
+				task_type = "review",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				updated_at = ts,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-lc", index = 1, version = "v1" },
+				model = "envision/glm-5.3",
+				actual_model = "envision/glm-5.3",
+				model_chain = { "envision/glm-5.3" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				delivery = {
+					status = "pending_verification",
+					check_type = "static_review",
+					version = "v1",
+					revision = 1,
+					requires_runtime_test = true,
+					runtime_test_done = false,
+					model_check = { status = "ok" },
+					blockers = { { id = "r1b1", severity = "medium", summary = "旧阻塞", status = "resolved" } },
+					source = { kind = "bot", name = "rev-bot", role = "review" },
+				},
+			}),
+		}, { done = true, created_at = ts, updated_at = ts })
+	)
+	-- Direct rework targeting verify-lc-fail itself!
+	put(
+		"impl-lc-v2.json",
+		job("impl-lc-v2", {
+			task({
+				bot = "impl-bot",
+				cwd = "/work/demo",
+				task_type = "implement",
+				version = "v2",
+				state = "succeeded",
+				done = true,
+				updated_at = ts + 10,
+				rework_of = { job_id = "verify-lc-fail", index = 1, version = "v1" },
+				model = "envision/gpt-6.2-sol",
+				actual_model = "envision/gpt-6.2-sol",
+				model_chain = { "envision/gpt-6.2-sol" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+			}),
+		}, { done = true, created_at = ts + 10, updated_at = ts + 10 })
+	)
+	-- Untrusted re-review MUST NOT supersede verify-lc-fail.
+	put(
+		"rev-lc-unv.json",
+		job("rev-lc-unv", {
+			task({
+				bot = "rev-bot",
+				cwd = "/work/demo",
+				task_type = "review",
+				version = "v2",
+				state = "succeeded",
+				done = true,
+				updated_at = ts + 12,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-lc-v2", index = 1, version = "v2" },
+				model = "envision/glm-5.3",
+				actual_model = "envision/glm-5.3",
+				model_evidence_source = "host_snapshot",
+				model_evidence_complete = false,
+				delivery = {
+					status = "pending_verification",
+					check_type = "static_review",
+					version = "v2",
+					revision = 1,
+					requires_runtime_test = true,
+					runtime_test_done = false,
+					model_check = { status = "unverified" },
+					blockers = { { id = "vb1", severity = "medium", summary = "实测失败", status = "resolved" } },
+					source = { kind = "bot", name = "rev-bot", role = "review" },
+				},
+			}),
+		}, { done = true, created_at = ts + 12, updated_at = ts + 12 })
+	)
+	local s = setup()
+	local vf_unv = assert(model.locate(s, "verify-lc-fail", 1))
+	assert(vf_unv.superseded ~= true and vf_unv.delivery_status == "review_blocked")
+	assert(model.board_summary(s, nil).blocker_count == 1)
+
+	-- Trusted re-review omitting vb1 MUST NOT supersede verify-lc-fail.
+	put(
+		"rev-lc-omit.json",
+		job("rev-lc-omit", {
+			task({
+				bot = "rev-bot",
+				cwd = "/work/demo",
+				task_type = "review",
+				version = "v2",
+				state = "succeeded",
+				done = true,
+				updated_at = ts + 15,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-lc-v2", index = 1, version = "v2" },
+				model = "envision/glm-5.3",
+				actual_model = "envision/glm-5.3",
+				model_chain = { "envision/glm-5.3" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				delivery = {
+					status = "pending_verification",
+					check_type = "static_review",
+					version = "v2",
+					revision = 1,
+					requires_runtime_test = true,
+					runtime_test_done = false,
+					model_check = { status = "ok" },
+					blockers = {},
+					source = { kind = "bot", name = "rev-bot", role = "review" },
+				},
+			}),
+		}, { done = true, created_at = ts + 15, updated_at = ts + 15 })
+	)
+	assert(tasks.refresh(s))
+	local vf_omit = assert(model.locate(s, "verify-lc-fail", 1))
+	assert(vf_omit.superseded ~= true and vf_omit.delivery_status == "review_blocked")
+	assert(model.board_summary(s, nil).blocker_count == 1)
+	assert(tasks.event(s, { act = "task-detail=verify-lc-fail:1" }, noop_dispatch, noop_confirm))
+	assert(action(tasks.render(s), "task-rework-open") ~= nil)
+
+	-- Trusted re-review resolving vb1 DOES supersede verify-lc-fail, even with Case 1 on rev-lc-r1!
+	put(
+		"rev-lc-v2.json",
+		job("rev-lc-v2", {
+			task({
+				bot = "rev-bot",
+				cwd = "/work/demo",
+				task_type = "review",
+				version = "v2",
+				state = "succeeded",
+				done = true,
+				updated_at = ts + 20,
+				delivery_rev = 1,
+				review_of = { job_id = "impl-lc-v2", index = 1, version = "v2" },
+				model = "envision/glm-5.3",
+				actual_model = "envision/glm-5.3",
+				model_chain = { "envision/glm-5.3" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				delivery = {
+					status = "pending_verification",
+					check_type = "static_review",
+					version = "v2",
+					revision = 1,
+					requires_runtime_test = true,
+					runtime_test_done = false,
+					model_check = { status = "ok" },
+					blockers = { { id = "vb1", severity = "medium", summary = "实测失败", status = "resolved" } },
+					source = { kind = "bot", name = "rev-bot", role = "review" },
+				},
+			}),
+		}, { done = true, created_at = ts + 20, updated_at = ts + 20 })
+	)
+	assert(tasks.refresh(s))
+	local vf_ok = assert(model.locate(s, "verify-lc-fail", 1))
+	assert(vf_ok.superseded == true and vf_ok.superseded_by == "rev-lc-v2:1")
+	assert(vf_ok.delivery_status == "review_blocked")
+	assert(model.board_summary(s, nil).blocker_count == 0)
+	assert(tasks.event(s, { act = "task-detail=verify-lc-fail:1" }, noop_dispatch, noop_confirm))
+	assert(action(tasks.render(s), "task-rework-open") == nil)
+end)
+
 mock.reset()
 print("tasks tests: " .. passed .. " passed")

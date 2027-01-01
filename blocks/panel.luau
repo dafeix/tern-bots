@@ -10,6 +10,8 @@ local feishu = require("./feishu")
 local delegate = require("./delegate")
 local window_state = require("../lib/window-state")
 local team_policy = require("../lib/team_policy")
+local delivery_lib = require("../lib/delivery")
+local task_view = require("../lib/task_view")
 local tasks = require("./tasks")
 local runtime = require("./runtime")
 local ui_kit = require("../lib/ui_kit")
@@ -35,6 +37,8 @@ local SKILL_BODY_FIELD = "skillbody"
 local PROFILE_NAME_FIELD = "profilename"
 local PROFILE_NOTE_FIELD = "profilenote"
 local HISTORY_QUERY_FIELD = "histquery"
+local DCHECK_PROMPT_FIELD = "dcheckprompt"
+local DCHECK_VER_FIELD = "dcheckver"
 -- No `name:`: Pi then names the skill after its folder, so two new skills never collide.
 local NEW_SKILL_TEXT = "---\ndescription: \n---\n\n# Steps\n"
 local function is_field(ev_id: string?, suffix: string): boolean
@@ -71,6 +75,9 @@ local function btn(
 	end
 	if label == "" and o.icon then
 		cls ..= " icon"
+	end
+	if o.disabled then
+		cls ..= " disabled"
 	end
 	local kids: { any } = {}
 	if o.icon then table.insert(kids, ui.node("icon", { name = o.icon })) end
@@ -1296,6 +1303,17 @@ local function reload_bots(s: any, periodic: boolean?, catalog: bots.SkillCatalo
 	s.bots, s.blobs, s.avatar_cache, s.watcher = items, blobs, cache, watcher
 	if not periodic then s.expr_cache = {} end
 	s.profiles, s.active_profile, s.profile_error = plist, active_p, perr
+	do
+		local flat_live: { any } = {}
+		for _, entries in (s.live or {}) do
+			for _, e in entries do
+				table.insert(flat_live, e)
+			end
+		end
+		s.health_diag = bots.diagnose_profiles(flat_live)
+		if not s.tasks or not s.tasks.filters then task_view.init(s) end
+		s.health_summary = task_view.board_summary(s, s.health_diag)
+	end
 	if not periodic then
 		s.hist = nil
 	elseif s.hist then
@@ -1729,6 +1747,380 @@ local function open_history_dialog(s: any, bot_name: string)
 		query = tf.new(""),
 	}
 	set_focus(s, HISTORY_QUERY_FIELD)
+end
+
+local function flat_live_entries(s: any): { any }
+	local out: { any } = {}
+	for _, entries in (s.live or {}) do
+		for _, e in entries do
+			table.insert(out, e)
+		end
+	end
+	return out
+end
+
+local function refresh_health_cache(s: any, refresh_tasks: boolean?)
+	if not s.tasks or not s.tasks.filters then task_view.init(s) end
+	if refresh_tasks then tasks.refresh(s) end
+	s.health_diag = bots.diagnose_profiles(flat_live_entries(s))
+	s.health_summary = task_view.board_summary(s, s.health_diag)
+	s.health_due = tern.now() + 15000
+end
+
+local function evaluate_dispatch_check(d: any)
+	if not d then return end
+	if d.mode == "rework" then
+		d.preflight = nil
+		d.candidates = {}
+		local impl_bot = d.impl_bot
+		if type(impl_bot) == "string" and impl_bot ~= "" and bots.is_bot(impl_bot) then
+			local icfg, ierr, iraw, ieff_pid = bots.read_json_for_profile(impl_bot, d.route_profile)
+			if ierr then
+				d.err = ierr
+				d.rework_route = nil
+				d.effective_profile_id = ieff_pid
+			else
+				d.rework_route = bots.resolve_route(icfg, iraw, nil, false, ieff_pid)
+				d.effective_profile_id = ieff_pid
+			end
+			local opts: { any } = {}
+			local st, perr = bots.profiles_store()
+			if not perr then
+				local entries: { { id: string, name: string, active: boolean } } = {
+					{ id = "__none__", name = "默认（bot.json）", active = st.active == nil },
+				}
+				for _, p in (bots.profile_list() or {}) do
+					table.insert(entries, { id = p.id, name = p.name, active = p.active })
+				end
+				for _, e in entries do
+					local ecfg, eerr, eraw, eeff = bots.read_json_for_profile(impl_bot, e.id)
+					if not eerr then
+						local er = bots.resolve_route(ecfg, eraw, nil, false, eeff)
+						local mid = team_policy.model_identity(er.model, bots.read_alias_map())
+						table.insert(opts, {
+							profile_id = e.id,
+							profile_name = e.name,
+							active = e.active,
+							route = er,
+							config_no_auto_fallback = mid.known and not er.auto_fallback_enabled,
+						})
+					end
+				end
+			end
+			d.rework_routes = opts
+		else
+			d.rework_route = nil
+			d.rework_routes = {}
+		end
+		return
+	end
+	local rev_bot = d.review_bot
+	local impl_bot = d.impl_bot
+	if type(rev_bot) ~= "string" or rev_bot == "" or not bots.is_bot(rev_bot) then
+		d.preflight = nil
+		d.candidates = {}
+		return
+	end
+	local cfg, cerr, raw_cfg, eff_pid = bots.read_json_for_profile(rev_bot, d.route_profile)
+	if cerr then
+		d.err = cerr
+		d.preflight = nil
+		d.candidates = {}
+		return
+	end
+	d.err = nil
+	local version = if d.version and d.version.text then (string.match(d.version.text, "^%s*(.-)%s*$") or "") else ""
+	local task_spec = { require_hard_readonly = d.require_hard_readonly == true }
+	local route = bots.resolve_route(cfg, raw_cfg, task_spec, false, eff_pid)
+	local impl_model = d.impl_model
+	local impl_source = d.impl_model_source or "configured"
+	if (not impl_model or impl_model == "") and impl_bot and bots.is_bot(impl_bot) then
+		local icfg, ierr, iraw, ieff_pid = bots.read_json_for_profile(impl_bot, d.route_profile)
+		if not ierr then
+			local iroute = bots.resolve_route(icfg, iraw, nil, false, ieff_pid)
+			impl_model = iroute.model
+			impl_source = "configured"
+		end
+	end
+	local review_ref = if d.impl_job_id and d.impl_index
+		then { job_id = d.impl_job_id, index = d.impl_index, version = if version ~= "" then version else nil }
+		else nil
+	local alias_map = bots.read_alias_map()
+	local pf = team_policy.check_dispatch_preflight(bots.preflight_request_for_route(route, task_spec, {
+		task_type = "review",
+		independent_review = true,
+		skip_ref_check = review_ref == nil,
+		review_of = review_ref,
+		version = if version ~= "" then version else nil,
+		impl_bot = impl_bot,
+		impl_model = impl_model,
+		impl_model_source = impl_source,
+		impl_model_chain = d.impl_model_chain,
+		bot = rev_bot,
+		alias_map = alias_map,
+		profile_id = eff_pid,
+	}))
+	d.preflight = pf
+	d.effective_profile_id = eff_pid
+	d.candidates = if impl_bot
+		then bots.candidate_routes(impl_bot, rev_bot, {
+			review_of = review_ref,
+			version = if version ~= "" then version else nil,
+			impl_model = impl_model,
+			impl_model_source = impl_source,
+			impl_model_chain = d.impl_model_chain,
+			require_hard_readonly = d.require_hard_readonly == true or route.read_only_intent,
+			skip_ref_check = review_ref == nil,
+			alias_map = alias_map,
+		})
+		else {}
+end
+
+local function pick_default_pair(s: any): (string?, string?)
+	local impl_bot, rev_bot = nil, nil
+	for _, m in (s.bots or {}) do
+		local rk = delivery_lib.explicit_role({ role = m.role })
+		if rk == "implement" and not impl_bot then
+			impl_bot = m.name
+		elseif rk == "review" and not rev_bot then
+			rev_bot = m.name
+		end
+	end
+	if not impl_bot and s.bots and s.bots[1] then impl_bot = s.bots[1].name end
+	if not rev_bot and s.bots then
+		for _, m in s.bots do
+			if m.name ~= impl_bot then
+				rev_bot = m.name
+				break
+			end
+		end
+	end
+	return impl_bot, rev_bot
+end
+
+local function open_health_check_dialog(s: any, tab: string?, profile_id: string?)
+	refresh_health_cache(s, true)
+	local diag = s.health_diag
+	local chosen = profile_id or (if diag and diag.active_id then diag.active_id else "__none__")
+	local impl_bot, rev_bot = pick_default_pair(s)
+	local d: any = {
+		kind = "health-check",
+		tab = if tab == "dispatch" or tab == "deliveries" then tab else "profiles",
+		selected_profile = chosen,
+		mode = "review",
+		impl_bot = impl_bot,
+		review_bot = rev_bot,
+		impl_job_id = nil,
+		impl_index = nil,
+		impl_model = nil,
+		impl_model_source = "configured",
+		impl_model_chain = nil,
+		route_profile = nil,
+		require_hard_readonly = true,
+		version = tf.new(""),
+		prompt = tf.new(""),
+	}
+	evaluate_dispatch_check(d)
+	s.dialog = d
+	set_focus(s, nil)
+end
+
+local function open_dispatch_check_dialog(s: any, opts: any)
+	refresh_health_cache(s, false)
+	local def_impl, def_rev = pick_default_pair(s)
+	local mode = if opts.mode == "rework" then "rework" else "review"
+	local d: any = {
+		kind = "dispatch-check",
+		mode = mode,
+		source_job_id = opts.source_job_id,
+		source_index = opts.source_index,
+		source_version = opts.source_version,
+		impl_job_id = opts.impl_job_id,
+		impl_index = opts.impl_index,
+		impl_bot = opts.impl_bot or def_impl,
+		review_bot = opts.review_bot or def_rev,
+		impl_model = opts.impl_model,
+		impl_model_source = opts.impl_model_source or "configured",
+		impl_model_chain = opts.impl_model_chain,
+		cwd = opts.cwd or s.focused_cwd,
+		route_profile = opts.route_profile,
+		require_hard_readonly = opts.require_hard_readonly ~= false,
+		-- Rework starts with a blank target_version so the new artifact version is distinct from source_version.
+		version = tf.new(if mode == "rework" then "" else (opts.version or "")),
+		prompt = tf.new(opts.prompt or ""),
+	}
+	evaluate_dispatch_check(d)
+	s.dialog = d
+	set_focus(s, DCHECK_PROMPT_FIELD)
+end
+
+local function render_health_strip(s: any): any
+	local sum = s.health_summary
+	if not sum then return nil end
+	local tone = sum.shield_tone or "ok"
+	local label = sum.review_label or "审查受限"
+	local pending = sum.pending_accept or 0
+	local blockers = sum.blocker_count or 0
+	local blocker_items = sum.open_blocker_items or 0
+	local expanded = s.health_expanded == true
+	local strip = ui.el("button", {
+		key = "health-strip",
+		class = "tb-health-strip " .. tone .. (if expanded then " open" else ""),
+		title = "展开或收起审查健康状态、风险与待办（"
+			.. tostring(blockers)
+			.. " 任务 / "
+			.. tostring(blocker_items)
+			.. " 项未关闭阻塞；不受任务筛选/分页影响）",
+		actions = { click = "health-strip-toggle" },
+	}, {
+		ui.node("icon", { name = "shield" }),
+		ui.el("span", { class = "tb-health-label", text = label }),
+		ui.el("span", { class = "tb-health-meta", text = "待验 " .. tostring(pending) }),
+		ui.el("span", {
+			class = "tb-health-meta" .. (if blocker_items > 0 or blockers > 0 then " err" else ""),
+			text = "阻塞 " .. tostring(blockers) .. "·" .. tostring(blocker_items) .. "项",
+		}),
+		ui.el("span", { class = "tb-health-chev", text = if expanded then "▾" else "▸" }),
+	})
+	if not expanded then return strip end
+
+	local kids: { any } = {}
+	local shown_risks = 0
+	for i, r in (sum.risks or {}) do
+		if shown_risks >= 6 then break end
+		shown_risks += 1
+		table.insert(
+			kids,
+			ui.el("button", {
+				key = "hrisk:" .. tostring(i),
+				class = "tb-health-item " .. r.tone,
+				title = r.detail,
+				actions = { click = "health-check-open=profiles" },
+			}, {
+				ui.el("span", { class = "tb-health-item-k", text = r.label }),
+				ui.el("span", { class = "tb-health-item-d", text = r.detail }),
+			})
+		)
+	end
+	local shown_todos = 0
+	for i, t in (sum.todos or {}) do
+		if shown_todos >= 6 then break end
+		shown_todos += 1
+		table.insert(
+			kids,
+			ui.el("button", {
+				key = "htodo:" .. tostring(i),
+				class = "tb-health-item " .. t.tone,
+				title = t.bot .. " · " .. t.label .. " · " .. t.detail,
+				actions = { click = "health-goto-task=" .. t.key },
+			}, {
+				ui.el("span", { class = "tb-health-item-k", text = t.bot .. " · " .. t.label }),
+				ui.el("span", { class = "tb-health-item-d", text = t.detail }),
+			})
+		)
+	end
+	if shown_risks == 0 and shown_todos == 0 then
+		table.insert(
+			kids,
+			ui.el("div", { class = "tb-note", text = "当前预设审查可用，无待验收或阻塞项。" })
+		)
+	end
+	table.insert(
+		kids,
+		ui.el("div", { key = "hfoot", class = "tb-health-foot" }, {
+			btn("完整诊断…", "health-check-open=profiles", { size = "sm", variant = "ghost", icon = "shield" }),
+			btn("派单预检…", "health-check-open=dispatch", { size = "sm", variant = "ghost", icon = "check" }),
+		})
+	)
+	return ui.el("div", { key = "health-box", class = "tb-health-box" }, {
+		strip,
+		ui.node("scroll", { key = "health-drawer", class = "tb-health-drawer" }, kids),
+	})
+end
+
+local function render_preflight_summary(d: any): { any }
+	local pf = d.preflight
+	local out: { any } = {}
+	if d.err then
+		table.insert(out, ui.el("div", { class = "tb-err", text = d.err }))
+		return out
+	end
+	if not pf then
+		table.insert(
+			out,
+			ui.el("div", { class = "tb-note", text = "请选择实现与审查 Bot 后查看预检结果。" })
+		)
+		return out
+	end
+	local tone = if pf.allowed then "ok" elseif pf.status == "unverified" then "warn" else "err"
+	local badge_text = if pf.allowed
+		then "通过预检（正常派单静默）"
+		elseif pf.status == "unverified" then "待核实（已拒绝独立送审）"
+		else "冲突拒绝（不启动执行块）"
+	table.insert(
+		out,
+		ui.el("div", { key = "pf-head", class = "tb-health-verdict " .. tone }, {
+			ui.el(
+				"span",
+				{ class = "tb-label", text = tostring(d.impl_bot or "?") .. " → " .. tostring(d.review_bot or "?") }
+			),
+			ui.el("span", { class = "tb-badge tb-delivery-badge " .. tone, text = badge_text }),
+		})
+	)
+	if pf.code then
+		table.insert(
+			out,
+			ui.el("div", {
+				class = "tb-note tb-wrap",
+				text = "拦截码：" .. pf.code .. " · 路线：" .. tostring(pf.profile_id or "默认"),
+			})
+		)
+	end
+	table.insert(out, ui.el("div", { class = "tb-note tb-wrap", text = "权限：" .. pf.enforcement_note }))
+	for _, reason in (pf.reasons or {}) do
+		table.insert(out, ui.el("div", { class = "tb-err", text = "• " .. reason }))
+	end
+	local cands = d.candidates or {}
+	if #cands > 0 then
+		table.insert(
+			out,
+			ui.el("span", {
+				class = "tb-label",
+				text = "合格一次性候选路线（不修改全局默认，不自动跨账号）",
+			})
+		)
+		local chips: { any } = {}
+		for _, c in cands do
+			local selected = (d.route_profile == c.profile_id) or (d.route_profile == nil and c.active)
+			table.insert(
+				chips,
+				ui.el("button", {
+					key = "droute:" .. c.profile_id,
+					class = "tb-tpl-chip" .. (if selected then " on" else ""),
+					title = tostring(c.impl_model or "?") .. " → " .. tostring(c.review_model or "?"),
+					actions = { click = "dcheck-route=" .. c.profile_id },
+				}, {
+					ui.el("span", { text = c.profile_name .. (if c.active then " (当前)" else "") }),
+				})
+			)
+		end
+		table.insert(out, ui.el("div", { class = "tb-mem-tabs" }, chips))
+	elseif not pf.allowed then
+		table.insert(
+			out,
+			ui.el("div", {
+				class = "tb-note tb-wrap",
+				text = "暂无合格的候选预设路线，请先在管理预设中补齐异模型审查配置。",
+			})
+		)
+	end
+	for _, cond in (pf.conditions or {}) do
+		table.insert(out, ui.el("div", { class = "tb-note tb-wrap", text = "条件：" .. cond }))
+	end
+	for _, step in (pf.next_steps or {}) do
+		table.insert(out, ui.el("div", { class = "tb-note tb-wrap", text = "建议：" .. step }))
+	end
+	return out
 end
 
 local function open_profile_manage_dialog(s: any, selected_id: string?)
@@ -3647,6 +4039,441 @@ local function build_layer(s: any): any?
 				btn("", "dlg-close", { key = "end", variant = "ghost", size = "sm", icon = "x", title = "关闭" }),
 			}),
 		})
+	elseif d.kind == "health-check" then
+		local diag = s.health_diag
+		local sum = s.health_summary
+		local tab = d.tab or "profiles"
+		local tab_bar = ui.el("div", { key = "hctabs", class = "tb-mem-tabs" }, {
+			ui.el("button", {
+				key = "htab:profiles",
+				class = "tb-tpl-chip" .. (if tab == "profiles" then " on" else ""),
+				actions = { click = "health-check-tab=profiles" },
+			}, { ui.el("span", { text = "预设诊断" }) }),
+			ui.el("button", {
+				key = "htab:dispatch",
+				class = "tb-tpl-chip" .. (if tab == "dispatch" then " on" else ""),
+				actions = { click = "health-check-tab=dispatch" },
+			}, { ui.el("span", { text = "派单检查" }) }),
+			ui.el("button", {
+				key = "htab:deliveries",
+				class = "tb-tpl-chip" .. (if tab == "deliveries" then " on" else ""),
+				actions = { click = "health-check-tab=deliveries" },
+			}, {
+				ui.el("span", {
+					text = "交付记录"
+						.. (
+							if sum and (sum.pending_accept + sum.blocker_count > 0)
+								then " (" .. tostring(sum.pending_accept + sum.blocker_count) .. ")"
+								else ""
+						),
+				}),
+			}),
+		})
+		local body: { any } = {
+			tab_bar,
+			ui.el("div", {
+				class = "tb-note",
+				text = "只读预览 · 不写配置 · 不探测付费接口 · 预设切换仅影响新会话",
+			}),
+		}
+		if tab == "profiles" and diag then
+			for _, e in (diag.errors or {}) do
+				table.insert(body, ui.el("div", { class = "tb-err", text = e }))
+			end
+			local chips: { any } = {}
+			local sel_item: any = nil
+			for _, p in (diag.profiles or {}) do
+				if p.id == d.selected_profile then sel_item = p end
+				local tag = (if p.active then "✓ " else "") .. p.name .. (if p.recommended then " [推荐]" else "")
+				table.insert(
+					chips,
+					ui.el("button", {
+						key = "hcp:" .. p.id,
+						class = "tb-tpl-chip" .. (if d.selected_profile == p.id then " on" else ""),
+						actions = { click = "health-check-prof=" .. p.id },
+					}, { ui.el("span", { text = tag }) })
+				)
+			end
+			if not sel_item and diag.profiles and diag.profiles[1] then sel_item = diag.profiles[1] end
+			table.insert(body, ui.el("div", { class = "tb-mem-tabs" }, chips))
+			if sel_item then
+				local p_tone = if sel_item.review_available then "ok" else "warn"
+				table.insert(
+					body,
+					ui.el("div", { class = "tb-health-verdict " .. p_tone }, {
+						ui.el("span", { class = "tb-label", text = sel_item.name }),
+						ui.el("span", {
+							class = "tb-badge tb-delivery-badge " .. p_tone,
+							text = if sel_item.review_available then "审查可用" else "审查受限",
+						}),
+					})
+				)
+				local stat_line = "冲突 "
+					.. tostring(sel_item.conflict_count)
+					.. " · 软只读 "
+					.. tostring(#sel_item.soft_readonly_bots)
+					.. " · 缺备 "
+					.. tostring(#sel_item.no_fallback_bots)
+					.. " · 同源网关 "
+					.. tostring(#sel_item.same_gateway_bots)
+					.. " · 网关未知 "
+					.. tostring(#sel_item.unknown_gateway_bots)
+					.. " · 旧会话 "
+					.. tostring(sel_item.stale_session_count)
+				table.insert(body, ui.el("div", { class = "tb-note", text = stat_line }))
+				local mrows: { any } = {}
+				for _, r in (sel_item.rows or {}) do
+					local gw_text = if r.gateway_relation == "same_origin"
+						then "同源网关"
+						elseif r.gateway_relation == "distinct" then "异源网关"
+						elseif r.gateway_relation == "unknown" then "网关未知"
+						else "无备用"
+					local ro_text = if r.read_only_enforcement == "tool_restricted"
+						then "工具只读"
+						elseif r.read_only_enforcement == "soft_only" then "软只读降级"
+						else "可写"
+					local ro_cls = if r.read_only_enforcement == "tool_restricted"
+						then "hard"
+						elseif r.read_only_enforcement == "soft_only" then "soft"
+						else ""
+					local model_desc = (r.model or "未配置模型")
+						.. (if r.fallback_model then " → " .. r.fallback_model else " · 缺备")
+						.. " · "
+						.. gw_text
+						.. (if #r.stale_panes > 0 then " · 旧会话#" .. tostring(#r.stale_panes) else "")
+					table.insert(
+						mrows,
+						ui.el("div", { key = "hcm:" .. r.bot, class = "tb-pm-row" }, {
+							ui.el("span", { class = "tb-pm-bot", text = r.bot }),
+							ui.el("span", { class = "tb-pm-agent", text = r.role_label }),
+							ui.el("span", { class = "tb-pm-model", text = model_desc, title = model_desc }),
+							ui.el("span", { class = "tb-pm-ro " .. ro_cls, text = ro_text }),
+						})
+					)
+				end
+				table.insert(body, ui.el("div", { class = "tb-pm-list" }, mrows))
+				for _, pair in (sel_item.review_pairs or {}) do
+					local ok_p = pair.preflight.allowed and pair.preflight.status == "ok"
+					local ptxt = pair.impl_bot
+						.. " → "
+						.. pair.review_bot
+						.. "："
+						.. (if ok_p then "通过" else table.concat(pair.preflight.reasons, "；"))
+					table.insert(body, ui.el("div", { class = if ok_p then "tb-note" else "tb-err", text = ptxt }))
+				end
+				for _, issue in (sel_item.issues or {}) do
+					table.insert(body, ui.el("div", { class = "tb-note tb-wrap", text = "• " .. issue }))
+				end
+			end
+			if diag.stale_sessions and #diag.stale_sessions > 0 then
+				table.insert(body, ui.el("span", { class = "tb-label", text = "仍沿用旧路由的活动会话" }))
+				for _, st_s in diag.stale_sessions do
+					table.insert(
+						body,
+						ui.el("div", {
+							class = "tb-note tb-wrap",
+							text = "#" .. tostring(st_s.pane) .. " " .. st_s.bot .. "：" .. st_s.reason,
+						})
+					)
+				end
+			end
+			if diag.recommended_profile_name then
+				table.insert(
+					body,
+					ui.el("div", {
+						class = "tb-note",
+						text = "推荐合格路线（仅建议，不自动修改）："
+							.. diag.recommended_profile_name,
+					})
+				)
+			end
+		elseif tab == "dispatch" then
+			local bot_names: { string } = {}
+			for _, m in (s.bots or {}) do
+				table.insert(bot_names, m.name)
+			end
+			local impl_chips: { any } = {}
+			local rev_chips: { any } = {}
+			for _, bn in bot_names do
+				table.insert(
+					impl_chips,
+					ui.el("button", {
+						key = "hci:" .. bn,
+						class = "tb-tpl-chip" .. (if d.impl_bot == bn then " on" else ""),
+						actions = { click = "dcheck-impl=" .. bn },
+					}, { ui.el("span", { text = bn }) })
+				)
+				table.insert(
+					rev_chips,
+					ui.el("button", {
+						key = "hcr:" .. bn,
+						class = "tb-tpl-chip" .. (if d.review_bot == bn then " on" else ""),
+						actions = { click = "dcheck-rev=" .. bn },
+					}, { ui.el("span", { text = bn }) })
+				)
+			end
+			table.insert(body, ui.el("span", { class = "tb-label", text = "实现 Bot" }))
+			table.insert(body, ui.el("div", { class = "tb-mem-tabs" }, impl_chips))
+			table.insert(body, ui.el("span", { class = "tb-label", text = "审查 Bot" }))
+			table.insert(body, ui.el("div", { class = "tb-mem-tabs" }, rev_chips))
+			table.insert(
+				body,
+				ui.el("div", { class = "tb-health-opt-row" }, {
+					btn(
+						(if d.require_hard_readonly then "☑ " else "☐ ") .. "工具只读（非沙箱）",
+						"dcheck-hard-ro",
+						{
+							size = "sm",
+							variant = if d.require_hard_readonly then "on" else "ghost",
+							title = "要求强制工具只读（非系统沙箱）",
+						}
+					),
+				})
+			)
+			for _, node in render_preflight_summary(d) do
+				table.insert(body, node)
+			end
+		else
+			local todos = if sum then (sum.todos or {}) else {}
+			if #todos == 0 then
+				table.insert(
+					body,
+					ui.el("div", { class = "tb-note", text = "当前没有审查阻塞或待验收任务。" })
+				)
+			else
+				for i, t in todos do
+					table.insert(
+						body,
+						ui.el("button", {
+							key = "hcd:" .. tostring(i),
+							class = "tb-health-item " .. t.tone,
+							actions = { click = "health-goto-task=" .. t.key },
+						}, {
+							ui.el("span", { class = "tb-health-item-k", text = t.bot .. " · " .. t.label }),
+							ui.el("span", {
+								class = "tb-health-item-d",
+								text = t.job_id .. " #" .. tostring(t.index) .. " · " .. t.detail,
+							}),
+						})
+					)
+				end
+			end
+		end
+		local foot = ui.el("div", { key = "foot", class = "tb-foot" }, {
+			btn("刷新诊断", "health-check-refresh", { size = "sm", icon = "refresh" }),
+			ui.el("div", { class = "tb-grow" }),
+			btn("关闭", "dlg-close"),
+		})
+		return ui.col({
+			ui.node("overlay", {
+				key = "dlg",
+				head = "团队健康检查（只读）",
+				icon = "shield",
+				size = "md",
+				modal = true,
+				["end"] = "layer.dlg.end",
+				foot = "layer.dlg.foot",
+			}, {
+				ui.node("scroll", { key = "form", class = "tb-health-modal-scroll" }, body),
+				foot,
+				btn("", "dlg-close", { key = "end", variant = "ghost", size = "sm", icon = "x", title = "关闭" }),
+			}),
+		})
+	elseif d.kind == "dispatch-check" then
+		local is_rework = d.mode == "rework"
+		local body: { any } = {}
+		if is_rework then
+			if d.err then table.insert(body, ui.el("div", { class = "tb-err", text = d.err })) end
+			table.insert(
+				body,
+				ui.el("div", {
+					class = "tb-note tb-wrap",
+					text = "返修目标：" .. tostring(d.impl_bot or "?") .. " · 关联阻塞任务：" .. tostring(
+						d.source_job_id or "?"
+					) .. " #" .. tostring(d.source_index or "?") .. (if d.source_version
+							and d.source_version ~= ""
+						then " · 原阻塞版本 " .. d.source_version
+						else ""),
+				})
+			)
+			table.insert(
+				body,
+				ui.el("div", { key = "dcvf", class = "tb-field" }, {
+					ui.el("span", { class = "tb-label", text = "新产物版本（必填，须区别于原版本）" }),
+					ui.node("input", {
+						key = DCHECK_VER_FIELD,
+						text = d.version.text,
+						cursor = tf.utf16(d.version),
+						placeholder = "例如 v2 或新 commit SHA",
+					}),
+				})
+			)
+			local r_opts = d.rework_routes or {}
+			if #r_opts > 0 then
+				table.insert(
+					body,
+					ui.el("span", {
+						class = "tb-label",
+						text = "一次性返修路线（不修改全局默认）",
+					})
+				)
+				local r_chips: { any } = {}
+				for _, opt in r_opts do
+					local sel = (d.route_profile == opt.profile_id) or (d.route_profile == nil and opt.active)
+					local tag = opt.profile_name
+						.. (if opt.active then " (当前)" else "")
+						.. (if opt.config_no_auto_fallback then " · 关自动回退" else "")
+					table.insert(
+						r_chips,
+						ui.el("button", {
+							key = "rwroute:" .. opt.profile_id,
+							class = "tb-tpl-chip" .. (if sel then " on" else ""),
+							title = tostring(opt.route.agent)
+								.. " · "
+								.. tostring(opt.route.model or "未配置")
+								.. (
+									if opt.route.auto_fallback_enabled
+										then " · 自动回退开"
+										else " · 自动回退关"
+								),
+							actions = { click = "dcheck-route=" .. opt.profile_id },
+						}, { ui.el("span", { text = tag }) })
+					)
+				end
+				table.insert(body, ui.el("div", { class = "tb-mem-tabs" }, r_chips))
+				if d.rework_route then
+					local rr = d.rework_route
+					local rr_note = "当前返修路线："
+						.. tostring(d.effective_profile_id or "默认")
+						.. " · "
+						.. tostring(rr.agent)
+						.. " / "
+						.. tostring(rr.model or "未配置")
+					if rr.auto_fallback_enabled then
+						rr_note ..= " · 自动回退：开" .. (if rr.fallback_model
+							then "（" .. rr.fallback_model .. "）"
+							else "") .. "。提示：宿主未提供完整有序切换链时，后续独立复审会标为待核实，不报通过。"
+					else
+						rr_note ..= " · 自动回退：关（仅配置关闭；仍待可信运行时提供完整模型链，未接入前复审将标为待核实）"
+					end
+					table.insert(
+						body,
+						ui.el("div", {
+							class = if rr.auto_fallback_enabled then "tb-note tb-wrap warn" else "tb-note tb-wrap",
+							text = rr_note,
+						})
+					)
+				end
+			end
+		else
+			table.insert(
+				body,
+				ui.el("div", {
+					class = "tb-note tb-wrap",
+					text = "送审关联："
+						.. tostring(d.impl_job_id or "?")
+						.. " #"
+						.. tostring(d.impl_index or "?")
+						.. " · 路线不改全局默认，不自动跨账号",
+				})
+			)
+			table.insert(
+				body,
+				ui.el("div", { key = "dcvf", class = "tb-field" }, {
+					ui.el("span", { class = "tb-label", text = "变更版本（必填）" }),
+					ui.node("input", {
+						key = DCHECK_VER_FIELD,
+						text = d.version.text,
+						cursor = tf.utf16(d.version),
+						placeholder = "例如 commit SHA 或 v1",
+					}),
+				})
+			)
+			local rev_chips: { any } = {}
+			for _, m in (s.bots or {}) do
+				table.insert(
+					rev_chips,
+					ui.el("button", {
+						key = "dcr:" .. m.name,
+						class = "tb-tpl-chip" .. (if d.review_bot == m.name then " on" else ""),
+						actions = { click = "dcheck-rev=" .. m.name },
+					}, { ui.el("span", { text = m.name }) })
+				)
+			end
+			table.insert(body, ui.el("span", { class = "tb-label", text = "审查 Bot" }))
+			table.insert(body, ui.el("div", { class = "tb-mem-tabs" }, rev_chips))
+			table.insert(
+				body,
+				ui.el("div", { class = "tb-health-opt-row" }, {
+					btn(
+						(if d.require_hard_readonly then "☑ " else "☐ ") .. "工具只读（非沙箱）",
+						"dcheck-hard-ro",
+						{
+							size = "sm",
+							variant = if d.require_hard_readonly then "on" else "ghost",
+							title = "要求强制工具只读（非系统沙箱）",
+						}
+					),
+				})
+			)
+			for _, node in render_preflight_summary(d) do
+				table.insert(body, node)
+			end
+		end
+		table.insert(
+			body,
+			ui.el("div", { key = "dcpf", class = "tb-field" }, {
+				ui.el("span", {
+					class = "tb-label",
+					text = if is_rework then "返修指令（必填）" else "复审指令（必填）",
+				}),
+				ui.node("editor", {
+					key = DCHECK_PROMPT_FIELD,
+					text = d.prompt.text,
+					cursor = tf.utf16(d.prompt),
+					maxLines = 5,
+					placeholder = if is_rework
+						then "说明需修复的阻塞项、范围与验证要求…"
+						else "说明本次复审重点、版本与检查范围…",
+				}),
+			})
+		)
+		local can_submit = is_rework or (d.preflight ~= nil and d.preflight.allowed == true)
+		local foot_kids: { any } = {
+			btn("取消", "dlg-close"),
+			ui.el("div", { class = "tb-grow" }),
+		}
+		if not is_rework then
+			table.insert(
+				foot_kids,
+				btn("重检", "dcheck-recheck", { size = "sm", icon = "refresh", title = "重新检查派单条件" })
+			)
+		end
+		table.insert(
+			foot_kids,
+			btn(if is_rework then "派返修" else "派发复审", "dcheck-submit", {
+				variant = "primary",
+				icon = "send",
+				disabled = not can_submit,
+				title = if is_rework then "确认派返修" else "确认并派发复审",
+			})
+		)
+		local foot = ui.el("div", { key = "foot", class = "tb-foot wrap" }, foot_kids)
+		return ui.col({
+			ui.node("overlay", {
+				key = "dlg",
+				head = if is_rework then "确认派发返修" else "独立复审预检",
+				icon = "shield",
+				size = "md",
+				modal = true,
+				["end"] = "layer.dlg.end",
+				foot = "layer.dlg.foot",
+			}, {
+				ui.node("scroll", { key = "form", class = "tb-health-modal-scroll" }, body),
+				foot,
+				btn("", "dlg-close", { key = "end", variant = "ghost", size = "sm", icon = "x", title = "关闭" }),
+			}),
+		})
 	elseif d.kind == "profile-manage" then
 		local plist = s.profiles or {}
 		local sel_def: bots.ProfileSummary? = nil
@@ -4232,7 +5059,7 @@ local panel: BlockDef<any> = {
 		refresh_window(s, nil)
 		reload_bots(s)
 		feishu.refresh(s)
-		if s.page == "tasks" then tasks.refresh(s) end
+		refresh_health_cache(s, true)
 		local function tick()
 			tern.timer(2500, function()
 				if not s.alive or not pane_alive(s.cx.pane) then
@@ -4245,6 +5072,10 @@ local panel: BlockDef<any> = {
 					local changed = refresh_window(s, nil)
 					if s.page == "tasks" and not s.tasks.retry_target and not s.tasks.settings then
 						changed = tasks.refresh(s) or changed
+						s.health_summary = task_view.board_summary(s, s.health_diag)
+					elseif tern.now() >= (s.health_due or 0) then
+						refresh_health_cache(s, true)
+						changed = true
 					end
 					if tern.now() >= s.bots_due then changed = reload_bots(s, true) or changed end
 					local has_timed = false
@@ -4299,6 +5130,7 @@ local panel: BlockDef<any> = {
 				})
 			end
 			table.insert(more, { id = "stop-all", label = "中断本项目运行中的 Bot", icon = "stop" })
+			table.insert(more, { id = "health-check-open=profiles", label = "预设健康检查…", icon = "shield" })
 			table.insert(more, { id = "clear-exited", label = "清理已退出会话", icon = "trash" })
 		end
 		if s.dispatch_result then
@@ -4338,6 +5170,7 @@ local panel: BlockDef<any> = {
 				{ id = "profile-save-open", label = "将当前配置存为新预设…", icon = "plus" }
 			)
 			table.insert(pmenu, { id = "profile-manage-open", label = "管理预设…", icon = "sliders" })
+			table.insert(pmenu, { id = "health-check-open=profiles", label = "健康检查…", icon = "shield" })
 			local profile_text = if s.profile_error then "预设异常" elseif active_p then active_p.name else "Bots"
 			local profile_title = if s.profile_error
 				then "profiles.json 异常：" .. s.profile_error
@@ -4409,6 +5242,11 @@ local panel: BlockDef<any> = {
 							"管理预设…",
 							"profile-manage-open",
 							{ size = "sm", variant = "ghost", icon = "sliders" }
+						),
+						btn(
+							"健康检查…",
+							"health-check-open=profiles",
+							{ size = "sm", variant = "ghost", icon = "shield" }
 						),
 					})
 				)
@@ -4783,7 +5621,12 @@ local panel: BlockDef<any> = {
 			end
 		end
 
-		local main_kids: { any } = { tabs, header }
+		local main_kids: { any } = { tabs }
+		if not cloud then
+			local hstrip = render_health_strip(s)
+			if hstrip then table.insert(main_kids, hstrip) end
+		end
+		table.insert(main_kids, header)
 		if profile_dropdown then table.insert(main_kids, profile_dropdown) end
 		if search_box then table.insert(main_kids, search_box) end
 		if fail_banner then table.insert(main_kids, fail_banner) end
@@ -4916,6 +5759,10 @@ local panel: BlockDef<any> = {
 				target = "layer.dlg.form.pnf.profilename"
 			elseif req == PROFILE_NOTE_FIELD then
 				target = "layer.dlg.form.pnf.profilenote"
+			elseif req == DCHECK_PROMPT_FIELD then
+				target = "layer.dlg.form.dcpf.dcheckprompt"
+			elseif req == DCHECK_VER_FIELD then
+				target = "layer.dlg.form.dcvf.dcheckver"
 			elseif req == HISTORY_QUERY_FIELD then
 				target = "layer.dlg.hfind.histquery"
 			elseif req == "feishu-find" then
@@ -4941,7 +5788,6 @@ local panel: BlockDef<any> = {
 			if k.name == "escape" then finish_confirmation(s, false) end
 			return true
 		end
-		if s.page == "tasks" then return tasks.key(s, k) end
 		local d = s.dialog
 		if d then
 			if k.name == "escape" then
@@ -4985,7 +5831,18 @@ local panel: BlockDef<any> = {
 					return tf.key(d.note, k, false)
 				end
 				return true
-			elseif d.kind == "profile-manage" then
+			elseif d.kind == "profile-manage" or d.kind == "health-check" then
+				return true
+			elseif d.kind == "dispatch-check" then
+				if s.focus == DCHECK_PROMPT_FIELD then
+					if k.name == "enter" then return tf.insert(d.prompt, "\n") end
+					return tf.key(d.prompt, k, true)
+				elseif s.focus == DCHECK_VER_FIELD then
+					local before = d.version.text
+					local handled = tf.key(d.version, k, false)
+					if d.version.text ~= before then evaluate_dispatch_check(d) end
+					return handled
+				end
 				return true
 			elseif d.kind == "launch" then
 				if s.focus ~= LAUNCH_FIELD then return true end
@@ -5100,6 +5957,7 @@ local panel: BlockDef<any> = {
 			return true
 		end
 
+		if s.page == "tasks" then return tasks.key(s, k) end
 		local cloud = s.page == "feishu"
 		local source = if cloud then s.feishu else s
 		local q = member_query(s)
@@ -5249,6 +6107,40 @@ local panel: BlockDef<any> = {
 		end
 		if s.page == "tasks" and not s.confirm then
 			if ev.window then refresh_window(s, ev.window) end
+			local raw_act = if type(ev) == "table" and type(ev.act) == "string" then ev.act else nil
+			if raw_act == "task-rereview-open" then
+				local row = task_view.selected(s)
+				if row then
+					open_dispatch_check_dialog(s, {
+						mode = "review",
+						impl_job_id = row.job_id,
+						impl_index = row.index,
+						impl_bot = row.bot,
+						impl_model = row.actual_model or row.model,
+						impl_model_source = if row.actual_model then "actual" else "configured",
+						impl_model_chain = row.model_chain,
+						version = row.version,
+						cwd = row.cwd,
+					})
+					cx:render()
+					return
+				end
+			elseif raw_act == "task-rework-open" then
+				local row = task_view.selected(s)
+				if row then
+					local target_bot = (row.delivery_receipt and row.delivery_receipt.next_owner) or row.bot
+					open_dispatch_check_dialog(s, {
+						mode = "rework",
+						source_job_id = row.job_id,
+						source_index = row.index,
+						source_version = row.version,
+						impl_bot = target_bot,
+						cwd = row.cwd,
+					})
+					cx:render()
+					return
+				end
+			end
 			local window = s.window
 			if
 				tasks.event(
@@ -5298,6 +6190,10 @@ local panel: BlockDef<any> = {
 				s.focus = PROFILE_NAME_FIELD
 			elseif is_field(ev.id, PROFILE_NOTE_FIELD) then
 				s.focus = PROFILE_NOTE_FIELD
+			elseif is_field(ev.id, DCHECK_PROMPT_FIELD) then
+				s.focus = DCHECK_PROMPT_FIELD
+			elseif is_field(ev.id, DCHECK_VER_FIELD) then
+				s.focus = DCHECK_VER_FIELD
 			elseif s.dialog and s.dialog.kind == "history" and is_field(ev.id, HISTORY_QUERY_FIELD) then
 				s.focus = HISTORY_QUERY_FIELD
 			elseif s.dialog and s.dialog.kind == "feishu-add" and is_field(ev.id, "feishu-find") then
@@ -5360,6 +6256,11 @@ local panel: BlockDef<any> = {
 				multiline = true
 			elseif s.dialog and s.dialog.kind == "profile-save" and is_field(ev.id, PROFILE_NOTE_FIELD) then
 				target_field = s.dialog.note
+			elseif s.dialog and s.dialog.kind == "dispatch-check" and is_field(ev.id, DCHECK_PROMPT_FIELD) then
+				target_field = s.dialog.prompt
+				multiline = true
+			elseif s.dialog and s.dialog.kind == "dispatch-check" and is_field(ev.id, DCHECK_VER_FIELD) then
+				target_field = s.dialog.version
 			elseif
 				s.dialog
 				and (
@@ -5607,6 +6508,134 @@ local panel: BlockDef<any> = {
 		elseif act == "profile-manage-open" then
 			s.profile_menu_open = false
 			open_profile_manage_dialog(s, nil)
+		elseif act == "health-strip-toggle" then
+			s.health_expanded = not (s.health_expanded == true)
+		elseif act == "health-check-open" then
+			s.profile_menu_open = false
+			open_health_check_dialog(s, val, nil)
+		elseif act == "health-check-tab" and val and s.dialog and s.dialog.kind == "health-check" then
+			s.dialog.tab = val
+			if val == "dispatch" then evaluate_dispatch_check(s.dialog) end
+		elseif act == "health-check-prof" and val and s.dialog and s.dialog.kind == "health-check" then
+			s.dialog.selected_profile = val
+		elseif act == "health-check-refresh" and s.dialog and s.dialog.kind == "health-check" then
+			refresh_health_cache(s, true)
+			evaluate_dispatch_check(s.dialog)
+		elseif act == "health-goto-task" and val then
+			local job_id, index = string.match(val, "^(.+):(%d+)$")
+			if job_id and index then
+				close_dialog(s)
+				s.health_expanded = false
+				s.page = "tasks"
+				if not s.tasks or not s.tasks.filters then task_view.init(s) end
+				tasks.refresh(s)
+				local target_key = job_id .. ":" .. index
+				local target_row = s.tasks.by_key[target_key]
+				if target_row and not task_view.matches(s.tasks, target_row) then
+					s.tasks.filters = {
+						project = "all",
+						dispatcher = "all",
+						bot = "all",
+						time = "all",
+						state = "all",
+						archive = "all",
+					}
+				end
+				s.tasks.selected = target_key
+				s.tasks.page = 1
+			end
+		elseif act == "dcheck-impl" and val and s.dialog then
+			s.dialog.impl_bot = val
+			s.dialog.impl_model = nil
+			evaluate_dispatch_check(s.dialog)
+		elseif act == "dcheck-rev" and val and s.dialog then
+			s.dialog.review_bot = val
+			evaluate_dispatch_check(s.dialog)
+		elseif act == "dcheck-route" and val and s.dialog then
+			s.dialog.route_profile = val
+			evaluate_dispatch_check(s.dialog)
+		elseif act == "dcheck-hard-ro" and s.dialog then
+			s.dialog.require_hard_readonly = not (s.dialog.require_hard_readonly == true)
+			evaluate_dispatch_check(s.dialog)
+		elseif act == "dcheck-recheck" and s.dialog then
+			evaluate_dispatch_check(s.dialog)
+		elseif act == "dcheck-submit" and s.dialog and s.dialog.kind == "dispatch-check" then
+			local d = s.dialog
+			local prompt_text = string.match(d.prompt.text, "^%s*(.-)%s*$") or ""
+			if prompt_text == "" then
+				d.err = "请填写本次指令"
+			elseif d.mode == "rework" then
+				local new_ver = string.match(d.version.text, "^%s*(.-)%s*$") or ""
+				if new_ver == "" then
+					d.err = "请填写新产物版本号（不可沿用原阻塞版本）"
+				elseif d.source_version and d.source_version ~= "" and new_ver == d.source_version then
+					d.err = "新产物版本（" .. new_ver .. "）须区别于原阻塞版本"
+				else
+					local payload = {
+						op = "dispatch_rework",
+						source_job_id = d.source_job_id,
+						source_index = d.source_index,
+						source_version = d.source_version,
+						bot = d.impl_bot,
+						cwd = d.cwd,
+						version = new_ver,
+						route_profile = d.route_profile,
+						prompt = prompt_text,
+					}
+					local rr_line = "\n路线："
+						.. tostring(d.effective_profile_id or "默认")
+						.. "（不修改全局默认）"
+					if d.rework_route and d.rework_route.auto_fallback_enabled then
+						rr_line ..= "\n注意：该路线启用自动回退，宿主无完整切换链时复审将标为待核实。"
+					end
+					confirm_action(
+						s,
+						"确认派发返修任务？",
+						"目标："
+							.. tostring(d.impl_bot)
+							.. " · 原版 "
+							.. tostring(d.source_version or "未记录")
+							.. " → 新版 "
+							.. new_ver
+							.. rr_line,
+						"确认派发",
+						function()
+							close_dialog(s)
+							dispatch_window(s, payload, ev.window)
+						end
+					)
+				end
+			else
+				evaluate_dispatch_check(d)
+				if d.preflight and d.preflight.allowed then
+					local payload = {
+						op = "dispatch_review",
+						impl_job_id = d.impl_job_id,
+						impl_index = d.impl_index,
+						bot = d.review_bot,
+						cwd = d.cwd,
+						version = if d.version.text ~= "" then d.version.text else nil,
+						require_hard_readonly = d.require_hard_readonly == true,
+						route_profile = d.route_profile,
+						prompt = prompt_text,
+					}
+					confirm_action(
+						s,
+						"确认并按此一次性路线派发复审？",
+						tostring(d.impl_bot)
+							.. " → "
+							.. tostring(d.review_bot)
+							.. "\n路线："
+							.. tostring(d.effective_profile_id or "默认")
+							.. "（不修改全局默认）",
+						"确认派发",
+						function()
+							close_dialog(s)
+							dispatch_window(s, payload, ev.window)
+						end
+					)
+				end
+			end
 		elseif act == "profile-manage-sel" and val and s.dialog and s.dialog.kind == "profile-manage" then
 			s.dialog.selected = val
 			s.dialog.rows = bots.resolve_profile_matrix(val)

@@ -362,6 +362,1053 @@ cp "$2" "${2%/*}/result.json"
         self.expect(self.cli("dispatch", value=dict(data, timeout=3)), 1)
         self.assertEqual(len(self.tern_log.read_text().splitlines()), 3)
 
+    def test_delivery_receipts_authority_stale_duplicate_and_model_check(self):
+        # CLI self-attested delivery subcommand is removed (must exit 2 usage).
+        rc_removed = subprocess.run([str(CLI), "delivery"], input="{}", text=True,
+                                    capture_output=True, env=self.env, timeout=10)
+        self.assertEqual(rc_removed.returncode, 2)
+
+        # Create impl task (succeeded with actual model) and linked review task (v2).
+        impl = self.job("impl-v2", 1)
+        impl["tasks"][0].update(
+            bot="impl-bot", task_type="implement", version="v2",
+            output_file=str(self.directory / "impl-v2-1-impl-bot.md"),
+            model="envision/gpt-6.2-sol",
+        )
+        impl = self.expect(self.helper("create", impl))
+        self.expect(self.change("launch", impl, pane=10))
+        self.expect(self.change("update", impl, pane=10, state="succeeded",
+                                actual_model="envision/gpt-6.2-sol",
+                                model_chain=["envision/gpt-6.2-sol"],
+                                model_evidence_source="runner_chain",
+                                model_evidence_complete=True, reply="已实现"))
+
+        # Review targeting missing version or wrong cwd must fail at create time!
+        bad_rev = self.job("bad-rev", 1)
+        bad_rev["tasks"][0].update(
+            bot="rev-bot", task_type="review", version="v99",
+            output_file=str(self.directory / "bad-rev-1-rev-bot.md"),
+            review_of={"job_id": "impl-v2", "index": 1, "version": "v99"},
+        )
+        self.expect(self.helper("create", bad_rev), 1)
+
+        rev = self.job("rev-v2", 1)
+        rev["tasks"][0].update(
+            bot="rev-bot", task_type="review", version="v2",
+            output_file=str(self.directory / "rev-v2-1-rev-bot.md"),
+            read_only_intent=True, read_only_enforcement="tool_restricted",
+            requires_runtime_test=True,
+            model="envision/glm-5.3",
+            review_of={"job_id": "impl-v2", "index": 1, "version": "v2"},
+        )
+        rev = self.expect(self.helper("create", rev))
+        self.expect(self.change("launch", rev, pane=11))
+        self.expect(self.change("update", rev, pane=11, state="succeeded",
+                                actual_model="envision/glm-5.3",
+                                model_chain=["envision/glm-5.3"],
+                                model_evidence_source="runner_chain",
+                                model_evidence_complete=True,
+                                reply="发现两项中风险"))
+
+        # Unauthenticated call (no token, no host_user_confirm) rejected.
+        self.expect(self.helper("delivery", {
+            "job_id": "rev-v2", "index": 1,
+            "delivery": {"status": "passed", "check_type": "manual_accept", "version": "v2"}
+        }), 1)
+
+        # Old confirm_user flag alone is rejected (only host_user_confirm=True accepted).
+        self.expect(self.helper("delivery", {
+            "job_id": "rev-v2", "index": 1, "confirm_user": True,
+            "delivery": {"status": "passed", "check_type": "manual_accept", "version": "v2"}
+        }), 1)
+
+        # Implementer task token cannot self-approve even if caller lies about source.role="review"!
+        self.expect(self.helper("delivery", {
+            "job_id": "impl-v2", "index": 1, "token": impl["token"],
+            "delivery": {
+                "status": "passed", "check_type": "static_review", "version": "v2",
+                "source": {"kind": "bot", "name": "fake-reviewer", "role": "review"},
+            }
+        }), 1)
+
+        # Host records 2 medium blockers -> succeeded + review_blocked (rev 0 -> 1).
+        # Note: caller claims fake role="implement", host strictly derives role="review" from task_type!
+        res_blk = self.expect(self.helper("delivery", {
+            "job_id": "rev-v2", "index": 1, "token": rev["token"], "expected_revision": 0,
+            "delivery": {
+                "status": "review_blocked", "check_type": "static_review", "version": "v2",
+                "receipt_id": "rcpt-blk-1",
+                "source": {"kind": "bot", "name": "spoofed", "role": "implement"},
+                "blockers": [
+                    {"id": "b1", "severity": "medium", "summary": "中风险1", "status": "open"},
+                    {"id": "b2", "severity": "medium", "summary": "中风险2", "status": "open"},
+                ],
+                "next_owner": "impl-bot",
+            }
+        }))
+        self.assertEqual(res_blk["outcome"], "updated")
+        self.assertEqual(res_blk["delivery_rev"], 1)
+        t_view = res_blk["job"]["tasks"][0]
+        self.assertEqual(t_view["state"], "succeeded")
+        self.assertEqual(t_view["execution_label"], "执行已返回")
+        self.assertEqual(t_view["delivery_status"], "review_blocked")
+        self.assertEqual(t_view["delivery"]["source"]["name"], "rev-bot")
+        self.assertEqual(t_view["delivery"]["source"]["role"], "review")
+        self.assertNotIn("token", res_blk["job"])
+
+        # Omitting open blockers does NOT clear them (lock-protected blocker merge)!
+        res_omit = self.expect(self.helper("delivery", {
+            "job_id": "rev-v2", "index": 1, "token": rev["token"], "expected_revision": 1,
+            "delivery": {
+                "status": "passed", "check_type": "static_review", "version": "v2",
+                "receipt_id": "rcpt-omit",
+                "blockers": [],
+            }
+        }))
+        self.assertEqual(res_omit["delivery_status"], "review_blocked")
+        self.assertEqual(len([b for b in res_omit["job"]["tasks"][0]["delivery"]["blockers"] if b["status"] == "open"]), 2)
+        self.assertEqual(res_omit["delivery_rev"], 2)
+
+        # Duplicate receipt_id is idempotent.
+        res_dup = self.expect(self.helper("delivery", {
+            "job_id": "rev-v2", "index": 1, "token": rev["token"], "expected_revision": 2,
+            "delivery": {
+                "status": "passed", "check_type": "static_review", "version": "v2",
+                "receipt_id": "rcpt-blk-1",
+            }
+        }))
+        self.assertEqual(res_dup["outcome"], "duplicate")
+        self.assertEqual(res_dup["delivery_rev"], 2)
+
+        # Stale expected_revision is rejected into history (CAS).
+        res_cas = self.expect(self.helper("delivery", {
+            "job_id": "rev-v2", "index": 1, "token": rev["token"], "expected_revision": 0,
+            "delivery": {
+                "status": "passed", "check_type": "static_review", "version": "v2",
+                "receipt_id": "rcpt-stale-cas",
+            }
+        }))
+        self.assertEqual(res_cas["outcome"], "stale_recorded")
+        self.assertEqual(res_cas["reason"], "revision_conflict")
+
+        # Missing version on versioned task is archived, never overwrites.
+        res_nover = self.expect(self.helper("delivery", {
+            "job_id": "rev-v2", "index": 1, "token": rev["token"], "expected_revision": 2,
+            "delivery": {
+                "status": "passed", "check_type": "static_review",
+                "receipt_id": "rcpt-no-ver",
+            }
+        }))
+        self.assertEqual(res_nover["outcome"], "stale_recorded")
+        self.assertEqual(res_nover["reason"], "version_missing")
+
+        # Explicit resolution of both blockers with requires_runtime_test omitted in receipt
+        # still honors task-level requires_runtime_test=True -> pending_verification!
+        res_rt = self.expect(self.helper("delivery", {
+            "job_id": "rev-v2", "index": 1, "token": rev["token"], "expected_revision": 2,
+            "delivery": {
+                "status": "passed", "check_type": "static_review", "version": "v2",
+                "receipt_id": "rcpt-static-ok",
+                "blockers": [
+                    {"id": "b1", "severity": "medium", "summary": "中风险1", "status": "resolved"},
+                    {"id": "b2", "severity": "medium", "summary": "中风险2", "status": "resolved"},
+                ],
+                "runtime_test_done": False,
+            }
+        }))
+        self.assertEqual(res_rt["outcome"], "updated")
+        self.assertEqual(res_rt["delivery_status"], "pending_verification")
+        self.assertEqual(res_rt["job"]["tasks"][0]["delivery"]["model_check"]["status"], "ok")
+
+        # Mid-run A -> B -> A fallback collision caught even when ending model looks distinct!
+        clash = self.job("rev-clash", 1)
+        clash["tasks"][0].update(
+            bot="rev-bot", task_type="review", version="v2",
+            output_file=str(self.directory / "rev-clash-1-rev-bot.md"),
+            read_only_intent=True,
+            review_of={"job_id": "impl-v2", "index": 1, "version": "v2"},
+        )
+        clash = self.expect(self.helper("create", clash))
+        self.expect(self.change("launch", clash, pane=12))
+        self.expect(self.change("update", clash, pane=12, state="succeeded",
+                                actual_model="envision/glm-5.3",
+                                fallback_used=True,
+                                model_chain=["envision/glm-5.3", "envision_xbpm/gpt-6.2-sol", "envision/glm-5.3"],
+                                model_evidence_source="runner_chain",
+                                model_evidence_complete=True,
+                                reply="通过"))
+        res_clash = self.expect(self.helper("delivery", {
+            "job_id": "rev-clash", "index": 1, "token": clash["token"], "expected_revision": 0,
+            "delivery": {"status": "passed", "check_type": "static_review", "version": "v2"}
+        }))
+        self.assertEqual(res_clash["delivery_status"], "review_blocked")
+        self.assertEqual(res_clash["job"]["tasks"][0]["delivery"]["model_check"]["status"], "blocked")
+
+        # Human confirmation without an unforgeable host capability MUST fail closed (exit 1).
+        unver = self.job("rev-unver", 1)
+        unver["tasks"][0].update(
+            bot="rev-bot", task_type="review", version="v2",
+            output_file=str(self.directory / "rev-unver-1-rev-bot.md"),
+            read_only_intent=True,
+            review_of={"job_id": "impl-v2", "index": 1, "version": "v2"},
+        )
+        unver = self.expect(self.helper("create", unver))
+        self.expect(self.change("launch", unver, pane=13))
+        self.expect(self.change("update", unver, pane=13, state="succeeded",
+                                actual_model="envision/glm-5.3",
+                                auto_fallback_enabled=True,
+                                model_evidence_complete=False,
+                                reply="通过"))
+        for bad_payload in [
+            {"job_id": "rev-unver", "index": 1, "host_user_confirm": True, "expected_revision": 0,
+             "delivery": {"status": "passed", "check_type": "manual_accept", "version": "v2"}},
+            {"job_id": "rev-unver", "index": 1, "token": unver["token"], "expected_revision": 0,
+             "delivery": {"status": "passed", "check_type": "static_review", "version": "v2",
+                          "source": {"kind": "user", "name": "owner", "role": "user"}}},
+            {"job_id": "rev-unver", "index": 1, "token": unver["token"], "expected_revision": 0,
+             "delivery": {"status": "passed", "check_type": "manual_accept", "version": "v2"}},
+        ]:
+            err = self.expect(self.helper("delivery", bad_payload), 1)
+            self.assertIn("人工确认", err["error"])
+
+        # Spoofing check_type="runtime_test" and runtime_test_done=True on a review task still lands pending_verification.
+        spoof_rev = self.job("rev-spoof-rt", 1)
+        spoof_rev["tasks"][0].update(
+            bot="rev-bot", task_type="review", version="v2",
+            output_file=str(self.directory / "rev-spoof-rt-1-rev-bot.md"),
+            read_only_intent=True,
+            review_of={"job_id": "impl-v2", "index": 1, "version": "v2"},
+        )
+        spoof_rev = self.expect(self.helper("create", spoof_rev))
+        self.expect(self.change("launch", spoof_rev, pane=131))
+        self.expect(self.change("update", spoof_rev, pane=131, state="succeeded",
+                                actual_model="envision/glm-5.3", model_chain=["envision/glm-5.3"],
+                                model_evidence_source="runner_chain", model_evidence_complete=True, reply="通过"))
+        spoof_res = self.expect(self.helper("delivery", {
+            "job_id": "rev-spoof-rt", "index": 1, "token": spoof_rev["token"], "expected_revision": 0,
+            "delivery": {"status": "passed", "check_type": "runtime_test", "runtime_test_done": True, "version": "v2"}
+        }))
+        self.assertEqual(spoof_res["delivery_status"], "pending_verification")
+        self.assertEqual(spoof_res["job"]["tasks"][0]["delivery"]["check_type"], "static_review")
+        self.assertFalse(spoof_res["job"]["tasks"][0]["delivery"]["runtime_test_done"])
+
+        # Precedence regression: observed model collision or open blocker overrides pending_verification/unverified!
+        res_prec_col = self.expect(self.helper("delivery", {
+            "job_id": "rev-clash", "index": 1, "token": clash["token"], "expected_revision": 1,
+            "delivery": {
+                "status": "pending_verification", "check_type": "static_review", "version": "v2",
+                "receipt_id": "rcpt-clash-pending",
+                "model_check": {"status": "ok"},
+            }
+        }))
+        self.assertEqual(res_prec_col["delivery_status"], "review_blocked")
+        self.assertEqual(res_prec_col["job"]["tasks"][0]["delivery"]["model_check"]["code"], "REVIEW_RUNTIME_MODEL_CONFLICT")
+
+        # Spoofed caller model_check={"status":"ok"} on untrusted source MUST be stripped and stay unverified!
+        spoof_mc = self.job("rev-spoof-mc", 1)
+        spoof_mc["tasks"][0].update(
+            bot="rev-bot", task_type="review", version="v2",
+            output_file=str(self.directory / "rev-spoof-mc-1-rev-bot.md"),
+            read_only_intent=True,
+            review_of={"job_id": "impl-v2", "index": 1, "version": "v2"},
+        )
+        spoof_mc = self.expect(self.helper("create", spoof_mc))
+        self.expect(self.change("launch", spoof_mc, pane=133))
+        self.expect(self.change("update", spoof_mc, pane=133, state="succeeded",
+                                actual_model="envision/glm-5.3", model_chain=["envision/glm-5.3"],
+                                model_evidence_source="pi_branch_observation", model_evidence_complete=True, reply="通过"))
+        spoof_mc_res = self.expect(self.helper("delivery", {
+            "job_id": "rev-spoof-mc", "index": 1, "token": spoof_mc["token"], "expected_revision": 0,
+            "delivery": {"status": "pending_verification", "check_type": "static_review", "version": "v2",
+                         "model_check": {"status": "ok"}}
+        }))
+        self.assertEqual(spoof_mc_res["delivery_status"], "unverified")
+        self.assertEqual(spoof_mc_res["job"]["tasks"][0]["delivery"]["model_check"]["status"], "unverified")
+
+        # Verify task binding rejections at create time: missing verify_of, missing attempt, wrong attempt,
+        # wrong cwd, wrong version, self-verification, blocked/unverified review!
+        for bad_vlabel, v_overrides in [
+            ("missing_verify_of", {"verify_of": None}),
+            ("missing_attempt", {"verify_of": {"job_id": "rev-v2", "index": 1, "version": "v2"}}),
+            ("stale_attempt", {"verify_of": {"job_id": "rev-v2", "index": 1, "version": "v2", "attempt": 1}}),
+            ("wrong_review_cwd", {"cwd": "/other/repo", "verify_of": {"job_id": "rev-v2", "index": 1, "version": "v2", "attempt": 3}}),
+            ("wrong_version", {"version": "v3", "review_of": {"job_id": "impl-v2", "index": 1, "version": "v3"},
+                               "verify_of": {"job_id": "rev-v2", "index": 1, "version": "v3", "attempt": 3}}),
+            ("self_verify", {"bot": "impl-bot", "verify_of": {"job_id": "rev-v2", "index": 1, "version": "v2", "attempt": 3}}),
+            ("blocked_review", {"verify_of": {"job_id": "rev-clash", "index": 1, "version": "v2", "attempt": 2}}),
+            ("unverified_review", {"verify_of": {"job_id": "rev-spoof-mc", "index": 1, "version": "v2", "attempt": 1}}),
+            ("not_a_review", {"verify_of": {"job_id": "impl-v2", "index": 1, "version": "v2", "attempt": 1}}),
+        ]:
+            bv = self.job(f"bad-verify-{bad_vlabel}", 1)
+            bv["tasks"][0].update(
+                bot="qa-bot", task_type="verify", version="v2",
+                output_file=str(self.directory / f"bad-verify-{bad_vlabel}-1-qa-bot.md"),
+                read_only_intent=True,
+                review_of={"job_id": "impl-v2", "index": 1, "version": "v2"},
+                verify_of={"job_id": "rev-v2", "index": 1, "version": "v2", "attempt": 3},
+            )
+            bv["tasks"][0].update(v_overrides)
+            if bv["tasks"][0].get("verify_of") is None:
+                bv["tasks"][0].pop("verify_of", None)
+            self.expect(self.helper("create", bv), 1)
+
+        # Bound verify task missing verifiable evidence or runtime_test_result MUST stay unverified (cannot pass)!
+        # Note: rev-v2 is currently at delivery_rev=3 and superseded by later rev-spoof-rt? No, rev-spoof-rt is newer
+        # and has trusted ok model_check + pending_verification + same impl-v2! So rev-spoof-rt (attempt=1) is current!
+        ver_old_rev = self.job("verify-old-rev", 1)
+        ver_old_rev["tasks"][0].update(
+            bot="qa-bot", task_type="verify", version="v2",
+            output_file=str(self.directory / "verify-old-rev-1-qa-bot.md"),
+            read_only_intent=True,
+            review_of={"job_id": "impl-v2", "index": 1, "version": "v2"},
+            verify_of={"job_id": "rev-v2", "index": 1, "version": "v2", "attempt": 3},
+        )
+        self.expect(self.helper("create", ver_old_rev), 1)
+
+        ver_ok = self.job("verify-v2", 1)
+        ver_ok["tasks"][0].update(
+            bot="qa-bot", task_type="verify", version="v2",
+            output_file=str(self.directory / "verify-v2-1-qa-bot.md"),
+            read_only_intent=True,
+            review_of={"job_id": "impl-v2", "index": 1, "version": "v2"},
+            verify_of={"job_id": "rev-spoof-rt", "index": 1, "version": "v2", "attempt": 1},
+        )
+        ver_ok = self.expect(self.helper("create", ver_ok))
+        self.expect(self.change("launch", ver_ok, pane=132))
+        self.expect(self.change("update", ver_ok, pane=132, state="succeeded",
+                                actual_model="envision/deepseek-v4", model_chain=["envision/deepseek-v4"],
+                                model_evidence_source="runner_chain", model_evidence_complete=True, reply="实测通过"))
+        # Missing verifiable evidence/result -> downgraded to unverified!
+        ver_no_ev = self.expect(self.helper("delivery", {
+            "job_id": "verify-v2", "index": 1, "token": ver_ok["token"], "expected_revision": 0,
+            "delivery": {
+                "status": "passed", "check_type": "runtime_test", "runtime_test_done": True, "version": "v2",
+                "receipt_id": "rcpt-ver-no-ev",
+                "verify_check": {"status": "ok"},
+                "evidence": [{"label": "仅有标签无引用"}],
+            }
+        }))
+        self.assertEqual(ver_no_ev["delivery_status"], "unverified")
+        self.assertEqual(ver_no_ev["job"]["tasks"][0]["delivery"]["verify_check"]["status"], "unverified")
+
+        # Complete verifiable evidence + runtime_test_result="passed" + valid binding -> passed!
+        ver_res = self.expect(self.helper("delivery", {
+            "job_id": "verify-v2", "index": 1, "token": ver_ok["token"], "expected_revision": 1,
+            "delivery": {
+                "status": "passed", "check_type": "runtime_test", "runtime_test_done": True,
+                "runtime_test_result": "passed", "version": "v2",
+                "receipt_id": "rcpt-ver-pass",
+                "evidence": [{"label": "集成实测报告", "ref": "verify-v2#1", "path": "tests/report.json"}],
+            }
+        }))
+        self.assertEqual(ver_res["delivery_status"], "passed")
+        self.assertEqual(ver_res["job"]["tasks"][0]["delivery"]["check_type"], "runtime_test")
+        self.assertTrue(ver_res["job"]["tasks"][0]["delivery"]["runtime_test_done"])
+        self.assertEqual(ver_res["job"]["tasks"][0]["delivery"]["verify_check"]["status"], "ok")
+
+        # Dynamic drift: once linked review advances its delivery_rev (attempt 1 -> 2), verify status drops from passed!
+        self.expect(self.helper("delivery", {
+            "job_id": "rev-spoof-rt", "index": 1, "token": spoof_rev["token"], "expected_revision": 1,
+            "delivery": {
+                "status": "passed", "check_type": "static_review", "version": "v2",
+                "receipt_id": "rcpt-spoof-rt-rev2",
+            }
+        }))
+        ver_stale_now = self.expect(self.cli("status", "verify-v2"))
+        self.assertEqual(ver_stale_now["tasks"][0]["delivery_status"], "review_blocked")
+        self.assertEqual(ver_stale_now["tasks"][0]["delivery"]["verify_check"]["code"], "VERIFY_ATTEMPT_MISMATCH")
+
+        # Rework validation in shared durable entry: reject non-blocked source, non-implement, wrong cwd, same/missing version.
+        for bad_label, overrides in [
+            ("non_blocked_source", {"rework_of": {"job_id": "rev-v2", "index": 1, "version": "v2"}, "version": "v3"}),
+            ("non_implement", {"task_type": "review", "rework_of": {"job_id": "rev-clash", "index": 1, "version": "v2"}, "version": "v3"}),
+            ("wrong_cwd", {"cwd": "/other/repo", "rework_of": {"job_id": "rev-clash", "index": 1, "version": "v2"}, "version": "v3"}),
+            ("same_version", {"rework_of": {"job_id": "rev-clash", "index": 1, "version": "v2"}, "version": "v2"}),
+            ("wrong_src_version", {"rework_of": {"job_id": "rev-clash", "index": 1, "version": "v9"}, "version": "v3"}),
+            ("missing_version", {"rework_of": {"job_id": "rev-clash", "index": 1, "version": "v2"}, "version": None}),
+        ]:
+            bad_rwk = self.job(f"bad-rwk-{bad_label}", 1)
+            bad_rwk["tasks"][0].update(
+                bot="impl-bot", task_type="implement", version="v3",
+                output_file=str(self.directory / f"bad-rwk-{bad_label}-1-impl-bot.md"),
+            )
+            bad_rwk["tasks"][0].update(overrides)
+            if bad_rwk["tasks"][0].get("version") is None:
+                bad_rwk["tasks"][0].pop("version", None)
+            self.expect(self.helper("create", bad_rwk), 1)
+
+        # Valid rework links back to genuinely review_blocked rev-clash with matching cwd & distinct new version v3.
+        rwk = self.job("rework-v2", 1)
+        rwk["tasks"][0].update(
+            bot="impl-bot", task_type="implement", version="v3",
+            output_file=str(self.directory / "rework-v2-1-impl-bot.md"),
+            rework_of={"job_id": "rev-clash", "index": 1, "version": "v2"},
+        )
+        self.expect(self.helper("create", rwk))
+        rwk_view = self.expect(self.cli("status", "rework-v2"))
+        self.assertEqual(rwk_view["tasks"][0]["rework_of"], {"job_id": "rev-clash", "index": 1, "version": "v2"})
+        self.assertNotIn("retry_of", rwk_view)
+
+        # Read-only intent task never reads output_file artifact.
+        outside_md = self.directory / "rev-v2-1-rev-bot.md"
+        outside_md.write_text("should-not-be-read")
+        rev_st = self.expect(self.cli("status", "rev-v2"))
+        self.assertFalse(rev_st["tasks"][0]["artifact_exists"])
+        self.assertNotIn("artifact", rev_st["tasks"][0])
+
+        # Legacy corrupt delivery keeps reply readable, status undetermined.
+        self.path("old-corrupt").write_text(json.dumps({
+            "job_id": "old-corrupt", "done": True,
+            "tasks": [{"bot": "b", "state": "succeeded", "done": True,
+                       "reply": "原回复保留", "delivery": "not-an-object"}]
+        }))
+        st_old = self.expect(self.cli("status", "old-corrupt"))
+        self.assertEqual(st_old["tasks"][0]["reply"], "原回复保留")
+        self.assertEqual(st_old["tasks"][0]["delivery_status"], "undetermined")
+        self.assertIn("delivery_error", st_old["tasks"][0])
+
+        # Independent job_id vs token preserves safe job-<id>#1 ref while redacting real tokens/secrets/traversal.
+        ev_job = self.job("ev-check", 1)
+        ev_job["token"] = "secret-tok-999999"
+        ev_job["job_id"] = "job-public-42"
+        ev_job["tasks"][0].update(
+            bot="rev-bot", task_type="review", version="v1",
+            output_file=str(self.directory / "job-public-42-1-rev-bot.md"),
+            read_only_intent=True,
+        )
+        ev_job = self.expect(self.helper("create", ev_job))
+        self.expect(self.change("launch", ev_job, pane=14))
+        ev_res = self.expect(self.helper("delivery", {
+            "job_id": "job-public-42", "index": 1, "token": "secret-tok-999999", "expected_revision": 0,
+            "delivery": {
+                "status": "review_blocked",
+                "check_type": "static_review",
+                "version": "v1",
+                "evidence": [
+                    {"label": "ok", "ref": "job-public-42#1", "path": "src/main.luau"},
+                    {"label": "tok", "ref": "job-secret-tok-999999#1", "path": "../.env"},
+                    {"label": "url", "ref": "https://example.com/a?token=abc", "path": "/tmp/id_rsa"},
+                    {"label": "cred", "ref": "Bearer abcdefghijklmnop", "path": "certs/app.key"},
+                ],
+            },
+        }))
+        evs = ev_res["job"]["tasks"][0]["delivery"]["evidence"]
+        self.assertEqual(evs[0], {"label": "ok", "ref": "job-public-42#1", "path": "src/main.luau"})
+        self.assertEqual(evs[1]["ref"], "[已脱敏引用]")
+        self.assertEqual(evs[1]["path"], "[已拦截敏感路径]")
+        self.assertEqual(evs[2]["ref"], "[已脱敏引用]")
+        self.assertEqual(evs[2]["path"], "[已拦截敏感路径]")
+        self.assertEqual(evs[3]["ref"], "[已脱敏引用]")
+        self.assertEqual(evs[3]["path"], "[已拦截敏感路径]")
+
+        # Boundary checks: host_snapshot, runner_partial, manual_model_switch, recovered_mid_run, model_evidence_gap
+        # all stay unverified; colliding non-init host_observed_models alongside runner_chain blocks!
+        for jid, extra_fields, expect_reason in [
+            ("rev-host-snap", {"model_evidence_source": "host_snapshot", "model_evidence_complete": True}, "快照"),
+            ("rev-runner-part", {"model_evidence_source": "runner_partial", "model_evidence_complete": False}, "部分"),
+            ("rev-pi-obs", {"model_evidence_source": "pi_branch_observation", "model_evidence_complete": True}, "观测"),
+            ("rev-no-src", {"model_evidence_complete": True}, "runner_chain"),
+            ("rev-gap", {"model_evidence_source": "runner_chain", "model_evidence_complete": True,
+                         "model_evidence_gap": "缺少 user 边界"}, "缺少 user 边界"),
+            ("rev-manual-sw", {"manual_model_switch": True, "model_evidence_source": "host_snapshot",
+                               "model_evidence_complete": True}, "快照"),
+            ("rev-reloaded", {"recovered_mid_run": True, "model_evidence_source": "host_snapshot",
+                              "model_evidence_complete": True}, "快照"),
+        ]:
+            j = self.job(jid, 1)
+            j["tasks"][0].update(
+                bot="rev-bot", task_type="review", version="v2",
+                output_file=str(self.directory / f"{jid}-1-rev-bot.md"),
+                read_only_intent=True,
+                review_of={"job_id": "impl-v2", "index": 1, "version": "v2"},
+            )
+            j = self.expect(self.helper("create", j))
+            self.expect(self.change("launch", j, pane=15))
+            self.expect(self.change("update", j, pane=15, state="succeeded",
+                                    actual_model="envision/glm-5.3", model_chain=["envision/glm-5.3"],
+                                    reply="ok", **extra_fields))
+            res = self.expect(self.helper("delivery", {
+                "job_id": jid, "index": 1, "token": j["token"], "expected_revision": 0,
+                "delivery": {"status": "passed", "check_type": "static_review", "version": "v2"},
+            }))
+            self.assertEqual(res["delivery_status"], "unverified", jid)
+            mc = res["job"]["tasks"][0]["delivery"]["model_check"]
+            self.assertEqual(mc["status"], "unverified")
+            self.assertTrue(any(expect_reason in r for r in mc["reasons"]), mc["reasons"])
+
+        # runner_chain does NOT shadow a colliding non-init host_observed_models observation!
+        shadow = self.job("rev-shadow-col", 1)
+        shadow["tasks"][0].update(
+            bot="rev-bot", task_type="review", version="v2",
+            output_file=str(self.directory / "rev-shadow-col-1-rev-bot.md"),
+            read_only_intent=True,
+            review_of={"job_id": "impl-v2", "index": 1, "version": "v2"},
+        )
+        shadow = self.expect(self.helper("create", shadow))
+        self.expect(self.change("launch", shadow, pane=16))
+        self.expect(self.change("update", shadow, pane=16, state="succeeded",
+                                actual_model="envision/glm-5.3", model_chain=["envision/glm-5.3"],
+                                model_evidence_source="runner_chain", model_evidence_complete=True,
+                                host_init_model="Adapter Title",
+                                host_observed_models=["Adapter Title", "envision_xbpm/gpt-6.2-sol", "envision/glm-5.3"],
+                                reply="ok"))
+        shadow_res = self.expect(self.helper("delivery", {
+            "job_id": "rev-shadow-col", "index": 1, "token": shadow["token"], "expected_revision": 0,
+            "delivery": {"status": "passed", "check_type": "static_review", "version": "v2"},
+        }))
+        self.assertEqual(shadow_res["delivery_status"], "review_blocked")
+        self.assertEqual(shadow_res["job"]["tasks"][0]["delivery"]["model_check"]["code"], "REVIEW_RUNTIME_MODEL_CONFLICT")
+
+    def test_superseded_verify_and_same_second_tiebreak(self):
+        ts_tie = 1798700000
+        cwd = "/work/demo"
+
+        def write_raw(jid, created_at, tasks_list, done=True):
+            rec = {
+                "job_id": jid,
+                "token": f"tok-{jid}",
+                "window": "",
+                "dispatcher": "飞哥",
+                "created_at": created_at,
+                "updated_at": created_at,
+                "done": done,
+                "tasks": tasks_list,
+            }
+            self.path(jid).write_text(json.dumps(rec, ensure_ascii=False))
+
+        write_raw("impl-tie", ts_tie - 10, [{
+            "bot": "impl-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "implement", "version": "v1", "updated_at": ts_tie - 10,
+            "model": "envision/gpt-6.2-sol", "actual_model": "envision/gpt-6.2-sol",
+            "model_chain": ["envision/gpt-6.2-sol"],
+            "model_evidence_source": "runner_chain", "model_evidence_complete": True,
+            "delivery_rev": 0,
+        }])
+
+        # Two trusted reviews in the EXACT SAME second:
+        # rev-tie-100 has higher per-task delivery_rev (2) to prove tie-break uses (ts, job_id, index), not delivery_rev.
+        write_raw("rev-tie-100", ts_tie, [{
+            "bot": "rev-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "review", "version": "v1", "updated_at": ts_tie,
+            "read_only_intent": True, "requires_runtime_test": True,
+            "review_of": {"job_id": "impl-tie", "index": 1, "version": "v1"},
+            "model": "envision/glm-5.3", "actual_model": "envision/glm-5.3",
+            "model_chain": ["envision/glm-5.3"],
+            "model_evidence_source": "runner_chain", "model_evidence_complete": True,
+            "delivery_rev": 2,
+            "delivery": {
+                "status": "pending_verification", "check_type": "static_review", "version": "v1",
+                "revision": 2, "requires_runtime_test": True, "runtime_test_done": False,
+                "source": {"kind": "bot", "name": "rev-bot", "role": "review", "job_id": "rev-tie-100", "index": 1},
+                "blockers": [], "evidence": [], "recorded_at": ts_tie, "receipt_id": "rcpt-tie-100-r2",
+            },
+        }])
+        write_raw("rev-tie-200", ts_tie, [{
+            "bot": "rev-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "review", "version": "v1", "updated_at": ts_tie,
+            "read_only_intent": True, "requires_runtime_test": True,
+            "review_of": {"job_id": "impl-tie", "index": 1, "version": "v1"},
+            "model": "envision/glm-5.3", "actual_model": "envision/glm-5.3",
+            "model_chain": ["envision/glm-5.3"],
+            "model_evidence_source": "runner_chain", "model_evidence_complete": True,
+            "delivery_rev": 1,
+            "delivery": {
+                "status": "pending_verification", "check_type": "static_review", "version": "v1",
+                "revision": 1, "requires_runtime_test": True, "runtime_test_done": False,
+                "source": {"kind": "bot", "name": "rev-bot", "role": "review", "job_id": "rev-tie-200", "index": 1},
+                "blockers": [], "evidence": [], "recorded_at": ts_tie, "receipt_id": "rcpt-tie-200-r1",
+            },
+        }])
+        # Untrusted host_snapshot review with LARGER job_id must NOT supersede rev-tie-200!
+        write_raw("rev-tie-900-unv", ts_tie + 5, [{
+            "bot": "rev-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "review", "version": "v1", "updated_at": ts_tie + 5,
+            "read_only_intent": True, "requires_runtime_test": True,
+            "review_of": {"job_id": "impl-tie", "index": 1, "version": "v1"},
+            "model": "envision/glm-5.3", "actual_model": "envision/glm-5.3",
+            "model_chain": ["envision/glm-5.3"],
+            "model_evidence_source": "host_snapshot", "model_evidence_complete": False,
+            "delivery_rev": 1,
+            "delivery": {
+                "status": "pending_verification", "check_type": "static_review", "version": "v1",
+                "revision": 1, "requires_runtime_test": True, "runtime_test_done": False,
+                "source": {"kind": "bot", "name": "rev-bot", "role": "review", "job_id": "rev-tie-900-unv", "index": 1},
+                "blockers": [], "evidence": [], "recorded_at": ts_tie + 5, "receipt_id": "rcpt-tie-900-unv",
+            },
+        }])
+        # Verify linked to the superseded review rev-tie-100 (passed with evidence).
+        write_raw("verify-tie-100", ts_tie, [{
+            "bot": "qa-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "verify", "version": "v1", "updated_at": ts_tie,
+            "read_only_intent": True,
+            "review_of": {"job_id": "impl-tie", "index": 1, "version": "v1"},
+            "verify_of": {"job_id": "rev-tie-100", "index": 1, "version": "v1", "attempt": 2},
+            "model": "envision/deepseek-v4", "actual_model": "envision/deepseek-v4",
+            "model_chain": ["envision/deepseek-v4"],
+            "model_evidence_source": "runner_chain", "model_evidence_complete": True,
+            "delivery_rev": 1,
+            "delivery": {
+                "status": "passed", "check_type": "runtime_test", "version": "v1",
+                "revision": 1, "requires_runtime_test": False, "runtime_test_done": True,
+                "runtime_test_result": "passed",
+                "source": {"kind": "bot", "name": "qa-bot", "role": "verify", "job_id": "verify-tie-100", "index": 1},
+                "blockers": [],
+                "evidence": [{"label": "旧轮次实测", "ref": "verify-tie-100#1", "path": "tests/v1.log"}],
+                "recorded_at": ts_tie, "receipt_id": "rcpt-ver-tie-100",
+            },
+        }])
+        # Verify linked to the winning review rev-tie-200 (passed with evidence).
+        write_raw("verify-tie-200", ts_tie, [{
+            "bot": "qa-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "verify", "version": "v1", "updated_at": ts_tie,
+            "read_only_intent": True,
+            "review_of": {"job_id": "impl-tie", "index": 1, "version": "v1"},
+            "verify_of": {"job_id": "rev-tie-200", "index": 1, "version": "v1", "attempt": 1},
+            "model": "envision/deepseek-v4", "actual_model": "envision/deepseek-v4",
+            "model_chain": ["envision/deepseek-v4"],
+            "model_evidence_source": "runner_chain", "model_evidence_complete": True,
+            "delivery_rev": 1,
+            "delivery": {
+                "status": "passed", "check_type": "runtime_test", "version": "v1",
+                "revision": 1, "requires_runtime_test": False, "runtime_test_done": True,
+                "runtime_test_result": "passed",
+                "source": {"kind": "bot", "name": "qa-bot", "role": "verify", "job_id": "verify-tie-200", "index": 1},
+                "blockers": [],
+                "evidence": [{"label": "新轮次实测", "ref": "verify-tie-200#1", "path": "tests/v1-b.log"}],
+                "recorded_at": ts_tie, "receipt_id": "rcpt-ver-tie-200",
+            },
+        }])
+        # Failed verify linked to superseded rev-tie-100 keeps read-only review_blocked while marked superseded.
+        write_raw("verify-tie-100-fail", ts_tie, [{
+            "bot": "qa-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "verify", "version": "v1", "updated_at": ts_tie,
+            "read_only_intent": True,
+            "review_of": {"job_id": "impl-tie", "index": 1, "version": "v1"},
+            "verify_of": {"job_id": "rev-tie-100", "index": 1, "version": "v1", "attempt": 2},
+            "model": "envision/deepseek-v4", "actual_model": "envision/deepseek-v4",
+            "model_chain": ["envision/deepseek-v4"],
+            "model_evidence_source": "runner_chain", "model_evidence_complete": True,
+            "delivery_rev": 1,
+            "delivery": {
+                "status": "review_blocked", "check_type": "runtime_test", "version": "v1",
+                "revision": 1, "requires_runtime_test": False, "runtime_test_done": True,
+                "runtime_test_result": "failed",
+                "source": {"kind": "bot", "name": "qa-bot", "role": "verify", "job_id": "verify-tie-100-fail", "index": 1},
+                "blockers": [{"id": "vb1", "severity": "medium", "summary": "旧失败记录", "status": "open"}],
+                "evidence": [{"label": "旧失败日志", "ref": "verify-tie-100-fail#1"}],
+                "recorded_at": ts_tie, "receipt_id": "rcpt-ver-tie-100-fail",
+            },
+        }])
+
+        r100 = self.expect(self.cli("status", "rev-tie-100"))["tasks"][0]
+        r200 = self.expect(self.cli("status", "rev-tie-200"))["tasks"][0]
+        v100 = self.expect(self.cli("status", "verify-tie-100"))["tasks"][0]
+        v200 = self.expect(self.cli("status", "verify-tie-200"))["tasks"][0]
+        v100f = self.expect(self.cli("status", "verify-tie-100-fail"))["tasks"][0]
+
+        self.assertTrue(r100.get("superseded"))
+        self.assertEqual(r100.get("superseded_by"), "rev-tie-200:1")
+        self.assertNotIn("superseded", r200)
+
+        self.assertTrue(v100.get("superseded"))
+        self.assertEqual(v100.get("superseded_by"), "rev-tie-200:1")
+        self.assertEqual(v100["delivery_status"], "unverified")
+        self.assertEqual(v100["delivery"]["verify_check"]["code"], "VERIFY_REVIEW_SUPERSEDED")
+        self.assertEqual(v100["delivery"]["evidence"], [{"label": "旧轮次实测", "ref": "verify-tie-100#1", "path": "tests/v1.log"}])
+
+        self.assertNotIn("superseded", v200)
+        self.assertEqual(v200["delivery_status"], "passed")
+
+        self.assertNotIn("superseded", v100f)
+        self.assertEqual(v100f["delivery_status"], "review_blocked")
+        self.assertEqual(v100f["delivery"]["verify_check"]["code"], "VERIFY_SELF_BLOCKED_ACTIVE")
+
+        # Creating a NEW verify targeting superseded rev-tie-100 still fails closed!
+        new_ver_old = self.job("verify-new-on-old", 1)
+        new_ver_old["tasks"][0].update(
+            bot="qa-bot", cwd=cwd, task_type="verify", version="v1",
+            output_file=str(self.directory / "verify-new-on-old-1-qa-bot.md"),
+            read_only_intent=True,
+            review_of={"job_id": "impl-tie", "index": 1, "version": "v1"},
+            verify_of={"job_id": "rev-tie-100", "index": 1, "version": "v1", "attempt": 2},
+        )
+        err = self.expect(self.helper("create", new_ver_old), 1)
+        self.assertIn("已被新版复审", err["error"])
+
+        # Same-job dual reviews in the same second: larger index wins!
+        write_raw("rev-batch-tie", ts_tie + 20, [
+            {
+                "bot": "rev-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+                "task_type": "review", "version": "v1", "updated_at": ts_tie + 20,
+                "read_only_intent": True, "requires_runtime_test": True,
+                "review_of": {"job_id": "impl-tie", "index": 1, "version": "v1"},
+                "model": "envision/glm-5.3", "actual_model": "envision/glm-5.3",
+                "model_chain": ["envision/glm-5.3"],
+                "model_evidence_source": "runner_chain", "model_evidence_complete": True,
+                "delivery_rev": 1,
+                "delivery": {
+                    "status": "pending_verification", "check_type": "static_review", "version": "v1",
+                    "revision": 1, "requires_runtime_test": True, "runtime_test_done": False,
+                    "source": {"kind": "bot", "name": "rev-bot", "role": "review", "job_id": "rev-batch-tie", "index": 1},
+                    "blockers": [], "evidence": [], "recorded_at": ts_tie + 20, "receipt_id": "rcpt-bt-1",
+                },
+            },
+            {
+                "bot": "rev-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+                "task_type": "review", "version": "v1", "updated_at": ts_tie + 20,
+                "read_only_intent": True, "requires_runtime_test": True,
+                "review_of": {"job_id": "impl-tie", "index": 1, "version": "v1"},
+                "model": "envision/glm-5.3", "actual_model": "envision/glm-5.3",
+                "model_chain": ["envision/glm-5.3"],
+                "model_evidence_source": "runner_chain", "model_evidence_complete": True,
+                "delivery_rev": 1,
+                "delivery": {
+                    "status": "pending_verification", "check_type": "static_review", "version": "v1",
+                    "revision": 1, "requires_runtime_test": True, "runtime_test_done": False,
+                    "source": {"kind": "bot", "name": "rev-bot", "role": "review", "job_id": "rev-batch-tie", "index": 2},
+                    "blockers": [], "evidence": [], "recorded_at": ts_tie + 20, "receipt_id": "rcpt-bt-2",
+                },
+            },
+        ])
+        bt = self.expect(self.cli("status", "rev-batch-tie"))["tasks"]
+        self.assertTrue(bt[0].get("superseded"))
+        self.assertEqual(bt[0].get("superseded_by"), "rev-batch-tie:2")
+        self.assertNotIn("superseded", bt[1])
+
+    def test_b1_self_blocked_verify_case1_vs_case2(self):
+        ts = 1798701000
+        cwd = "/work/demo"
+
+        def write_raw(jid, created_at, tasks_list):
+            self.path(jid).write_text(json.dumps({
+                "job_id": jid, "token": f"tok-{jid}", "window": "", "dispatcher": "飞哥",
+                "created_at": created_at, "updated_at": created_at, "done": True, "tasks": tasks_list,
+            }, ensure_ascii=False))
+
+        write_raw("impl-b1", ts - 20, [{
+            "bot": "impl-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "implement", "version": "v1", "updated_at": ts - 20,
+            "model": "envision/gpt-6.2-sol", "actual_model": "envision/gpt-6.2-sol",
+            "model_chain": ["envision/gpt-6.2-sol"],
+            "model_evidence_source": "runner_chain", "model_evidence_complete": True, "delivery_rev": 0,
+        }])
+        write_raw("rev-b1-r1", ts - 10, [{
+            "bot": "rev-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "review", "version": "v1", "updated_at": ts - 10,
+            "read_only_intent": True, "requires_runtime_test": True,
+            "review_of": {"job_id": "impl-b1", "index": 1, "version": "v1"},
+            "model": "envision/glm-5.3", "actual_model": "envision/glm-5.3",
+            "model_chain": ["envision/glm-5.3"],
+            "model_evidence_source": "runner_chain", "model_evidence_complete": True, "delivery_rev": 1,
+            "delivery": {
+                "status": "review_blocked", "check_type": "static_review", "version": "v1",
+                "revision": 1, "requires_runtime_test": True, "runtime_test_done": False,
+                "source": {"kind": "bot", "name": "rev-bot", "role": "review", "job_id": "rev-b1-r1", "index": 1},
+                "blockers": [{"id": "r1b1", "severity": "medium", "summary": "旧阻塞", "status": "open"}],
+                "evidence": [], "recorded_at": ts - 10, "receipt_id": "rcpt-b1-r1",
+            },
+        }])
+        write_raw("verify-b1-fail", ts - 5, [{
+            "bot": "qa-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "verify", "version": "v1", "updated_at": ts - 5,
+            "read_only_intent": True,
+            "review_of": {"job_id": "impl-b1", "index": 1, "version": "v1"},
+            "verify_of": {"job_id": "rev-b1-r1", "index": 1, "version": "v1", "attempt": 1},
+            "model": "envision/deepseek-v4", "actual_model": "envision/deepseek-v4",
+            "model_chain": ["envision/deepseek-v4"],
+            "model_evidence_source": "runner_chain", "model_evidence_complete": True, "delivery_rev": 1,
+            "delivery": {
+                "status": "review_blocked", "check_type": "runtime_test", "version": "v1",
+                "revision": 1, "requires_runtime_test": False, "runtime_test_done": True,
+                "runtime_test_result": "failed",
+                "source": {"kind": "bot", "name": "qa-bot", "role": "verify", "job_id": "verify-b1-fail", "index": 1},
+                "blockers": [{"id": "vb1", "severity": "medium", "summary": "实测失败", "status": "open"}],
+                "evidence": [{"label": "失败日志", "ref": "verify-b1-fail#1"}],
+                "recorded_at": ts - 5, "receipt_id": "rcpt-b1-vf",
+            },
+        }])
+        # Case 1: same-version re-review resolves r1b1 and supersedes rev-b1-r1, MUST NOT swallow verify-b1-fail!
+        write_raw("rev-b1-r2", ts, [{
+            "bot": "rev-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "review", "version": "v1", "updated_at": ts,
+            "read_only_intent": True, "requires_runtime_test": True,
+            "review_of": {"job_id": "impl-b1", "index": 1, "version": "v1"},
+            "model": "envision/glm-5.3", "actual_model": "envision/glm-5.3",
+            "model_chain": ["envision/glm-5.3"],
+            "model_evidence_source": "runner_chain", "model_evidence_complete": True, "delivery_rev": 1,
+            "delivery": {
+                "status": "pending_verification", "check_type": "static_review", "version": "v1",
+                "revision": 1, "requires_runtime_test": True, "runtime_test_done": False,
+                "source": {"kind": "bot", "name": "rev-bot", "role": "review", "job_id": "rev-b1-r2", "index": 1},
+                "blockers": [{"id": "r1b1", "severity": "medium", "summary": "旧阻塞", "status": "resolved"}],
+                "evidence": [], "recorded_at": ts, "receipt_id": "rcpt-b1-r2",
+            },
+        }])
+        r1_c1 = self.expect(self.cli("status", "rev-b1-r1"))["tasks"][0]
+        vf_c1 = self.expect(self.cli("status", "verify-b1-fail"))["tasks"][0]
+        self.assertTrue(r1_c1.get("superseded"))
+        self.assertEqual(r1_c1.get("superseded_by"), "rev-b1-r2:1")
+        self.assertNotIn("superseded", vf_c1)
+        self.assertEqual(vf_c1["delivery_status"], "review_blocked")
+        self.assertEqual(vf_c1["delivery"]["verify_check"]["code"], "VERIFY_SELF_BLOCKED_ACTIVE")
+
+        # Case 2: cross-version rework v2 + trusted review v2 DOES propagate superseded to verify-b1-fail!
+        write_raw("impl-b1-v2", ts + 10, [{
+            "bot": "impl-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "implement", "version": "v2", "updated_at": ts + 10,
+            "rework_of": {"job_id": "rev-b1-r1", "index": 1, "version": "v1"},
+            "model": "envision/gpt-6.2-sol", "actual_model": "envision/gpt-6.2-sol",
+            "model_chain": ["envision/gpt-6.2-sol"],
+            "model_evidence_source": "runner_chain", "model_evidence_complete": True, "delivery_rev": 0,
+        }])
+        write_raw("rev-b1-v2", ts + 20, [{
+            "bot": "rev-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "review", "version": "v2", "updated_at": ts + 20,
+            "read_only_intent": True, "requires_runtime_test": True,
+            "review_of": {"job_id": "impl-b1-v2", "index": 1, "version": "v2"},
+            "model": "envision/glm-5.3", "actual_model": "envision/glm-5.3",
+            "model_chain": ["envision/glm-5.3"],
+            "model_evidence_source": "runner_chain", "model_evidence_complete": True, "delivery_rev": 1,
+            "delivery": {
+                "status": "pending_verification", "check_type": "static_review", "version": "v2",
+                "revision": 1, "requires_runtime_test": True, "runtime_test_done": False,
+                "source": {"kind": "bot", "name": "rev-bot", "role": "review", "job_id": "rev-b1-v2", "index": 1},
+                "blockers": [{"id": "r1b1", "severity": "medium", "summary": "旧阻塞", "status": "resolved"}],
+                "evidence": [], "recorded_at": ts + 20, "receipt_id": "rcpt-b1-v2",
+            },
+        }])
+        r1_c2 = self.expect(self.cli("status", "rev-b1-r1"))["tasks"][0]
+        vf_c2 = self.expect(self.cli("status", "verify-b1-fail"))["tasks"][0]
+        self.assertTrue(r1_c2.get("superseded"))
+        self.assertEqual(r1_c2.get("superseded_by"), "rev-b1-v2:1")
+        self.assertTrue(vf_c2.get("superseded"))
+        self.assertEqual(vf_c2.get("superseded_by"), "rev-b1-v2:1")
+        self.assertEqual(vf_c2["delivery_status"], "review_blocked")
+
+    def test_la_blocker_id_validation(self):
+        ts = 1798702000
+        cwd = "/work/demo"
+        self.path("impl-la").write_text(json.dumps({
+            "job_id": "impl-la", "token": "tok-impl-la", "window": "", "dispatcher": "飞哥",
+            "created_at": ts - 10, "updated_at": ts - 10, "done": True,
+            "tasks": [{
+                "bot": "impl-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+                "task_type": "implement", "version": "v1", "updated_at": ts - 10,
+                "model": "envision/gpt-6.2-sol", "actual_model": "envision/gpt-6.2-sol",
+                "model_chain": ["envision/gpt-6.2-sol"],
+                "model_evidence_source": "runner_chain", "model_evidence_complete": True, "delivery_rev": 0,
+            }],
+        }, ensure_ascii=False))
+        rev_la = self.job("rev-la", 1)
+        rev_la["tasks"][0].update(
+            bot="rev-bot", cwd=cwd, task_type="review", version="v1",
+            output_file=str(self.directory / "rev-la-1-rev-bot.md"),
+            read_only_intent=True, read_only_enforcement="tool_restricted",
+            requires_runtime_test=True,
+            model="envision/glm-5.3",
+            review_of={"job_id": "impl-la", "index": 1, "version": "v1"},
+        )
+        rev_la = self.expect(self.helper("create", rev_la))
+        self.expect(self.change("launch", rev_la, pane=21))
+        self.expect(self.change("update", rev_la, pane=21, state="succeeded",
+                                actual_model="envision/glm-5.3",
+                                model_chain=["envision/glm-5.3"],
+                                model_evidence_source="runner_chain",
+                                model_evidence_complete=True,
+                                reply="review"))
+
+        # Reject invalid blocker IDs on write (fail closed, receipt remains unrecorded).
+        for i, bad_id in enumerate([
+            "b1\ninjected", "b1\n", "b1\r\nx", "b1 2", "阻塞1", "", "   ", "a" * 65, "b1/slash", 123,
+        ], 1):
+            err = self.expect(self.helper("delivery", {
+                "job_id": "rev-la", "index": 1, "token": rev_la["token"], "expected_revision": 0,
+                "delivery": {
+                    "status": "review_blocked", "check_type": "static_review", "version": "v1",
+                    "receipt_id": f"rcpt-la-bad-{i}",
+                    "blockers": [{"id": bad_id, "severity": "medium", "summary": "bad", "status": "open"}],
+                },
+            }), 1)
+            self.assertIn("id", err.get("error", ""))
+
+        # Accept valid blocker IDs (including 64-char max and omitted id).
+        ok_res = self.expect(self.helper("delivery", {
+            "job_id": "rev-la", "index": 1, "token": rev_la["token"], "expected_revision": 0,
+            "delivery": {
+                "status": "review_blocked", "check_type": "static_review", "version": "v1",
+                "receipt_id": "rcpt-la-ok",
+                "blockers": [
+                    {"id": "b1", "severity": "medium", "summary": "ok1", "status": "open"},
+                    {"id": "BLK_2027-01.a", "severity": "medium", "summary": "ok2", "status": "open"},
+                    {"id": "a" * 64, "severity": "low", "summary": "ok64", "status": "open"},
+                    {"severity": "low", "summary": "omitted", "status": "open"},
+                ],
+            },
+        }))
+        got_ids = [b["id"] for b in ok_res["job"]["tasks"][0]["delivery"]["blockers"]]
+        self.assertEqual(got_ids, ["b1", "BLK_2027-01.a", "a" * 64, "b4"])
+
+        # Reading a legacy raw JSON record containing an invalid blocker id does not crash.
+        self.path("rev-la-legacy").write_text(json.dumps({
+            "job_id": "rev-la-legacy", "token": "tok-rev-la-legacy", "window": "", "dispatcher": "飞哥",
+            "created_at": ts, "updated_at": ts, "done": True,
+            "tasks": [{
+                "bot": "rev-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+                "task_type": "review", "version": "v1", "updated_at": ts,
+                "read_only_intent": True, "delivery_rev": 1,
+                "delivery": {
+                    "status": "review_blocked", "check_type": "static_review", "version": "v1",
+                    "source": {"kind": "bot", "name": "rev-bot", "role": "review"},
+                    "blockers": [{"id": "legacy\ninj", "severity": "medium", "summary": "旧记录", "status": "open"}],
+                    "recorded_at": ts,
+                },
+            }],
+        }, ensure_ascii=False))
+        legacy_view = self.expect(self.cli("status", "rev-la-legacy"))
+        self.assertEqual(legacy_view["tasks"][0]["delivery_status"], "review_blocked")
+
+    def test_lc_direct_rework_of_failed_verify(self):
+        ts = 1798703000
+        cwd = "/work/demo"
+
+        def write_raw(jid, created_at, tasks_list):
+            self.path(jid).write_text(json.dumps({
+                "job_id": jid, "token": f"tok-{jid}", "window": "", "dispatcher": "飞哥",
+                "created_at": created_at, "updated_at": created_at, "done": True, "tasks": tasks_list,
+            }, ensure_ascii=False))
+
+        write_raw("impl-lc", ts - 20, [{
+            "bot": "impl-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "implement", "version": "v1", "updated_at": ts - 20,
+            "model": "envision/gpt-6.2-sol", "actual_model": "envision/gpt-6.2-sol",
+            "model_chain": ["envision/gpt-6.2-sol"],
+            "model_evidence_source": "runner_chain", "model_evidence_complete": True, "delivery_rev": 0,
+        }])
+        write_raw("rev-lc-r1", ts - 10, [{
+            "bot": "rev-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "review", "version": "v1", "updated_at": ts - 10,
+            "read_only_intent": True, "requires_runtime_test": True,
+            "review_of": {"job_id": "impl-lc", "index": 1, "version": "v1"},
+            "model": "envision/glm-5.3", "actual_model": "envision/glm-5.3",
+            "model_chain": ["envision/glm-5.3"],
+            "model_evidence_source": "runner_chain", "model_evidence_complete": True, "delivery_rev": 1,
+            "delivery": {
+                "status": "review_blocked", "check_type": "static_review", "version": "v1",
+                "revision": 1, "requires_runtime_test": True, "runtime_test_done": False,
+                "source": {"kind": "bot", "name": "rev-bot", "role": "review", "job_id": "rev-lc-r1", "index": 1},
+                "blockers": [{"id": "r1b1", "severity": "medium", "summary": "旧阻塞", "status": "open"}],
+                "evidence": [], "recorded_at": ts - 10, "receipt_id": "rcpt-lc-r1",
+            },
+        }])
+        write_raw("verify-lc-fail", ts - 5, [{
+            "bot": "qa-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "verify", "version": "v1", "updated_at": ts - 5,
+            "read_only_intent": True,
+            "review_of": {"job_id": "impl-lc", "index": 1, "version": "v1"},
+            "verify_of": {"job_id": "rev-lc-r1", "index": 1, "version": "v1", "attempt": 1},
+            "model": "envision/deepseek-v4", "actual_model": "envision/deepseek-v4",
+            "model_chain": ["envision/deepseek-v4"],
+            "model_evidence_source": "runner_chain", "model_evidence_complete": True, "delivery_rev": 1,
+            "delivery": {
+                "status": "review_blocked", "check_type": "runtime_test", "version": "v1",
+                "revision": 1, "requires_runtime_test": False, "runtime_test_done": True,
+                "runtime_test_result": "failed",
+                "source": {"kind": "bot", "name": "qa-bot", "role": "verify", "job_id": "verify-lc-fail", "index": 1},
+                "blockers": [{"id": "vb1", "severity": "medium", "summary": "实测失败", "status": "open"}],
+                "evidence": [{"label": "失败日志", "ref": "verify-lc-fail#1"}],
+                "recorded_at": ts - 5, "receipt_id": "rcpt-lc-vf",
+            },
+        }])
+        # Same-version Case 1 re-review supersedes rev-lc-r1, keeps verify-lc-fail active.
+        write_raw("rev-lc-r2", ts, [{
+            "bot": "rev-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "review", "version": "v1", "updated_at": ts,
+            "read_only_intent": True, "requires_runtime_test": True,
+            "review_of": {"job_id": "impl-lc", "index": 1, "version": "v1"},
+            "model": "envision/glm-5.3", "actual_model": "envision/glm-5.3",
+            "model_chain": ["envision/glm-5.3"],
+            "model_evidence_source": "runner_chain", "model_evidence_complete": True, "delivery_rev": 1,
+            "delivery": {
+                "status": "pending_verification", "check_type": "static_review", "version": "v1",
+                "revision": 1, "requires_runtime_test": True, "runtime_test_done": False,
+                "source": {"kind": "bot", "name": "rev-bot", "role": "review", "job_id": "rev-lc-r2", "index": 1},
+                "blockers": [{"id": "r1b1", "severity": "medium", "summary": "旧阻塞", "status": "resolved"}],
+                "evidence": [], "recorded_at": ts, "receipt_id": "rcpt-lc-r2",
+            },
+        }])
+        # Direct rework targeting verify-lc-fail itself!
+        write_raw("impl-lc-v2", ts + 10, [{
+            "bot": "impl-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "implement", "version": "v2", "updated_at": ts + 10,
+            "rework_of": {"job_id": "verify-lc-fail", "index": 1, "version": "v1"},
+            "model": "envision/gpt-6.2-sol", "actual_model": "envision/gpt-6.2-sol",
+            "model_chain": ["envision/gpt-6.2-sol"],
+            "model_evidence_source": "runner_chain", "model_evidence_complete": True, "delivery_rev": 0,
+        }])
+        # Untrusted re-review MUST NOT supersede verify-lc-fail.
+        write_raw("rev-lc-unv", ts + 12, [{
+            "bot": "rev-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "review", "version": "v2", "updated_at": ts + 12,
+            "read_only_intent": True, "requires_runtime_test": True,
+            "review_of": {"job_id": "impl-lc-v2", "index": 1, "version": "v2"},
+            "model": "envision/glm-5.3", "actual_model": "envision/glm-5.3",
+            "model_evidence_source": "host_snapshot", "model_evidence_complete": False, "delivery_rev": 1,
+            "delivery": {
+                "status": "pending_verification", "check_type": "static_review", "version": "v2",
+                "revision": 1, "requires_runtime_test": True, "runtime_test_done": False,
+                "source": {"kind": "bot", "name": "rev-bot", "role": "review", "job_id": "rev-lc-unv", "index": 1},
+                "blockers": [{"id": "vb1", "severity": "medium", "summary": "实测失败", "status": "resolved"}],
+                "evidence": [], "recorded_at": ts + 12, "receipt_id": "rcpt-lc-unv",
+            },
+        }])
+        vf_unv = self.expect(self.cli("status", "verify-lc-fail"))["tasks"][0]
+        self.assertNotIn("superseded", vf_unv)
+        self.assertEqual(vf_unv["delivery_status"], "review_blocked")
+
+        # Trusted re-review omitting vb1 MUST NOT supersede verify-lc-fail.
+        write_raw("rev-lc-omit", ts + 15, [{
+            "bot": "rev-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "review", "version": "v2", "updated_at": ts + 15,
+            "read_only_intent": True, "requires_runtime_test": True,
+            "review_of": {"job_id": "impl-lc-v2", "index": 1, "version": "v2"},
+            "model": "envision/glm-5.3", "actual_model": "envision/glm-5.3",
+            "model_chain": ["envision/glm-5.3"],
+            "model_evidence_source": "runner_chain", "model_evidence_complete": True, "delivery_rev": 1,
+            "delivery": {
+                "status": "pending_verification", "check_type": "static_review", "version": "v2",
+                "revision": 1, "requires_runtime_test": True, "runtime_test_done": False,
+                "source": {"kind": "bot", "name": "rev-bot", "role": "review", "job_id": "rev-lc-omit", "index": 1},
+                "blockers": [],
+                "evidence": [], "recorded_at": ts + 15, "receipt_id": "rcpt-lc-omit",
+            },
+        }])
+        vf_omit = self.expect(self.cli("status", "verify-lc-fail"))["tasks"][0]
+        self.assertNotIn("superseded", vf_omit)
+        self.assertEqual(vf_omit["delivery_status"], "review_blocked")
+
+        # Trusted re-review resolving vb1 DOES supersede verify-lc-fail, even with Case 1 on rev-lc-r1!
+        write_raw("rev-lc-v2", ts + 20, [{
+            "bot": "rev-bot", "agent": "omp", "cwd": cwd, "state": "succeeded", "done": True,
+            "task_type": "review", "version": "v2", "updated_at": ts + 20,
+            "read_only_intent": True, "requires_runtime_test": True,
+            "review_of": {"job_id": "impl-lc-v2", "index": 1, "version": "v2"},
+            "model": "envision/glm-5.3", "actual_model": "envision/glm-5.3",
+            "model_chain": ["envision/glm-5.3"],
+            "model_evidence_source": "runner_chain", "model_evidence_complete": True, "delivery_rev": 1,
+            "delivery": {
+                "status": "pending_verification", "check_type": "static_review", "version": "v2",
+                "revision": 1, "requires_runtime_test": True, "runtime_test_done": False,
+                "source": {"kind": "bot", "name": "rev-bot", "role": "review", "job_id": "rev-lc-v2", "index": 1},
+                "blockers": [{"id": "vb1", "severity": "medium", "summary": "实测失败", "status": "resolved"}],
+                "evidence": [], "recorded_at": ts + 20, "receipt_id": "rcpt-lc-v2",
+            },
+        }])
+        vf_ok = self.expect(self.cli("status", "verify-lc-fail"))["tasks"][0]
+        self.assertTrue(vf_ok.get("superseded"))
+        self.assertEqual(vf_ok.get("superseded_by"), "rev-lc-v2:1")
+        self.assertEqual(vf_ok["delivery_status"], "review_blocked")
+        self.assertEqual(vf_ok["delivery"]["verify_check"]["code"], "VERIFY_REVIEW_SUPERSEDED")
+
 
 if __name__ == "__main__":
     unittest.main()

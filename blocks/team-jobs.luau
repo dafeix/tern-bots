@@ -1,6 +1,7 @@
 --!strict
 local bots = require("../lib/bots")
 local policy = require("../lib/team_policy")
+local delivery = require("../lib/delivery")
 local root = bots.ROOT .. "/.jobs/"
 local jobs = {}
 local tracks: { [number]: any } = {}
@@ -21,8 +22,176 @@ function jobs.lookup(id: string, index: number): (any, any)
 	return job, job.tasks[index]
 end
 
+local function utf8_truncate(
+	s: string,
+	max_chars: number,
+	max_bytes: number,
+	cut_chars: number,
+	cut_bytes: number
+): string
+	local i = 1
+	local chars = 0
+	local last_cut = 0
+	local n = #s
+	local truncated = false
+	while i <= n do
+		local b = string.byte(s, i)
+		local char_len = 0
+		if b <= 0x7F then
+			char_len = 1
+		elseif b >= 0xC2 and b <= 0xDF then
+			local b2 = string.byte(s, i + 1)
+			if b2 and b2 >= 0x80 and b2 <= 0xBF then char_len = 2 end
+		elseif b >= 0xE0 and b <= 0xEF then
+			local b2, b3 = string.byte(s, i + 1), string.byte(s, i + 2)
+			if b2 and b3 and b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF then
+				if not (b == 0xE0 and b2 < 0xA0) and not (b == 0xED and b2 >= 0xA0) then char_len = 3 end
+			end
+		elseif b >= 0xF0 and b <= 0xF4 then
+			local b2, b3, b4 = string.byte(s, i + 1), string.byte(s, i + 2), string.byte(s, i + 3)
+			if
+				b2
+				and b3
+				and b4
+				and b2 >= 0x80
+				and b2 <= 0xBF
+				and b3 >= 0x80
+				and b3 <= 0xBF
+				and b4 >= 0x80
+				and b4 <= 0xBF
+			then
+				if not (b == 0xF0 and b2 < 0x90) and not (b == 0xF4 and b2 >= 0x90) then char_len = 4 end
+			end
+		end
+		if char_len == 0 then
+			truncated = true
+			break
+		end
+		local next_end = i + char_len - 1
+		local next_chars = chars + 1
+		if next_chars > max_chars or next_end > max_bytes then
+			truncated = true
+			break
+		end
+		if next_chars <= cut_chars and next_end <= cut_bytes then last_cut = next_end end
+		i = next_end + 1
+		chars = next_chars
+	end
+	if not truncated then return s end
+	return string.sub(s, 1, last_cut) .. "…"
+end
+
+local function sanitize_blocker_summary(text: any): string
+	if type(text) ~= "string" then return "" end
+	local clean = string.gsub(text, "[%c]+", " ")
+	clean = string.gsub(clean, "^%s+", "")
+	clean = string.gsub(clean, "%s+$", "")
+	return utf8_truncate(clean, 48, 144, 47, 141)
+end
+
+local function collect_open_blockers_for_review(
+	t: any,
+	current_id: string?
+): { { id: string, severity: string, summary: string } }
+	if type(t) ~= "table" or t.task_type ~= "review" or type(t.review_of) ~= "table" then return {} end
+	local impl_jid = t.review_of.job_id
+	local impl_idx = tonumber(t.review_of.index) or 1
+	if type(impl_jid) ~= "string" or impl_jid == "" then return {} end
+
+	-- Match Case 1 (previous reviews/verifies of same impl task) and Case 2 (blocked review/verify targeted by impl_task.rework_of).
+	local rework_rev_jid: string? = nil
+	local rework_rev_idx: number? = nil
+	local _, impl_task = jobs.lookup(impl_jid, impl_idx)
+	if type(impl_task) == "table" and type(impl_task.rework_of) == "table" then
+		rework_rev_jid = impl_task.rework_of.job_id
+		rework_rev_idx = tonumber(impl_task.rework_of.index) or 1
+	end
+
+	local ok_list, listed = pcall(tern.fs.list, root)
+	if not ok_list or type(listed) ~= "table" then return {} end
+
+	local candidates: { { ts: number, job_id: string, index: number, task: any, rcpt: delivery.ParsedReceipt } } = {}
+	for _, name in listed do
+		if type(name) ~= "string" or not name:match("^[%w_-]+%.json$") or name:match("%-pi%-%d+%.json$") then
+			continue
+		end
+		local jid = string.sub(name, 1, -6)
+		if current_id and jid == current_id then continue end
+		local job_data = read(root .. name, 16777216)
+		if not job_data or job_data.job_id ~= jid or type(job_data.tasks) ~= "table" then continue end
+		for idx, pt in job_data.tasks do
+			if type(pt) ~= "table" or (pt.task_type ~= "review" and pt.task_type ~= "verify") then continue end
+			if t.cwd and pt.cwd and pt.cwd ~= t.cwd then continue end
+			local match_case1 = type(pt.review_of) == "table"
+				and pt.review_of.job_id == impl_jid
+				and (tonumber(pt.review_of.index) or 1) == impl_idx
+			local match_case2 = rework_rev_jid ~= nil and jid == rework_rev_jid and idx == rework_rev_idx
+			if match_case1 or match_case2 then
+				local rcpt = delivery.parse_receipt(pt)
+				if not rcpt.error and #rcpt.blockers > 0 then
+					local ts = tonumber(pt.updated_at)
+						or tonumber(job_data.updated_at)
+						or tonumber(job_data.created_at)
+						or 0
+					table.insert(candidates, { ts = ts, job_id = jid, index = idx, task = pt, rcpt = rcpt })
+				end
+			end
+		end
+	end
+	table.sort(candidates, function(a, b)
+		if a.ts ~= b.ts then return a.ts < b.ts end
+		if a.job_id ~= b.job_id then return a.job_id < b.job_id end
+		return a.index < b.index
+	end)
+
+	local by_id: { [string]: { id: string, severity: string, summary: string } } = {}
+	for _, cand in candidates do
+		local is_trusted_resolved = cand.task.task_type == "review"
+			and cand.task.state == "succeeded"
+			and cand.rcpt.model_check_status == "ok"
+		for _, b in cand.rcpt.blockers do
+			if not delivery.is_valid_blocker_id(b.id) then continue end
+			local sev = b.severity or "medium"
+			if sev ~= "high" and sev ~= "medium" then continue end
+			if b.status == "resolved" then
+				if is_trusted_resolved then by_id[b.id] = nil end
+			else
+				by_id[b.id] = { id = b.id, severity = sev, summary = sanitize_blocker_summary(b.summary) }
+			end
+		end
+	end
+
+	local out: { { id: string, severity: string, summary: string } } = {}
+	for _, item in by_id do
+		table.insert(out, item)
+	end
+	table.sort(out, function(a, b) return a.id < b.id end)
+	return out
+end
+
+local function format_open_blockers_note(t: any, current_id: string?): string
+	local open = collect_open_blockers_for_review(t, current_id)
+	local lines: { string } = {}
+	for _, b in open do
+		if not delivery.is_valid_blocker_id(b.id) then continue end
+		local title = if b.summary ~= "" then "：" .. b.summary else ""
+		table.insert(lines, "  - " .. b.id .. "（" .. b.severity .. "）" .. title)
+	end
+	if #lines == 0 then return "" end
+	table.insert(
+		lines,
+		1,
+		"\n- 既有开放阻塞（替代旧复审须在 blockers 中逐个列出以下 ID 并标记 status 为 resolved 或 open，遗漏任一 ID 将无法替代旧阻塞）："
+	)
+	return table.concat(lines, "\n")
+end
+
+jobs._sanitize_blocker_summary = sanitize_blocker_summary
+jobs._collect_open_blockers_for_review = collect_open_blockers_for_review
+jobs._format_open_blockers_note = format_open_blockers_note
+
 local function store(op: string, payload: any, cb: (any, any, string?) -> ())
-	local ok = pcall(function()
+	local ok, run_err = pcall(function()
 		tern.process
 			.run(
 				{ "python3", "-I", tern.plugin.dir .. "/lib/job_store.py", op },
@@ -43,7 +212,103 @@ local function store(op: string, payload: any, cb: (any, any, string?) -> ())
 				end
 			end)
 	end)
-	if not ok then cb(nil, nil, "无法启动任务存储进程") end
+	if not ok then cb(nil, nil, "无法启动任务存储进程：" .. tostring(run_err)) end
+end
+
+local function emit_job_done_toast(cx: any, job: any)
+	if not job or not job.done or not cx or seen[job.job_id] then return end
+	seen[job.job_id] = true
+	local good = 0
+	local abnormal = 0
+	local pending_verdict = 0
+	local blocker_tasks = 0
+	local open_blocker_items = 0
+	local chat_only = true
+	for _, t in job.tasks do
+		if t.state == "succeeded" then
+			good += 1
+		else
+			abnormal += 1
+		end
+		if t.task_type ~= "chat" then chat_only = false end
+		local parsed = delivery.parse_receipt(t)
+		local ds = t.delivery_status or parsed.status
+		if ds == "review_blocked" then
+			blocker_tasks += 1
+			open_blocker_items += if parsed.open_blocking_count > 0 then parsed.open_blocking_count else 1
+		elseif ds ~= "passed" and ds ~= "not_required" then
+			pending_verdict += 1
+		end
+	end
+	local title = if abnormal > 0
+		then "派单结束 · 已返回 " .. good .. "/" .. #job.tasks .. " · 异常 " .. abnormal
+		elseif blocker_tasks > 0 then "执行已返回 · 阻塞 "
+			.. blocker_tasks
+			.. " 任务（"
+			.. open_blocker_items
+			.. " 项）"
+		elseif chat_only then "执行已返回 · " .. good .. "/" .. #job.tasks .. "（无需验收）"
+		elseif pending_verdict > 0 then "执行已返回 · "
+			.. good
+			.. "/"
+			.. #job.tasks
+			.. "（待验收/未判定）"
+		else "执行已返回 · " .. good .. "/" .. #job.tasks
+	cx:toast("info", title, job.job_id .. " · 在任务页查看执行与交付结论")
+end
+
+-- Schedules receipt persistence independently from terminal task state updates so transient
+-- receipt failures retry cleanly even after tr.pending is cleared.
+local function flush_receipt(tr: any)
+	if tr.sending_receipt or not tr.pending_receipt then return end
+	local rcpt_req = tr.pending_receipt
+	tr.pending_receipt = nil
+	tr.sending_receipt = true
+	store("delivery", rcpt_req, function(rcx, res, rerr)
+		tr.sending_receipt = false
+		if not res then
+			tr.receipt_failures = (tr.receipt_failures or 0) + 1
+			if tr.pane then ctx.saved(tr.pane, false) end
+			if tr.receipt_failures == 1 and rcx then
+				rcx:toast("error", "交付回执写入失败，保留分块", tr.id .. " · " .. tostring(rerr))
+			end
+			tr.pending_receipt = rcpt_req
+			tern.timer(
+				math.min(60000, 1000 * 2 ^ math.min(tr.receipt_failures - 1, 6)),
+				function() flush_receipt(tr) end
+			)
+			return
+		end
+		tr.receipt_saved = true
+		tr.awaiting_receipt = false
+		local item = tr.last_item
+		local r_job = res.job or tr.last_job
+		if tr.pane and tracks[tr.pane] == tr then
+			tracks[tr.pane] = nil
+			local ok_saved = item ~= nil and item.state == "succeeded" and not tr.failures and item.pane == tr.pane
+			ctx.saved(tr.pane, ok_saved)
+		end
+		if rcx then
+			local outcome = res.outcome
+			if outcome == "stale_recorded" then
+				rcx:toast(
+					"info",
+					"交付回执已归档（过期，未覆盖当前结论）",
+					tr.id .. " #" .. tostring(tr.index)
+				)
+			elseif outcome == "duplicate" then
+				rcx:toast("info", "交付回执重复，未重复计数", tr.id .. " #" .. tostring(tr.index))
+			elseif res.job then
+				local r_tasks = res.job.tasks or {}
+				local rt = r_tasks[tr.index]
+				local r_label = if rt then delivery.verdict_label(rt.delivery_status) else "已记录"
+				rcx:toast("info", "交付回执已保存 · " .. r_label, tr.id .. " #" .. tostring(tr.index))
+			else
+				rcx:toast("info", "交付回执已保存", tr.id .. " #" .. tostring(tr.index))
+			end
+			emit_job_done_toast(rcx, r_job)
+		end
+	end)
 end
 
 -- Keep launch and transitions in order even when a turn ends before launch is durable.
@@ -62,36 +327,35 @@ local function flush(tr: any)
 			end
 			tern.timer(math.min(60000, 1000 * 2 ^ math.min(tr.failures - 1, 6)), function() flush(tr) end)
 			if tr.ack then
-				tr.ack(nil)
+				local fn = tr.ack
 				tr.ack = nil
+				fn(nil, cx)
 			end
 			return
 		end
 		tr.launch = false
 		local item = job.tasks[tr.index]
 		if tr.ack then
-			tr.ack(item)
+			local fn = tr.ack
 			tr.ack = nil
+			fn(item, cx)
 		end
 		if item.done then
 			tr.pending, tr.next = nil, nil
-			if tr.pane and tracks[tr.pane] == tr then
+			tr.last_job, tr.last_item = job, item
+			-- Keep the pane alive until required host-bound delivery receipt is durably saved.
+			local receipt_pending = tr.awaiting_receipt == true and tr.receipt_saved ~= true
+			if tr.pane and tracks[tr.pane] == tr and not receipt_pending then
 				tracks[tr.pane] = nil
 				ctx.saved(tr.pane, item.state == "succeeded" and not tr.failures and item.pane == tr.pane)
+			elseif tr.pane and receipt_pending then
+				ctx.saved(tr.pane, false)
 			end
-			if job.done and cx and not seen[job.job_id] then
-				seen[job.job_id] = true
-				local good = 0
-				for _, t in job.tasks do
-					if t.state == "succeeded" then
-						good += 1
-					end
-				end
-				cx:toast(
-					if good == #job.tasks then "success" else "info",
-					"派单完成 · " .. good .. "/" .. #job.tasks .. " 成功",
-					job.job_id .. " · 在任务页查看"
-				)
+			if tr.pending_receipt and not receipt_pending then tr.pending_receipt = nil end
+			if receipt_pending then
+				flush_receipt(tr)
+			else
+				emit_job_done_toast(cx, job)
 			end
 		else
 			tr.pending, tr.next = tr.next, nil
@@ -119,35 +383,255 @@ end
 
 local function nonempty(text: any): string? return if type(text) == "string" and text:find("%S") then text else nil end
 
+local function trim(text: any): string?
+	if type(text) ~= "string" then return nil end
+	local clean = string.match(text, "^%s*(.-)%s*$")
+	return if clean and clean ~= "" then clean else nil
+end
+
+local function append_unique_seq(list: { string }, value: string)
+	if list[#list] ~= value then table.insert(list, value) end
+end
+
+-- Looks up the exact display name declared in Tern's settings.json for `tern acp <id>`.
+-- This attributes the host's pre-session placeholder strictly by registry ID, never by model-name filtering.
+local function read_custom_acp_name(command: any): string?
+	if type(command) ~= "string" then return nil end
+	local acp_id = string.match(command, "tern%s+acp%s+([%w_.-]+)")
+	if not acp_id or acp_id == "" then return nil end
+	local candidates: { string } = {}
+	local cfg_dir = tern.getenv("TERN_CONFIG_DIR")
+	if type(cfg_dir) == "string" and cfg_dir ~= "" then table.insert(candidates, cfg_dir .. "/settings.json") end
+	local xdg = tern.getenv("XDG_CONFIG_HOME")
+	if type(xdg) == "string" and xdg ~= "" then table.insert(candidates, xdg .. "/tern/settings.json") end
+	local home = tern.getenv("HOME")
+	if type(home) == "string" and home ~= "" then
+		table.insert(candidates, home .. "/Library/Application Support/Tern/settings.json")
+		table.insert(candidates, home .. "/.config/tern/settings.json")
+	end
+	for _, path in candidates do
+		local data = read(path, 1048576)
+		local custom = data and data.agents and data.agents.custom
+		if type(custom) == "table" then
+			for _, entry in custom do
+				if type(entry) == "table" and entry.id == acp_id and type(entry.name) == "string" then
+					local clean = trim(entry.name)
+					if clean then return clean end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+-- Appends any confirmed runner model transition while preserving non-consecutive A -> B -> A switches.
+local function record_runner_model(tr: any, model: any)
+	local clean = trim(model)
+	if not clean then return end
+	tr.runner_chain = tr.runner_chain or {}
+	append_unique_seq(tr.runner_chain, clean)
+	if #tr.runner_chain >= 2 then tr.runner_fallback_used = true end
+end
+
+-- Records a Tern AgentBlock.model snapshot separately from authoritative runner chains.
+-- In Tern 1.0.8, custom `tern acp <id>` panes transiently expose `settings.agents.custom[id].name`
+-- in both `model` and `title` before `session/new` returns `models.currentModelId`.
+local function record_host_snapshot(tr: any, agent: any, is_terminal: boolean)
+	if type(agent) ~= "table" then return end
+	local clean = trim(agent.model)
+	if not clean then return end
+	tr.host_observed_models = tr.host_observed_models or {}
+	append_unique_seq(tr.host_observed_models, clean)
+	if tr.custom_acp_checked ~= true and type(agent.command) == "string" then
+		tr.custom_acp_checked = true
+		tr.custom_acp_name = read_custom_acp_name(agent.command)
+	end
+	local is_pre_session_registry_echo = tr.session_model_started ~= true
+		and tr.custom_acp_name ~= nil
+		and clean == tr.custom_acp_name
+		and agent.title == clean
+		and (is_terminal or agent.last_message == nil)
+	if is_pre_session_registry_echo then
+		tr.host_init_model = tr.host_init_model or clean
+		return
+	end
+	tr.session_model_started = true
+	tr.model_chain = tr.model_chain or {}
+	append_unique_seq(tr.model_chain, clean)
+	if #tr.model_chain >= 2 then tr.fallback_used = true end
+end
+
+local function derived_check_type(task_type: string?): string
+	if task_type == "verify" then return "runtime_test" end
+	if task_type == "review" then return "static_review" end
+	if task_type == "implement" then return "implement" end
+	return "chat"
+end
+
 local function finish(cx: any, tr: any, agent: any)
 	local reply = nil
+	local has_runner_evidence = false
+	local runner_chain_complete = false
+	local runner_gap: string? = nil
 	if tr.reply_file then
 		local pi = read(tr.reply_file, 1048576)
 		if pi and nonempty(pi.error) then
 			fail(tr, "failed", pi.error)
 			return
 		end
-		if pi then reply = nonempty(pi.reply) end
+		if pi then
+			reply = nonempty(pi.reply)
+			if type(pi.model_chain) == "table" then
+				for _, m in pi.model_chain do
+					record_runner_model(tr, m)
+					has_runner_evidence = true
+				end
+			end
+			if pi.model then
+				record_runner_model(tr, pi.model)
+				has_runner_evidence = true
+			end
+			if pi.fallback_used == true then tr.runner_fallback_used = true end
+			-- Pi reply_file contains branch/assistant message observations only (not a trusted runtime chain).
+			-- Never set runner_chain_complete = true from pi-dispatch output.
+			runner_gap = trim(pi.model_evidence_gap)
+				or "Pi 会话分支/助手消息仅作观测（未接入可信运行时完整模型事件链），不能通过模型验收"
+		end
 	elseif agent and (not tr.recovered or tr.finished) then
 		reply = nonempty(agent.last_message)
 		local ok, msgs = pcall(function() return cx.agents:transcript(tr.pane, { last = 1 }) end)
 		if ok and msgs and msgs[1] and msgs[1].role == "assistant" then reply = nonempty(msgs[1].text) or reply end
 	end
-	local ok, data = pcall(tern.fs.read, tr.output_file, 2097152)
-	local artifact = ok and nonempty(data) ~= nil
+	if agent then
+		if type(agent.model_chain) == "table" then
+			for _, m in agent.model_chain do
+				record_runner_model(tr, m)
+				has_runner_evidence = true
+			end
+		end
+		if agent.fallback_used == true then tr.runner_fallback_used = true end
+		if agent.model_chain_complete == true then runner_chain_complete = true end
+		if nonempty(agent.model_evidence_gap) then runner_gap = runner_gap or trim(agent.model_evidence_gap) end
+		record_host_snapshot(tr, agent, true)
+	end
+	local artifact = false
+	if not tr.read_only_intent then
+		local ok, data = pcall(tern.fs.read, tr.output_file, 2097152)
+		artifact = ok and nonempty(data) ~= nil
+	end
 	if not reply and not artifact then
 		if tr.finished and os.time() - tr.finished >= 12 then
 			fail(tr, "lost", "结束后没有可核验的回复或产物，保留分块")
 		end
 		return
 	end
-	transition(tr, {
+	local runner_chain: { string } = tr.runner_chain or {}
+	local host_chain: { string } = tr.model_chain or {}
+	local evidence_source = "none"
+	local final_chain: { string } = {}
+	local fallback_used = false
+	local actual_model: string? = nil
+	local evidence_complete = false
+	local evidence_gap: string? = runner_gap
+	if runner_chain_complete and #runner_chain > 0 and not runner_gap then
+		evidence_source = "runner_chain"
+		final_chain = runner_chain
+		fallback_used = tr.runner_fallback_used == true or #runner_chain >= 2
+		actual_model = runner_chain[#runner_chain]
+		evidence_complete = true
+	elseif has_runner_evidence and #runner_chain > 0 then
+		evidence_source = if tr.reply_file then "pi_branch_observation" else "runner_partial"
+		final_chain = runner_chain
+		fallback_used = tr.runner_fallback_used == true or #runner_chain >= 2
+		actual_model = runner_chain[#runner_chain]
+		evidence_complete = false
+		evidence_gap = evidence_gap or "执行器仅返回部分模型证据，无法证明本轮完整调用链"
+	elseif #host_chain > 0 then
+		evidence_source = "host_snapshot"
+		final_chain = host_chain
+		fallback_used = tr.fallback_used == true or tr.runner_fallback_used == true or #host_chain >= 2
+		actual_model = host_chain[#host_chain]
+		-- Single-point host AgentBlock.model snapshots cannot prove chain completeness:
+		-- current_model_update does not refresh AgentBlock.model and values may be display names.
+		evidence_complete = false
+		evidence_gap = evidence_gap
+			or "宿主仅提供单点 AgentBlock.model 快照（不反映 current_model_update，可能是显示名而非完整模型 ID），无法证明本轮全程未切备"
+	else
+		evidence_gap = evidence_gap or "未取得任何本轮模型证据"
+	end
+
+	-- Extract strict machine-readable ```tern-delivery envelope if present (never guesses natural language prose).
+	-- check_type and runtime_test_done authority are derived strictly from the trusted task record.
+	local task_check_type = derived_check_type(tr.task_type)
+	local task_req_rt = tr.requires_runtime_test == true or tr.task_type == "review"
+	if tr.task_type == "review" or tr.task_type == "verify" then
+		local envelope, env_err =
+			delivery.extract_receipt_envelope(reply, tr.id, tr.index, tr.version, tern.json.decode)
+		if envelope then
+			tr.awaiting_receipt = true
+			tr.receipt_saved = false
+			tr.pending_receipt = {
+				job_id = tr.id,
+				index = tr.index,
+				token = tr.token,
+				expected_revision = tr.delivery_rev or 0,
+				delivery = {
+					status = envelope.status,
+					check_type = task_check_type,
+					version = tr.version,
+					blockers = tern.json.array(if type(envelope.blockers) == "table" then envelope.blockers else nil),
+					evidence = tern.json.array(if type(envelope.evidence) == "table" then envelope.evidence else nil),
+					next_owner = envelope.next_owner,
+					requires_runtime_test = task_req_rt,
+					runtime_test_done = tr.task_type == "verify" and envelope.runtime_test_done == true,
+					runtime_test_result = if tr.task_type == "verify"
+							and type(envelope.runtime_test_result) == "string"
+						then envelope.runtime_test_result
+						else nil,
+					receipt_id = "host-" .. bots.new_session_id(),
+				},
+			}
+		elseif env_err then
+			tr.awaiting_receipt = true
+			tr.receipt_saved = false
+			tr.pending_receipt = {
+				job_id = tr.id,
+				index = tr.index,
+				token = tr.token,
+				expected_revision = tr.delivery_rev or 0,
+				delivery = {
+					status = "undetermined",
+					check_type = task_check_type,
+					version = tr.version,
+					requires_runtime_test = task_req_rt,
+					runtime_test_done = false,
+					blockers = tern.json.array(),
+					summary = env_err,
+					receipt_id = "host-" .. bots.new_session_id(),
+				},
+			}
+		end
+	end
+
+	local patch: any = {
 		state = "succeeded",
 		done = true,
 		reply = reply,
 		artifact_exists = artifact,
-		actual_model = agent and agent.model,
-	})
+		actual_model = actual_model,
+		fallback_used = fallback_used,
+		model_evidence_complete = evidence_complete,
+		model_evidence_source = evidence_source,
+		model_evidence_gap = evidence_gap,
+		manual_model_switch = tr.manual_model_switch == true,
+		recovered_mid_run = tr.recovered == true,
+	}
+	if #final_chain > 0 then patch.model_chain = tern.json.array(final_chain) end
+	if tr.host_init_model then patch.host_init_model = tr.host_init_model end
+	if type(tr.host_observed_models) == "table" and #tr.host_observed_models > 0 then
+		patch.host_observed_models = tern.json.array(tr.host_observed_models)
+	end
+	transition(tr, patch)
 end
 
 function jobs.event(cx: any, pane: number, event: string): boolean
@@ -171,10 +655,22 @@ function jobs.event(cx: any, pane: number, event: string): boolean
 	elseif event == "closed" or event == "exited" then
 		fail(tr, "lost", "分块已关闭或退出，执行结果无法确认")
 	elseif event == "working" or event == "waiting_input" then
+		for _, a in cx.agents:list() do
+			if a.pane == pane then
+				record_host_snapshot(tr, a, false)
+				break
+			end
+		end
 		if tr.finished then
 			fail(tr, "lost", "分块已开始其他交互，无法核实原结果")
 		elseif event ~= tr.state then
-			transition(tr, { state = event, done = false })
+			local patch: any = { state = event, done = false }
+			if type(tr.model_chain) == "table" and #tr.model_chain > 0 then
+				patch.model_chain = tern.json.array(tr.model_chain)
+				patch.fallback_used = tr.fallback_used == true
+			end
+			if tr.host_init_model then patch.host_init_model = tr.host_init_model end
+			transition(tr, patch)
 		end
 	end
 	return true
@@ -183,6 +679,13 @@ end
 function jobs.has_active(pane: number): boolean
 	local tr = tracks[pane]
 	return tr ~= nil and not tr.terminal
+end
+
+function jobs.mark_manual_switch(pane: number)
+	local tr = tracks[pane]
+	if not tr or tr.terminal then return end
+	tr.manual_model_switch = true
+	transition(tr, { state = tr.state or "working", done = false, manual_model_switch = true })
 end
 
 function jobs.reconcile(cx: any)
@@ -201,6 +704,7 @@ function jobs.reconcile(cx: any)
 			if os.time() - tr.missing >= 15 then fail(tr, "lost", "分块或归属已失联，未重派") end
 		else
 			tr.missing = nil
+			record_host_snapshot(tr, a, false)
 			if a.delivery_error then
 				fail(tr, "failed", "Agent 未收到请求")
 			elseif a.state == "idle" then
@@ -241,8 +745,27 @@ function jobs.recover(cx: any)
 					identity = t.identity,
 					output_file = t.output_file,
 					reply_file = t.reply_file,
+					read_only_intent = t.read_only_intent == true or t.read_only == true,
+					task_type = t.task_type,
+					version = t.version,
+					review_of = t.review_of,
+					verify_of = t.verify_of,
+					requires_runtime_test = t.requires_runtime_test == true,
+					auto_fallback_enabled = t.auto_fallback_enabled == true,
+					model_chain = if type(t.model_chain) == "table" then table.clone(t.model_chain) else {},
+					host_observed_models = if type(t.host_observed_models) == "table"
+						then table.clone(t.host_observed_models)
+						else {},
+					host_init_model = t.host_init_model,
+					model_evidence_source = t.model_evidence_source,
+					model_evidence_gap = t.model_evidence_gap,
+					manual_model_switch = t.manual_model_switch == true,
+					session_model_started = type(t.model_chain) == "table" and #t.model_chain > 0,
+					fallback_used = t.fallback_used == true,
+					delivery_rev = t.delivery_rev or 0,
 					state = t.state,
 					recovered = true,
+					recovered_mid_run = true,
 				}
 				if t.pane then
 					tracks[t.pane] = tr
@@ -256,13 +779,94 @@ function jobs.recover(cx: any)
 	end)
 end
 
+-- Unified preflight helper shared by CLI dispatch, check_dispatch, retry, switch_model, and UI flows.
+-- Consumes bots.resolve_route so preflight and launch always evaluate the exact same route.
+function jobs.preflight_task(
+	task: any,
+	request: any,
+	config: { [string]: any },
+	raw_config: { [string]: any },
+	eff_profile_id: string?
+): (policy.PreflightResult, { delivery.CandidateRoute }, bots.ResolvedRoute)
+	local route = bots.resolve_route(config, raw_config, task, task.use_backup == true, eff_profile_id)
+	local impl_bot: string? = task.impl_bot
+	local impl_model: string? = task.impl_model
+	local impl_model_source: string? = task.impl_model_source
+	local impl_chain: { string }? = task.impl_model_chain
+	local impl_exists: boolean? = nil
+	local impl_state: string? = nil
+	local impl_done: boolean? = nil
+	local impl_task_type: string? = nil
+	local impl_cwd: string? = nil
+	local impl_version: string? = nil
+	local review_ref = task.review_of
+	if type(review_ref) == "table" and type(review_ref.job_id) == "string" and type(review_ref.index) == "number" then
+		local impl_job, impl_task = jobs.lookup(review_ref.job_id, review_ref.index)
+		if impl_job and impl_task then
+			impl_exists = true
+			impl_state = impl_task.state
+			impl_done = impl_task.done == true
+			impl_task_type = impl_task.task_type
+			impl_cwd = impl_task.cwd
+			impl_version = impl_task.version
+			impl_bot = impl_bot or impl_task.bot
+			if type(impl_task.actual_model) == "string" and impl_task.actual_model ~= "" then
+				impl_model = impl_task.actual_model
+				impl_model_source = "actual"
+			elseif type(impl_task.model) == "string" and impl_task.model ~= "" then
+				impl_model = impl_model or impl_task.model
+				impl_model_source = impl_model_source or "configured"
+			end
+			if type(impl_task.model_chain) == "table" then impl_chain = impl_task.model_chain end
+		else
+			impl_exists = false
+		end
+	end
+	local alias_map = bots.read_alias_map()
+	local pf = policy.check_dispatch_preflight(bots.preflight_request_for_route(route, task, {
+		task_type = task.task_type,
+		independent_review = task.independent_review == true or request.independent_review == true,
+		review_of = review_ref,
+		version = task.version or request.version,
+		cwd = task.cwd,
+		prompt = task.prompt,
+		impl_exists = impl_exists,
+		impl_state = impl_state,
+		impl_done = impl_done,
+		impl_task_type = impl_task_type,
+		impl_cwd = impl_cwd,
+		impl_version = impl_version,
+		impl_bot = impl_bot,
+		impl_model = impl_model,
+		impl_model_source = impl_model_source or "configured",
+		impl_model_chain = impl_chain,
+		bot = task.bot,
+		alias_map = alias_map,
+		profile_id = eff_profile_id,
+	}))
+	local candidates: { delivery.CandidateRoute } = {}
+	if not pf.allowed and pf.is_independent_review and impl_bot then
+		candidates = bots.candidate_routes(impl_bot, task.bot, {
+			review_of = review_ref,
+			version = pf.impl_version,
+			impl_model = impl_model,
+			impl_model_source = impl_model_source or "configured",
+			impl_model_chain = impl_chain,
+			require_hard_readonly = task.require_hard_readonly == true or route.read_only_intent,
+			skip_ref_check = review_ref == nil,
+			alias_map = alias_map,
+		})
+	end
+	return pf, candidates, route
+end
+
 function jobs.launch(
 	cx: any,
 	request: any,
 	dispatcher: string?,
 	token: string,
 	alive: () -> boolean,
-	respond: (any) -> boolean
+	respond: (any, any?) -> boolean
 )
 	local id = request.job_id
 	if type(id) ~= "string" or not id:match("^[%w_-]+$") then error("无效任务 ID") end
@@ -289,24 +893,93 @@ function jobs.launch(
 		table.insert(ancestors, dispatcher)
 		depth = (job.depth or 0) + 1
 	end
+	local launch_configs: { any } = {}
 	for i, task in request.tasks do
 		if not policy.model(task.model) or not policy.model(task.fallback_model) then error("模型名称无效") end
-		local config, err = bots.read_json(task.bot)
+		local req_profile = task.route_profile or request.route_profile
+		if req_profile ~= nil and type(req_profile) ~= "string" then error("route_profile 须为字符串") end
+		local config, err, raw_config, eff_profile_id = bots.read_json_for_profile(task.bot, req_profile)
 		if err then error(err) end
-		local agent = config.agent or "omp"
+		local pf, candidates, route = jobs.preflight_task(task, request, config, raw_config, eff_profile_id)
+		if not pf.allowed then
+			local summary_err = if #pf.reasons > 0
+				then table.concat(pf.reasons, "；")
+				else "派单未通过策略预检"
+			local cand_json: { any } = {}
+			for _, c in candidates do
+				table.insert(cand_json, {
+					profile_id = c.profile_id,
+					profile_name = c.profile_name,
+					impl_bot = c.impl_bot,
+					review_bot = c.review_bot,
+					impl_model = c.impl_model,
+					review_model = c.review_model,
+					read_only_enforcement = c.read_only_enforcement,
+					active = c.active,
+				})
+			end
+			respond({
+				ok = false,
+				error = summary_err,
+				code = pf.code,
+				bot = task.bot,
+				reasons = tern.json.array(pf.reasons),
+				conditions = tern.json.array(pf.conditions),
+				next_steps = tern.json.array(pf.next_steps),
+				candidate_routes = tern.json.array(cand_json),
+				read_only_intent = pf.read_only_intent,
+				read_only_enforcement = pf.read_only_enforcement,
+				require_hard_readonly = pf.require_hard_readonly,
+				profile_id = eff_profile_id,
+			}, cx)
+			return
+		end
+		local agent = route.agent
 		local file = root .. id .. "-" .. i .. "-" .. task.bot .. ".md"
+		-- Default legacy requests without engineering flags to explicit "chat" (not_required for delivery).
+		local eff_task_type = task.task_type
+			or (
+				if task.review_of ~= nil or task.independent_review == true
+					then "review"
+					elseif task.rework_of ~= nil then "implement"
+					else "chat"
+			)
+		local req_rt = if task.requires_runtime_test ~= nil
+			then task.requires_runtime_test == true
+			else (eff_task_type == "review")
+		launch_configs[i] = {
+			config = config,
+			raw = raw_config,
+			profile_id = eff_profile_id,
+			pf = pf,
+			route = route,
+		}
 		job.tasks[i] = {
 			bot = task.bot,
 			cwd = task.cwd or bots.dir(task.bot),
-			model = task.model or config.model,
+			model = route.model,
 			explicit_model = task.model,
 			reuse_pane = task.pane,
 			agent = agent,
 			keep_pane = task.keep_pane == true,
-			read_only = config.readOnly == true and bots.capabilities(agent).read_only,
+			read_only = pf.read_only_intent and pf.read_only_enforcement == "tool_restricted",
+			read_only_intent = pf.read_only_intent,
+			read_only_enforcement = pf.read_only_enforcement,
+			require_hard_readonly = pf.require_hard_readonly,
+			requires_runtime_test = req_rt,
+			effective_mcp_policy = route.effective_mcp_policy,
+			effective_tools = if route.effective_tools then tern.json.array(route.effective_tools) else nil,
+			auto_fallback_enabled = route.auto_fallback_enabled,
+			auto_chain = tern.json.array(route.auto_chain),
+			task_type = eff_task_type,
+			version = task.version or pf.impl_version,
+			profile_id = eff_profile_id,
+			route_profile = req_profile,
+			review_of = task.review_of,
+			rework_of = task.rework_of,
+			verify_of = task.verify_of,
 			identity = bots.new_session_id(),
-			fallback_model = task.fallback_model
-				or (if bots.fallback_agent(config) == agent then bots.fallback_model(config) else nil),
+			fallback_model = route.fallback_model,
 			state = "queued",
 			done = false,
 			output_file = file,
@@ -322,17 +995,18 @@ function jobs.launch(
 		local remaining = #job.tasks
 		local results = {}
 		local failed = false
-		local function ack(i, item)
+		local function ack(i, item, ack_cx)
 			results[i] = item or job.tasks[i]
 			if not item then failed = true end
 			remaining -= 1
 			if remaining == 0 then
+				-- Always respond with the fresh WindowCx from the completing await, never the stale create() cx.
 				local written = respond({
 					job_id = id,
 					async = true,
 					results = results,
 					error = if failed then "部分启动写入失败，请检查原任务" else nil,
-				}, active)
+				}, ack_cx)
 				if not written or failed then
 					for _, r in results do
 						if r.pane then ctx.saved(r.pane, false) end
@@ -353,7 +1027,19 @@ function jobs.launch(
 				identity = t.identity,
 				output_file = t.output_file,
 				reply_file = t.reply_file,
-				ack = function(item) ack(i, item) end,
+				read_only_intent = t.read_only_intent == true,
+				task_type = t.task_type,
+				version = t.version,
+				review_of = t.review_of,
+				verify_of = t.verify_of,
+				requires_runtime_test = t.requires_runtime_test == true,
+				auto_fallback_enabled = t.auto_fallback_enabled == true,
+				model_chain = {},
+				host_observed_models = {},
+				host_init_model = nil,
+				fallback_used = false,
+				delivery_rev = 0,
+				ack = function(item, ack_cx) ack(i, item, ack_cx) end,
 			}
 			local ok, why = pcall(function()
 				if
@@ -365,23 +1051,55 @@ function jobs.launch(
 				then
 					error("派单窗口或会话已变化")
 				end
-				local cfg, problem = bots.read_json(t.bot)
+				local cfg, problem, raw_cfg = bots.read_json_for_profile(t.bot, t.route_profile)
+				local lc = launch_configs[i]
+				local re_route = bots.resolve_route(cfg, raw_cfg, request.tasks[i], false, t.profile_id)
 				if
 					problem
-					or (cfg.agent or "omp") ~= t.agent
-					or (cfg.readOnly == true and bots.capabilities(t.agent).read_only) ~= t.read_only
+					or re_route.agent ~= t.agent
+					or re_route.read_only_enforcement ~= t.read_only_enforcement
+					or policy.chain_signature(re_route.auto_chain)
+						~= policy.chain_signature(if lc and lc.route then lc.route.auto_chain else nil)
 				then
-					error("配置异常或 Agent 权限已变更")
+					error("配置异常、权限或自动回退路线已变更")
 				end
+				-- Explicit forbid-write direct-reply contract for all read-only intent dispatches.
 				local prompt = request.tasks[i].prompt
 					.. (
-						if t.read_only
-							then "\n\n【只读派单】直接回复完整结论，无需写文件。"
+						if t.read_only_intent
+							then "\n\n【只读派单契约】禁止创建、修改、删除任何文件或执行写入操作；直接回复完整结论，无需写文件。"
 							else "\n\n【异步派单】完整交付写入 `"
 								.. t.output_file
 								.. "`，最后回复摘要和文件路径。"
 					)
-				local sid = ctx.start(active, t, prompt, request.anchor, tr)
+				if t.task_type == "review" or t.task_type == "verify" then
+					local check_type = if t.task_type == "verify" then "runtime_test" else "static_review"
+					local ref_note = if type(t.review_of) == "table" and t.review_of.job_id
+						then "\n- 关联实现：" .. tostring(t.review_of.job_id) .. " #" .. tostring(
+							t.review_of.index or 1
+						) .. (if t.review_of.version then " · 版本 " .. tostring(t.review_of.version) else "")
+						else ""
+					if t.task_type == "verify" and type(t.verify_of) == "table" and t.verify_of.job_id then
+						ref_note ..= "\n- 关联独立复审：" .. tostring(t.verify_of.job_id) .. " #" .. tostring(
+							t.verify_of.index or 1
+						) .. (if t.verify_of.version then " · 版本 " .. tostring(t.verify_of.version) else "") .. (if t.verify_of.attempt
+							then " · attempt " .. tostring(t.verify_of.attempt)
+							else "")
+					end
+					local open_blockers_note = if t.task_type == "review" then format_open_blockers_note(t, id) else ""
+					local ver_line = if t.version then tostring(t.version) else "<version>"
+					prompt ..= "\n\n【交付回执契约】本轮终态回复末尾须附单个 ```tern-delivery JSON 代码块（不含密钥/凭据）：" .. "\n- job_id: " .. id .. "，index: " .. tostring(
+						i
+					) .. "，version: " .. ver_line .. "，check_type: " .. check_type .. ref_note .. open_blockers_note .. '\n- 格式：{"schema":"tern-delivery/v1","job_id":"' .. id .. '","index":' .. tostring(
+						i
+					) .. ',"version":"' .. ver_line .. '","status":"review_blocked|passed|pending_verification|pending_confirm|unverified|undetermined","check_type":"' .. check_type .. (if t.task_type
+							== "verify"
+						then '","runtime_test_done":true,"runtime_test_result":"passed|failed|inconclusive'
+						else '"') .. ',"blockers":[{"id":"b1","severity":"high|medium|low","status":"open|resolved","summary":"...","file":"..."}],"evidence":[{"label":"...","ref":"' .. id .. "#" .. tostring(
+						i
+					) .. '"}],"next_owner":"..."}'
+				end
+				local sid = ctx.start(active, t, prompt, request.anchor, tr, lc)
 				t.pane = tr.pane
 				tracks[tr.pane] = tr
 				transition(tr, { state = "working", done = false, sid = sid, started_at = os.time() })
