@@ -1024,6 +1024,13 @@ local function details(d: any): any
 						else ""))
 					else "旧记录未包含项目路径",
 			}),
+			btn("交接…", "task-handoff-open", {
+				icon = "send",
+				disabled = not row.cwd,
+				title = if row.cwd
+					then "生成可预览、可删改的同项目会话交接包（不含私钥、记忆与历史授权）"
+					else "旧记录未包含项目路径，无法核验同项目交接边界",
+			}),
 		}),
 		note(
 			"Diff 归属："

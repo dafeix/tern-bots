@@ -6,6 +6,7 @@ local bots = require("./lib/bots")
 local state = require("./lib/window-state")
 local session_state = require("./lib/session_state")
 local intercom = require("./lib/intercom")
+local handoff = require("./lib/handoff")
 local delegate = require("./blocks/delegate-window")
 local keys = session_state.keys
 local folder_tail = session_state.folder_tail
@@ -4135,6 +4136,136 @@ tern.route.link(function(link: any, cx: WindowCx)
 			end)
 			if not ok_run then cx:toast("error", "事项操作失败", tostring(run_err)) end
 		end
+	elseif payload.op == "handoff" then
+		local ok3, err3 = pcall(function()
+			local pane_id = payload.target_pane
+			local job_id = payload.job_id
+			local index = tonumber(payload.index)
+			local raw_text = payload.text
+			if type(pane_id) ~= "number" then error("缺少目标分块编号", 0) end
+			if type(job_id) ~= "string" or not string.match(job_id, "^[A-Za-z0-9_%-]+$") then
+				error("任务编号无效", 0)
+			end
+			if not index or index < 1 or math.floor(index) ~= index then error("任务序号无效", 0) end
+			if type(raw_text) ~= "string" or not string.find(raw_text, "%S") then error("交接内容为空", 0) end
+			local src_proj = handoff.normalize_project_path(payload.project)
+			if not src_proj then error("交接包缺少有效的源项目路径", 0) end
+			local e = live_entry(cx, pane_id)
+			if not e then error("找不到目标会话分块 #" .. tostring(pane_id), 0) end
+			local target: handoff.TargetCandidate = {
+				pane = e.pane,
+				bot = e.bot,
+				cwd = e.cwd,
+				state = e.state,
+				busy = e.busy == true,
+				parked = e.parked == true,
+				dispatch = e.dispatch == true,
+				tab = e.tab,
+				model = e.model or e.launched_model,
+				agent = e.agent,
+			}
+			local t_check = handoff.check_target({ project = src_proj } :: any, target)
+			if not t_check.ok then error(t_check.reason or "目标会话不可接收交接", 0) end
+			local snap: any = if type(payload.snapshot) == "table" then payload.snapshot else nil
+			if snap then
+				local job_path = bots.ROOT .. "/.jobs/" .. job_id .. ".json"
+				local latest_task: any = nil
+				if tern.fs.exists(job_path) then
+					local ok_j, decoded = pcall(
+						function() return tern.json.decode(tern.fs.read(job_path, 16777216)) end
+					)
+					if ok_j and type(decoded) == "table" and type(decoded.tasks) == "table" then
+						local rt = decoded.tasks[index]
+						if type(rt) == "table" then
+							latest_task = table.clone(rt)
+							latest_task.job_id = job_id
+							latest_task.index = index
+							if type(rt.output_file) == "string" and rt.output_file ~= "" then
+								latest_task.artifact_exists = tern.fs.exists(rt.output_file)
+							end
+						end
+					end
+				end
+				-- Re-run freshness check against current disk job record before sending; never auto-rewrite content.
+				local fresh = handoff.recheck_freshness(
+					{ project = src_proj, snapshot = snap } :: any,
+					latest_task,
+					nil,
+					{ disk_only = true }
+				)
+				if fresh.needs_recheck then
+					local confirmed = payload.recheck_confirmed == true
+						and type(payload.expected_freshness_fp) == "string"
+						and payload.expected_freshness_fp == fresh.fingerprint
+					if not confirmed then
+						error(
+							"任务状态已变化或缺少证据，请返回重新核对后再发送："
+								.. table.concat(fresh.reasons, "；"),
+							0
+						)
+					end
+				end
+			end
+			local now_ms = tern.now()
+			local hop_ok, thread_id, hop, hop_err =
+				ic_store.check_hop(nil, "面板", target.bot, nil, target.pane, now_ms)
+			if not hop_ok or not thread_id or not hop then
+				error(hop_err or "对讲护栏拦截，未发送交接包", 0)
+			end
+			local formatted =
+				intercom.format_message("面板", nil, thread_id, hop, intercom.MAX_HOPS, raw_text, false, false)
+			local ask_ok, ask_err = pcall(function() cx.agents:ask(target.pane, formatted) end)
+			if not ask_ok then error(tostring(ask_err), 0) end
+			local tsid = current_session_id(cx)
+			local pmap = read_parent_map()
+			local parent_pane = pmap[tostring(target.pane)]
+			local log_entry = handoff.build_log_entry(
+				{
+					job_id = job_id,
+					index = index,
+					project = src_proj,
+					snapshot = snap or { version = if type(payload.version) == "string" then payload.version else nil },
+					fields = {},
+				} :: any,
+				{
+					thread_id = thread_id,
+					hop = hop,
+					max_hops = intercom.MAX_HOPS,
+					from_label = "面板",
+					from_pane = nil,
+					to_bot = target.bot,
+					to_pane = target.pane,
+					parent_pane = parent_pane,
+					session = tsid,
+					tab = target.tab,
+					recheck_confirmed = payload.recheck_confirmed == true,
+				}
+			)
+			if type(payload.fields_count) == "number" then log_entry.fields_count = payload.fields_count end
+			append_intercom_log(log_entry)
+			ic_store.record({
+				req_id = ic_store.next_req_id(),
+				session = tsid,
+				tab = target.tab,
+				from_bot = nil,
+				from_pane = nil,
+				to_bot = target.bot,
+				to_pane = target.pane,
+				thread_id = thread_id,
+				hop = hop,
+				text = tostring(log_entry.text),
+				now_ms = now_ms,
+				ttl_ms = intercom.ACTIVITY_TTL_MS,
+			})
+			sync_live_snapshot(cx)
+			schedule_intercom_prune(cx)
+			cx:toast(
+				"success",
+				"已发送交接包",
+				target.bot .. " #" .. tostring(target.pane) .. "（正文未写入流水）"
+			)
+		end)
+		if not ok3 then cx:toast("error", "交接包未发送", tostring(err3)) end
 	end
 	return { handled = true }
 end)

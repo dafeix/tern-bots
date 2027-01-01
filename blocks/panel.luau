@@ -13,6 +13,7 @@ local team_policy = require("../lib/team_policy")
 local delivery_lib = require("../lib/delivery")
 local task_view = require("../lib/task_view")
 local tasks = require("./tasks")
+local handoff = require("../lib/handoff")
 local runtime = require("./runtime")
 local ui_kit = require("../lib/ui_kit")
 local session_state = require("../lib/session_state")
@@ -39,6 +40,7 @@ local PROFILE_NOTE_FIELD = "profilenote"
 local HISTORY_QUERY_FIELD = "histquery"
 local DCHECK_PROMPT_FIELD = "dcheckprompt"
 local DCHECK_VER_FIELD = "dcheckver"
+local HANDOFF_FIELD_PREFIX = "hoff_"
 -- No `name:`: Pi then names the skill after its folder, so two new skills never collide.
 local NEW_SKILL_TEXT = "---\ndescription: \n---\n\n# Steps\n"
 local function is_field(ev_id: string?, suffix: string): boolean
@@ -1952,6 +1954,134 @@ local function open_dispatch_check_dialog(s: any, opts: any)
 	evaluate_dispatch_check(d)
 	s.dialog = d
 	set_focus(s, DCHECK_PROMPT_FIELD)
+end
+
+local function collect_handoff_targets(s: any): { handoff.TargetCandidate }
+	local out: { handoff.TargetCandidate } = {}
+	for name, entries in (s.live or {}) do
+		if type(entries) == "table" then
+			for _, e in entries do
+				if type(e) == "table" and type(e.pane) == "number" then
+					table.insert(out, {
+						pane = e.pane,
+						bot = if type(e.bot) == "string" and e.bot ~= "" then e.bot else name,
+						cwd = if type(e.cwd) == "string" then e.cwd else nil,
+						state = if type(e.state) == "string" then e.state else nil,
+						busy = e.busy == true,
+						parked = e.parked == true,
+						dispatch = e.dispatch == true,
+						tab = if type(e.tab) == "number" then e.tab else nil,
+						model = if type(e.model) == "string" then e.model else nil,
+						agent = if type(e.agent) == "string" then e.agent else nil,
+					})
+				end
+			end
+		end
+	end
+	return out
+end
+
+local function find_git_summary_for_cwd(s: any, cwd: string?): handoff.GitSummary?
+	local norm = handoff.normalize_project_path(cwd)
+	if not norm then return nil end
+	for _, entries in (s.live or {}) do
+		if type(entries) == "table" then
+			for _, e in entries do
+				if type(e) == "table" and handoff.normalize_project_path(e.cwd) == norm and type(e.git) == "table" then
+					local g = e.git
+					return {
+						branch = if type(g.branch) == "string" then g.branch else nil,
+						files = tonumber(g.files),
+						adds = tonumber(g.adds),
+						dels = tonumber(g.dels),
+						-- Live git status reflects the working tree, not proven task attribution.
+						attribution = "unconfirmed",
+					}
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function find_handoff_target(targets: { handoff.TargetCandidate }, pane: number?): handoff.TargetCandidate?
+	if pane == nil then return nil end
+	for _, t in targets do
+		if t.pane == pane then return t end
+	end
+	return nil
+end
+
+local function sync_handoff_fields(d: any)
+	if not d or not d.draft or not d.tf_fields then return end
+	for _, f in d.draft.fields do
+		local fld = d.tf_fields[f.key]
+		if fld then handoff.set_field_value(d.draft, f.key, fld.text) end
+	end
+end
+
+local function refresh_task_for_handoff(s: any, job_id: string, index: number): any?
+	local td = s.tasks
+	if td and td.cache then
+		local existing = task_view.locate(s, job_id, index)
+		if existing and existing.job and existing.job.source and td.cache[existing.job.source] then
+			td.cache[existing.job.source].checked_at = nil
+		end
+		pcall(task_view.refresh, s)
+	end
+	return task_view.locate(s, job_id, index)
+end
+
+local function sort_handoff_targets(draft: handoff.Draft, targets: { handoff.TargetCandidate })
+	table.sort(targets, function(a: handoff.TargetCandidate, b: handoff.TargetCandidate)
+		local ok_a = handoff.check_target(draft, a).ok
+		local ok_b = handoff.check_target(draft, b).ok
+		if ok_a ~= ok_b then return ok_a end
+		local norm_src = handoff.normalize_project_path(draft.project)
+		local same_a = norm_src ~= nil and handoff.normalize_project_path(a.cwd) == norm_src
+		local same_b = norm_src ~= nil and handoff.normalize_project_path(b.cwd) == norm_src
+		if same_a ~= same_b then return same_a end
+		return a.pane < b.pane
+	end)
+end
+
+local function open_handoff_dialog(s: any, row: any)
+	local latest = refresh_task_for_handoff(s, row.job_id, row.index) or row
+	local draft = handoff.build_draft(latest, find_git_summary_for_cwd(s, latest.cwd), {
+		all_rows_by_key = if s.tasks then s.tasks.by_key else nil,
+		now = os.time(),
+	})
+	local tf_fields: { [string]: tf.Field } = {}
+	for _, f in draft.fields do
+		tf_fields[f.key] = tf.new(f.value)
+	end
+	local targets = collect_handoff_targets(s)
+	sort_handoff_targets(draft, targets)
+	local picked_pane: number? = if #targets > 0 then targets[1].pane else nil
+	s.dialog = {
+		kind = "handoff",
+		draft = draft,
+		tf_fields = tf_fields,
+		targets = targets,
+		target_pane = picked_pane,
+		err = nil,
+	}
+	set_focus(s, nil)
+end
+
+local function recheck_handoff_dialog(s: any, d: any)
+	sync_handoff_fields(d)
+	local latest = refresh_task_for_handoff(s, d.draft.job_id, d.draft.index)
+	d.draft.freshness = handoff.recheck_freshness(d.draft, latest, if s.tasks then s.tasks.by_key else nil)
+	if d.draft.confirmed_recheck_fp and d.draft.confirmed_recheck_fp ~= d.draft.freshness.fingerprint then
+		d.draft.confirmed_recheck_fp = nil
+	end
+	d.targets = collect_handoff_targets(s)
+	sort_handoff_targets(d.draft, d.targets)
+	if d.target_pane and not find_handoff_target(d.targets, d.target_pane) then
+		d.target_pane = if #d.targets > 0 then d.targets[1].pane else nil
+	end
+	d.err = nil
 end
 
 local function render_health_strip(s: any): any
@@ -4474,6 +4604,145 @@ local function build_layer(s: any): any?
 				btn("", "dlg-close", { key = "end", variant = "ghost", size = "sm", icon = "x", title = "关闭" }),
 			}),
 		})
+	elseif d.kind == "handoff" then
+		sync_handoff_fields(d)
+		local draft: handoff.Draft = d.draft
+		local fresh = draft.freshness
+		local body: { any } = {}
+		if fresh and fresh.needs_recheck and #fresh.reasons > 0 then
+			table.insert(
+				body,
+				ui_kit.banner(ui, "warn", {
+					key = "hoff-recheck",
+					wrap = true,
+					text = "需要重新核对：\n- " .. table.concat(fresh.reasons, "\n- "),
+				})
+			)
+		end
+		table.insert(
+			body,
+			ui.el("div", { key = "hoff-auth", class = "tb-delivery-card" }, {
+				ui.el("span", { class = "tb-label", text = "只读规则说明" }),
+				ui.el("div", { class = "tb-note tb-wrap", text = handoff.AUTHORIZATION_NOTICE }),
+			})
+		)
+		if d.err then
+			table.insert(body, ui_kit.banner(ui, "error", { key = "hoff-err", wrap = true, text = d.err }))
+		end
+		table.insert(
+			body,
+			ui.el("span", { class = "tb-label", text = "接收会话（仅允许同项目且空闲）" })
+		)
+		local targets: { handoff.TargetCandidate } = d.targets or {}
+		local selected_target = find_handoff_target(targets, d.target_pane)
+		if #targets == 0 then
+			table.insert(
+				body,
+				ui.el("div", { class = "tb-note tb-wrap", text = "当前没有在线的 Bot 会话。" })
+			)
+		else
+			local chips: { any } = {}
+			for _, t in targets do
+				local tc = handoff.check_target(draft, t)
+				local tag = if tc.ok
+					then "可发送"
+					elseif tc.code == "CROSS_PROJECT" then "跨项目"
+					elseif tc.code == "TARGET_BUSY" then tostring(t.state or "非空闲")
+					else "不可用"
+				local tail = if t.cwd then folder_tail(t.cwd) else "目录未知"
+				table.insert(
+					chips,
+					ui.el("button", {
+						key = "hofftgt:" .. tostring(t.pane),
+						class = "tb-tpl-chip" .. (if d.target_pane == t.pane then " on" else ""),
+						title = tc.reason or (t.bot .. " #" .. tostring(t.pane) .. " · " .. tail),
+						actions = { click = "hoff-target=" .. tostring(t.pane) },
+					}, {
+						ui.el("span", {
+							text = t.bot .. " #" .. tostring(t.pane) .. " · " .. tail .. " · " .. tag,
+						}),
+					})
+				)
+			end
+			table.insert(body, ui.el("div", { class = "tb-mem-tabs" }, chips))
+		end
+		local t_check = handoff.check_target(draft, selected_target)
+		if not t_check.ok then
+			table.insert(
+				body,
+				ui.el(
+					"div",
+					{ key = "hoff-tgt-err", class = "tb-err tb-wrap", text = t_check.reason or "目标不可用" }
+				)
+			)
+		end
+		for _, f in draft.fields do
+			local fld_key = HANDOFF_FIELD_PREFIX .. f.key
+			local field_kids: { any } = {
+				ui.el("div", { class = "tb-toolbar tb-wrap" }, {
+					btn((if f.enabled then "☑ " else "☐ ") .. f.label, "hoff-toggle=" .. f.key, {
+						variant = "ghost",
+						size = "sm",
+						title = "勾选保留或取消移除该项",
+					}),
+					if f.hint
+						then ui.el("span", { class = "tb-note tb-wrap", text = f.hint })
+						else ui.el("span", { text = "" }),
+				}),
+			}
+			if f.enabled then
+				table.insert(
+					field_kids,
+					ui.node("editor", {
+						key = fld_key,
+						text = d.tf_fields[f.key].text,
+						cursor = tf.utf16(d.tf_fields[f.key]),
+						maxLines = 4,
+						placeholder = "编辑" .. f.label .. "…",
+					})
+				)
+			end
+			table.insert(body, ui.el("div", { key = "hf_" .. f.key, class = "tb-field" }, field_kids))
+		end
+		table.insert(
+			body,
+			ui.el("div", { key = "hoff-preview", class = "tb-delivery-card" }, {
+				ui.el("span", { class = "tb-label", text = "最终发送预览（发送内容与此一致）" }),
+				ui.el("div", { class = "tb-note tb-wrap", text = handoff.render_message(draft) }),
+			})
+		)
+		local foot = ui.el("div", { key = "foot", class = "tb-foot wrap" }, {
+			btn("取消", "dlg-close", { title = "取消并不写入任何记录" }),
+			btn(
+				"刷新核对",
+				"hoff-recheck",
+				{ icon = "refresh", title = "重新读取任务与目标状态（不改写草稿）" }
+			),
+			btn("发送交接包", "hoff-submit", {
+				variant = "primary",
+				icon = "send",
+				disabled = not t_check.ok or handoff.count_enabled_fields(draft) == 0,
+				title = if not t_check.ok
+					then (t_check.reason or "目标不可用")
+					elseif handoff.count_enabled_fields(draft) == 0 then "请至少保留一项非空内容"
+					else "发送当前预览内容给所选空闲会话",
+			}),
+		})
+		return ui.col({
+			ui.node("overlay", {
+				key = "dlg",
+				head = "会话交接包",
+				icon = "send",
+				size = "md",
+				modal = true,
+				["end"] = "layer.dlg.end",
+				foot = "layer.dlg.foot",
+			}, {
+				ui.node("scroll", { key = "form", class = "tb-health-modal-scroll" }, body),
+				foot,
+				btn("", "dlg-close", { key = "end", variant = "ghost", size = "sm", icon = "x", title = "关闭" }),
+			}),
+		})
 	elseif d.kind == "profile-manage" then
 		local plist = s.profiles or {}
 		local sel_def: bots.ProfileSummary? = nil
@@ -5763,6 +6032,9 @@ local panel: BlockDef<any> = {
 				target = "layer.dlg.form.dcpf.dcheckprompt"
 			elseif req == DCHECK_VER_FIELD then
 				target = "layer.dlg.form.dcvf.dcheckver"
+			elseif string.sub(req, 1, #HANDOFF_FIELD_PREFIX) == HANDOFF_FIELD_PREFIX then
+				local hf_key = string.sub(req, #HANDOFF_FIELD_PREFIX + 1)
+				target = "layer.dlg.form.hf_" .. hf_key .. "." .. req
 			elseif req == HISTORY_QUERY_FIELD then
 				target = "layer.dlg.hfind.histquery"
 			elseif req == "feishu-find" then
@@ -5842,6 +6114,25 @@ local panel: BlockDef<any> = {
 					local handled = tf.key(d.version, k, false)
 					if d.version.text ~= before then evaluate_dispatch_check(d) end
 					return handled
+				end
+				return true
+			elseif d.kind == "handoff" then
+				if
+					type(s.focus) == "string"
+					and string.sub(s.focus, 1, #HANDOFF_FIELD_PREFIX) == HANDOFF_FIELD_PREFIX
+				then
+					local hf_key = string.sub(s.focus, #HANDOFF_FIELD_PREFIX + 1)
+					local fld = d.tf_fields and d.tf_fields[hf_key]
+					if fld then
+						if k.name == "enter" then
+							local changed = tf.insert(fld, "\n")
+							if changed then handoff.set_field_value(d.draft, hf_key, fld.text) end
+							return changed
+						end
+						local changed = tf.key(fld, k, true)
+						if changed then handoff.set_field_value(d.draft, hf_key, fld.text) end
+						return changed
+					end
 				end
 				return true
 			elseif d.kind == "launch" then
@@ -6140,6 +6431,13 @@ local panel: BlockDef<any> = {
 					cx:render()
 					return
 				end
+			elseif raw_act == "task-handoff-open" then
+				local row = task_view.selected(s)
+				if row then
+					open_handoff_dialog(s, row)
+					cx:render()
+					return
+				end
 			end
 			local window = s.window
 			if
@@ -6194,6 +6492,16 @@ local panel: BlockDef<any> = {
 				s.focus = DCHECK_PROMPT_FIELD
 			elseif is_field(ev.id, DCHECK_VER_FIELD) then
 				s.focus = DCHECK_VER_FIELD
+			elseif s.dialog and s.dialog.kind == "handoff" then
+				local matched: string? = nil
+				for _, f in s.dialog.draft.fields do
+					local fk = HANDOFF_FIELD_PREFIX .. f.key
+					if is_field(ev.id, fk) then
+						matched = fk
+						break
+					end
+				end
+				s.focus = matched or ev.id
 			elseif s.dialog and s.dialog.kind == "history" and is_field(ev.id, HISTORY_QUERY_FIELD) then
 				s.focus = HISTORY_QUERY_FIELD
 			elseif s.dialog and s.dialog.kind == "feishu-add" and is_field(ev.id, "feishu-find") then
@@ -6261,6 +6569,15 @@ local panel: BlockDef<any> = {
 				multiline = true
 			elseif s.dialog and s.dialog.kind == "dispatch-check" and is_field(ev.id, DCHECK_VER_FIELD) then
 				target_field = s.dialog.version
+			elseif s.dialog and s.dialog.kind == "handoff" then
+				for _, f in s.dialog.draft.fields do
+					local fk = HANDOFF_FIELD_PREFIX .. f.key
+					if is_field(ev.id, fk) then
+						target_field = s.dialog.tf_fields[f.key]
+						multiline = true
+						break
+					end
+				end
 			elseif
 				s.dialog
 				and (
@@ -6559,6 +6876,97 @@ local panel: BlockDef<any> = {
 			evaluate_dispatch_check(s.dialog)
 		elseif act == "dcheck-recheck" and s.dialog then
 			evaluate_dispatch_check(s.dialog)
+		elseif act == "hoff-target" and val and s.dialog and s.dialog.kind == "handoff" then
+			local pane_num = tonumber(val)
+			if pane_num and find_handoff_target(s.dialog.targets or {}, pane_num) then
+				s.dialog.target_pane = pane_num
+				s.dialog.err = nil
+			end
+		elseif act == "hoff-toggle" and val and s.dialog and s.dialog.kind == "handoff" then
+			sync_handoff_fields(s.dialog)
+			handoff.toggle_field(s.dialog.draft, val)
+			s.dialog.err = nil
+		elseif act == "hoff-recheck" and s.dialog and s.dialog.kind == "handoff" then
+			recheck_handoff_dialog(s, s.dialog)
+		elseif act == "hoff-submit" and s.dialog and s.dialog.kind == "handoff" then
+			local d = s.dialog
+			sync_handoff_fields(d)
+			local latest = refresh_task_for_handoff(s, d.draft.job_id, d.draft.index)
+			d.targets = collect_handoff_targets(s)
+			local target = find_handoff_target(d.targets, d.target_pane)
+			local prep = handoff.prepare_send(d.draft, latest, target, {
+				all_rows_by_key = if s.tasks then s.tasks.by_key else nil,
+				confirmed_fp = d.draft.confirmed_recheck_fp,
+			})
+			if not prep.ok then
+				if prep.needs_confirm and prep.freshness and target then
+					local locked_fp = prep.freshness.fingerprint
+					local detail = "检测到以下变化或证据缺口，交接内容不会自动改写：\n- "
+						.. table.concat(prep.freshness.reasons, "\n- ")
+						.. "\n\n确认按当前预览内容发送给 "
+						.. target.bot
+						.. " (#"
+						.. tostring(target.pane)
+						.. ")？"
+					confirm_action(s, "需要重新核对后发送？", detail, "确认仍要发送", function()
+						if s.dialog ~= d then return end
+						sync_handoff_fields(d)
+						local cur_latest = refresh_task_for_handoff(s, d.draft.job_id, d.draft.index)
+						d.targets = collect_handoff_targets(s)
+						local cur_target = find_handoff_target(d.targets, d.target_pane)
+						local recheck_prep = handoff.prepare_send(d.draft, cur_latest, cur_target, {
+							all_rows_by_key = if s.tasks then s.tasks.by_key else nil,
+							confirmed_fp = locked_fp,
+						})
+						if not recheck_prep.ok then
+							d.err = recheck_prep.reason or "发送前复核未通过"
+							return
+						end
+						handoff.confirm_recheck(d.draft, locked_fp)
+						local disk_fresh = handoff.recheck_freshness(d.draft, cur_latest, nil, { disk_only = true })
+						local final_target = cur_target :: handoff.TargetCandidate
+						local payload = {
+							op = "handoff",
+							target_pane = final_target.pane,
+							target_bot = final_target.bot,
+							target_cwd = final_target.cwd,
+							job_id = d.draft.job_id,
+							index = d.draft.index,
+							project = d.draft.project,
+							text = recheck_prep.text,
+							version = d.draft.snapshot.version,
+							fields_count = handoff.count_enabled_fields(d.draft),
+							recheck_confirmed = true,
+							expected_freshness_fp = disk_fresh.fingerprint,
+							snapshot = d.draft.snapshot,
+						}
+						close_dialog(s)
+						dispatch_window(s, payload, ev.window)
+					end)
+				else
+					d.err = prep.reason or "无法发送交接包"
+				end
+			else
+				local final_target = target :: handoff.TargetCandidate
+				local disk_fresh = handoff.recheck_freshness(d.draft, latest, nil, { disk_only = true })
+				local payload = {
+					op = "handoff",
+					target_pane = final_target.pane,
+					target_bot = final_target.bot,
+					target_cwd = final_target.cwd,
+					job_id = d.draft.job_id,
+					index = d.draft.index,
+					project = d.draft.project,
+					text = prep.text,
+					version = d.draft.snapshot.version,
+					fields_count = handoff.count_enabled_fields(d.draft),
+					recheck_confirmed = d.draft.freshness.needs_recheck == true,
+					expected_freshness_fp = disk_fresh.fingerprint,
+					snapshot = d.draft.snapshot,
+				}
+				close_dialog(s)
+				dispatch_window(s, payload, ev.window)
+			end
 		elseif act == "dcheck-submit" and s.dialog and s.dialog.kind == "dispatch-check" then
 			local d = s.dialog
 			local prompt_text = string.match(d.prompt.text, "^%s*(.-)%s*$") or ""
