@@ -442,6 +442,8 @@ end
 
 function bots.profiles_store(): (profiles.Store, string?) return profiles.read(bots.ROOT) end
 
+function bots.profiles_signature(): string return profiles.signature(bots.ROOT) end
+
 function bots.profile_list(): ({ profiles.Summary }, string?)
 	local st, err = profiles.read(bots.ROOT)
 	return profiles.list(st), err

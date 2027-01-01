@@ -269,6 +269,31 @@ local function read_store_raw(root: string): (Store, string?, string?)
 	return empty_store(), err, nil
 end
 
+local function file_signature(root: string, file: string): string
+	local path = root .. "/" .. file
+	local checked, exists = pcall(tern.fs.exists, path)
+	if checked and not exists then return "missing" end
+	local ok, raw = pcall(tern.fs.read, path, MAX_BYTES + 1)
+	if not ok or type(raw) ~= "string" then return "err" end
+	local len = #raw
+	if len > MAX_BYTES then return "oversize:" .. tostring(len) end
+	local h1 = 2166136261
+	local h2 = 5381
+	for i = 1, len do
+		local b = string.byte(raw, i)
+		h1 = bit32.bxor(h1, b)
+		h1 = (bit32.lshift(h1, 24) + h1 * 403) % 4294967296
+		h2 = (h2 * 33 + b) % 4294967296
+	end
+	return string.format("%d:%08x:%08x", len, h1, h2)
+end
+
+-- Cheap fingerprint used by UI ticks to detect active/content changes
+-- (including same-second, same-length rewrites) without scanning bot.json files.
+function profiles.signature(root: string): string
+	return file_signature(root, FILE_NAME) .. "|" .. file_signature(root, JOURNAL_NAME)
+end
+
 function profiles.read(root: string): (Store, string?)
 	local st, err = read_store_raw(root)
 	return st, err

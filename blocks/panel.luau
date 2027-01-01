@@ -1267,6 +1267,8 @@ end
 local function reload_bots(s: any, periodic: boolean?, catalog: bots.SkillCatalog?, blob_cx: any?): boolean
 	local now = tern.now()
 	local next_due = now + 60000
+	-- Capture signature before reading files so concurrent changes are picked up on the next tick.
+	local prof_sig = bots.profiles_signature()
 	local items = bots.list(catalog)
 	apply_bot_order(items)
 	local watcher: string? = nil
@@ -1295,6 +1297,7 @@ local function reload_bots(s: any, periodic: boolean?, catalog: bots.SkillCatalo
 		end
 	end
 	s.bots_due = next_due
+	s.profiles_sig = prof_sig
 	local plist, perr = bots.profile_list()
 	local active_p = if perr then nil else select(1, bots.active_profile())
 	local changed = not window_state.equal(s.bots, items)
@@ -1876,6 +1879,47 @@ local function evaluate_dispatch_check(d: any)
 			alias_map = alias_map,
 		})
 		else {}
+end
+
+local function refresh_profiles_if_changed(s: any): boolean
+	if bots.profiles_signature() == s.profiles_sig then return false end
+	local changed = reload_bots(s, true)
+	local d = s.dialog
+	if d and d.kind == "profile-manage" then
+		local has_selected = false
+		if d.selected then
+			for _, p in (s.profiles or {}) do
+				if p.id == d.selected then
+					has_selected = true
+					break
+				end
+			end
+		end
+		local next_sel = if has_selected
+			then d.selected
+			elseif s.active_profile then s.active_profile.id
+			elseif s.profiles and #s.profiles > 0 then s.profiles[1].id
+			else nil
+		d.selected = next_sel
+		d.rows = if next_sel then bots.resolve_profile_matrix(next_sel) else bots.resolve_profile_matrix("")
+		d.err = s.profile_error
+		changed = true
+	elseif d and d.kind == "health-check" then
+		local diag = s.health_diag
+		local has_selected = d.selected_profile == "__none__"
+		if not has_selected and diag and diag.profiles then
+			for _, p in diag.profiles do
+				if p.id == d.selected_profile then
+					has_selected = true
+					break
+				end
+			end
+		end
+		if not has_selected then d.selected_profile = if diag and diag.active_id then diag.active_id else "__none__" end
+		if d.tab == "dispatch" then evaluate_dispatch_check(d) end
+		changed = true
+	end
+	return changed
 end
 
 local function pick_default_pair(s: any): (string?, string?)
@@ -5337,8 +5381,10 @@ local panel: BlockDef<any> = {
 				end
 				if not s.confirm then feishu.tick(s) end
 				delegate.tick(s)
+				local prof_changed = refresh_profiles_if_changed(s)
 				if not s.dialog and not s.confirm then
 					local changed = refresh_window(s, nil)
+					if prof_changed then changed = true end
 					if s.page == "tasks" and not s.tasks.retry_target and not s.tasks.settings then
 						changed = tasks.refresh(s) or changed
 						s.health_summary = task_view.board_summary(s, s.health_diag)
@@ -5358,6 +5404,8 @@ local panel: BlockDef<any> = {
 						if has_timed then break end
 					end
 					if changed or has_timed then s.cx:render() end
+				elseif prof_changed then
+					s.cx:render()
 				end
 				tick()
 			end)
@@ -6327,7 +6375,9 @@ local panel: BlockDef<any> = {
 			return
 		end
 		if ev.ev == "action" and ev.act == "window-state-changed" then
-			if refresh_window(s, if type(ev.value) == "string" then ev.value else ev.window) then cx:render() end
+			local changed = refresh_window(s, if type(ev.value) == "string" then ev.value else ev.window)
+			if refresh_profiles_if_changed(s) then changed = true end
+			if changed then cx:render() end
 			return
 		end
 		if ev.ev == "action" and ev.act == "mixed-result" and type(ev.value) == "string" then
