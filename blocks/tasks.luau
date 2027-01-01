@@ -172,19 +172,27 @@ local function delivery_tone(status: string?): string
 	return "info"
 end
 
+local function state_dot_tone(state: string, d_tone: string): string
+	if state == "working" then return "live" end
+	if state == "failed" or d_tone == "err" then return "err" end
+	if state == "waiting_input" or state == "timeout" or state == "lost" then return "warn" end
+	if state == "succeeded" and (d_tone == "ok" or d_tone == "warn") then return d_tone end
+	return "info"
+end
+
 local function task_row(row: any, checked: any): any
 	local state = view.state_label(row.state)
 	local d_label = row.delivery_label or view.delivery_label(row.delivery_status)
 	local d_tone = delivery_tone(row.delivery_status)
+	local dot_tone = state_dot_tone(row.state, d_tone)
 	local project = view.project(row)
-	local summary = row.bot
-		.. " · "
-		.. state
-		.. " · "
-		.. (if project then project:match("([^/]+)/?$") or project else "项目未知")
+	local project_name = if project then project:match("([^/]+)/?$") or project else "项目未知"
+	local bot_project = row.bot .. " · " .. project_name
+	local summary = row.bot .. " · " .. state .. " · " .. project_name
+	local duration = view.duration(row.started_at, if row.done then row.updated_at else os.time())
 	local meta = view.stamp(row.started_at)
 		.. " · "
-		.. view.duration(row.started_at, if row.done then row.updated_at else os.time())
+		.. duration
 		.. " · "
 		.. (if row.actual_model then "实际 " .. row.actual_model else "配置 " .. row.model)
 		.. (if row.version then " · v:" .. row.version else "")
@@ -195,12 +203,14 @@ local function task_row(row: any, checked: any): any
 		.. "/"
 		.. #row.job.rows
 		.. ")"
-	local text = if row.error and row.error ~= "" then row.error else (row.reply or "尚无回复")
-	if #text > 160 then
-		local cut = utf8.offset(text, 0, 161)
-		text = text:sub(1, (cut or 161) - 1) .. "…"
+	local raw_text = view.row_text(row)
+	local title_text = raw_text
+	if #title_text > 160 then
+		local cut = utf8.offset(title_text, 0, 161)
+		title_text = title_text:sub(1, (cut or 161) - 1) .. "…"
 	end
-	local title = summary .. " · " .. d_label .. "\n" .. meta .. "\n" .. text
+	local title = summary .. " · " .. d_label .. "\n" .. meta .. "\n" .. title_text
+	local line2 = duration .. " · " .. view.one_line(raw_text, 160)
 	local selected = checked and checked[row.key]
 	local selectable = checked and row.eligible
 	local action = if selectable then "task-check=" .. row.key elseif not checked then "task-detail=" .. row.key else nil
@@ -209,27 +219,36 @@ local function task_row(row: any, checked: any): any
 		elseif not selectable then "不可归档"
 		elseif selected then "取消勾选"
 		else "勾选"
+	local head_kids: { any } = {}
+	if checked then
+		table.insert(
+			head_kids,
+			ui.el("span", {
+				class = "tb-task-row-check",
+				text = if not selectable then "—" elseif selected then "☑" else "☐",
+			})
+		)
+	end
+	table.insert(head_kids, ui.el("span", { class = "tb-task-dot " .. dot_tone }))
+	table.insert(head_kids, ui.el("span", { class = "tb-task-row-title", text = bot_project }))
+	table.insert(head_kids, ui.el("span", { class = "tb-badge tb-delivery-badge " .. d_tone, text = d_label }))
+	table.insert(
+		head_kids,
+		ui.el("span", {
+			class = "tb-note tb-task-row-seq",
+			text = "#" .. tostring(row.index) .. (if row.archived then " · 已归档" else ""),
+		})
+	)
 	return ui.el("div", { key = row.key, class = "tb-list-item" }, {
 		ui.el("div", {
-			class = "tb-task-card" .. (if selected then " checked" elseif not action then " unavailable" else ""),
+			class = "tb-task-card tb-task-row-compact"
+				.. (if selected then " checked" elseif not action then " unavailable" else ""),
 			title = if checked then hint .. "：" .. title else title,
 			aria = row.bot .. "，" .. state .. "，" .. d_label .. "，" .. hint,
 			actions = if action then { click = action } else nil,
 		}, {
-			ui.el("div", { class = "tb-wrap tb-task-head" }, {
-				ui.el("span", {
-					text = (
-						if not checked then "" elseif not selectable then "— " elseif selected then "☑ " else "☐ "
-					) .. summary,
-				}),
-				ui.el("span", { class = "tb-badge tb-delivery-badge " .. d_tone, text = d_label }),
-				ui.el("span", {
-					class = "tb-note",
-					text = " #" .. tostring(row.index) .. (if row.archived then " · 已归档" else ""),
-				}),
-			}),
-			ui.el("div", { class = "tb-note tb-wrap", text = meta }),
-			ui.el("div", { class = "tb-note tb-wrap", text = text }),
+			ui.el("div", { class = "tb-task-row-top" }, head_kids),
+			ui.el("div", { class = "tb-note tb-task-row-sub", text = line2 }),
 		}),
 	})
 end

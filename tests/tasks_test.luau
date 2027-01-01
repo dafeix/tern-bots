@@ -1981,5 +1981,229 @@ test("LC: direct rework of failed verify supersedes only on trusted review dispo
 	assert(action(tasks.render(s), "task-rework-open") == nil)
 end)
 
+local function find_by_class(tree: any, class_name: string): { any }
+	local out = {}
+	local function walk(node: any)
+		if type(node) ~= "table" then return end
+		local cls = node.props and node.props.class
+		if type(cls) == "string" then
+			for token in string.gmatch(cls, "%S+") do
+				if token == class_name then
+					table.insert(out, node)
+					break
+				end
+			end
+		end
+		for _, child in (node.children or {}) do
+			walk(child)
+		end
+	end
+	walk(tree)
+	return out
+end
+
+test("one_line and row_text fold newlines, truncate by UTF-8 chars, fall back cleanly and prefer error", function()
+	assert(
+		model.one_line("第一行\r\n第二行\n  第三行\t结尾  ", 40) == "第一行 第二行 第三行 结尾"
+	)
+	assert(model.one_line("你好世界！", 3) == "你好世…")
+	assert(model.one_line("你好世界", 4) == "你好世界")
+	assert(model.one_line("a😀b😀c", 3) == "a😀b…")
+	assert(model.one_line("abc", 3) == "abc")
+	assert(model.one_line(nil, 10) == "尚无回复")
+	assert(model.one_line("", 10) == "尚无回复")
+	assert(model.one_line(" \r\n\t ", 10) == "尚无回复")
+	-- Invalid UTF-8 bytes fall back without crashing.
+	assert(model.one_line("\255\254\253\252", 2) == "\255\254…")
+
+	assert(model.row_text({ error = "出错\n详情", reply = "完成" }) == "出错\n详情")
+	assert(model.row_text({ error = "", reply = "完成" }) == "完成")
+	assert(model.row_text({ error = "  \n\t ", reply = "完成" }) == "完成")
+	assert(model.row_text({ error = nil, reply = nil }) == "尚无回复")
+	assert(model.row_text({ error = "", reply = "   " }) == "尚无回复")
+	assert(model.row_text(nil) == "尚无回复")
+end)
+
+test("compact two-line task cards keep hover metadata, state dot tones and batch archive mode", function()
+	reset(true)
+	local full_reply = "第一行修复完成\n第二行验证通过"
+	put(
+		"compact-pass.json",
+		job("compact-pass", {
+			task({
+				bot = "铁柱",
+				cwd = "/work/tern-bots/",
+				state = "succeeded",
+				done = true,
+				model = "cfg-model",
+				actual_model = "real-model-x",
+				version = "v3",
+				reply = full_reply,
+				started_at = NOW / 1000 - 125,
+				updated_at = NOW / 1000,
+				delivery = {
+					status = "passed",
+					check_type = "implement",
+					version = "v3",
+					model_check = { status = "ok" },
+					source = { kind = "bot", name = "铁柱", role = "implement" },
+				},
+			}),
+		}, { done = true })
+	)
+	put(
+		"compact-states.json",
+		job("compact-states", {
+			task({ bot = "A", state = "working", done = false }),
+			task({ bot = "B", state = "waiting_input", done = false }),
+			task({ bot = "C", state = "failed", done = true, error = "爆炸\n堆栈" }),
+			task({ bot = "D", state = "timeout", done = true }),
+			task({ bot = "E", state = "lost", done = true }),
+			task({ bot = "F", state = "queued", done = false }),
+			task({
+				bot = "G",
+				state = "succeeded",
+				done = true,
+				delivery = {
+					status = "pending_verification",
+					check_type = "static_review",
+					version = "v1",
+					requires_runtime_test = true,
+					runtime_test_done = false,
+					model_check = { status = "ok" },
+					source = { kind = "bot", name = "rev", role = "review" },
+				},
+			}),
+			task({
+				bot = "H",
+				state = "succeeded",
+				done = true,
+				delivery = {
+					status = "review_blocked",
+					check_type = "static_review",
+					version = "v1",
+					blockers = { { id = "b1", severity = "high", summary = "阻塞", status = "open" } },
+					source = { kind = "bot", name = "rev", role = "review" },
+				},
+			}),
+		})
+	)
+	put(
+		"compact-arch.json",
+		job("compact-arch", {
+			task({ bot = "旧人", state = "succeeded", done = true }),
+		}, { done = true, archived = true })
+	)
+
+	local s = setup()
+	local tree = tasks.render(s)
+	local cards = find_by_class(tree, "tb-task-row-compact")
+	assert(#cards == 9, "expected 9 active compact cards, got " .. tostring(#cards))
+
+	-- Inspect passed card structure and hidden metadata preserved in title.
+	local pass_card = nil
+	for _, c in cards do
+		if c.props.actions and c.props.actions.click == "task-detail=compact-pass:1" then pass_card = c end
+	end
+	assert(pass_card, "compact-pass card missing")
+	assert(#pass_card.children == 2, "compact card must have exactly 2 lines")
+	local top, sub = pass_card.children[1], pass_card.children[2]
+	assert(top.props.class == "tb-task-row-top")
+	assert(sub.props.class == "tb-note tb-task-row-sub")
+	assert(#top.children == 4) -- dot, title, badge, seq
+	assert(top.children[1].props.class == "tb-task-dot ok")
+	assert(top.children[2].props.text == "铁柱 · tern-bots")
+	assert(top.children[3].props.class == "tb-badge tb-delivery-badge ok")
+	assert(top.children[4].props.text == "#1")
+	assert(sub.props.text == "2 分钟 · 第一行修复完成 第二行验证通过")
+
+	-- Card text must not expose model/version/job_id/progress; title must keep all of them plus full reply.
+	assert(not find_text(pass_card, "compact-pass"))
+	assert(not find_text(pass_card, "real-model-x"))
+	assert(not find_text(pass_card, "v:v3"))
+	assert(not find_text(pass_card, "(1/1)"))
+	local title = pass_card.props.title
+	assert(string.find(title, "compact-pass", 1, true), "title missing job_id")
+	assert(string.find(title, "real-model-x", 1, true), "title missing actual_model")
+	assert(string.find(title, "v:v3", 1, true), "title missing version")
+	assert(string.find(title, "(1/1)", 1, true), "title missing job progress")
+	assert(string.find(title, full_reply, 1, true), "title missing full reply")
+
+	-- Verify state dot tones across states and delivery verdicts.
+	local expected_dots = {
+		["compact-states:1"] = "tb-task-dot live",
+		["compact-states:2"] = "tb-task-dot warn",
+		["compact-states:3"] = "tb-task-dot err",
+		["compact-states:4"] = "tb-task-dot warn",
+		["compact-states:5"] = "tb-task-dot warn",
+		["compact-states:6"] = "tb-task-dot info",
+		["compact-states:7"] = "tb-task-dot warn",
+		["compact-states:8"] = "tb-task-dot err",
+	}
+	for _, c in cards do
+		local act = c.props.actions and c.props.actions.click
+		local key = act and string.match(act, "^task%-detail=(.+)$")
+		if key and expected_dots[key] then
+			assert(c.children[1].children[1].props.class == expected_dots[key], key .. " dot mismatch")
+		end
+		if key == "compact-states:3" then
+			assert(string.find(c.children[2].props.text, "爆炸 堆栈", 1, true), "error line must fold newlines")
+		end
+	end
+
+	-- Verify archived suffix appears on #seq.
+	click(s, "task-filter-archive=archived")
+	local arch_cards = find_by_class(tasks.render(s), "tb-task-row-compact")
+	assert(#arch_cards == 1 and arch_cards[1].children[1].children[4].props.text == "#1 · 已归档")
+	assert(string.find(arch_cards[1].children[2].props.text, "尚无回复", 1, true))
+
+	-- Verify batch archive mode keeps checkbox prefix first, classes, actions, aria and title hint.
+	click(s, "task-filter-archive=active")
+	click(s, "task-multi")
+	click(s, "task-check=compact-pass:1")
+	local batch_cards = find_by_class(tasks.render(s), "tb-task-row-compact")
+	local by_aria_bot: { [string]: any } = {}
+	for _, c in batch_cards do
+		local name = string.match(c.props.aria, "^([^，]+)")
+		if name then by_aria_bot[name] = c end
+	end
+	local checked_card = assert(by_aria_bot["铁柱"])
+	assert(string.find(checked_card.props.class, "checked", 1, true))
+	assert(checked_card.props.actions.click == "task-check=compact-pass:1")
+	assert(checked_card.children[1].children[1].props.text == "☑")
+	assert(checked_card.children[1].children[2].props.class == "tb-task-dot ok")
+	assert(string.find(checked_card.props.title, "^取消勾选：") ~= nil)
+	assert(string.find(checked_card.props.title, full_reply, 1, true) ~= nil)
+
+	local unchecked_card = assert(by_aria_bot["C"])
+	assert(unchecked_card.props.actions.click == "task-check=compact-states:3")
+	assert(unchecked_card.children[1].children[1].props.text == "☐")
+	assert(string.find(unchecked_card.props.title, "^勾选：") ~= nil)
+
+	local unavailable_card = assert(by_aria_bot["A"])
+	assert(string.find(unavailable_card.props.class, "unavailable", 1, true))
+	assert(unavailable_card.props.actions == nil)
+	assert(unavailable_card.children[1].children[1].props.text == "—")
+	assert(string.find(unavailable_card.props.title, "^不可归档：") ~= nil)
+
+	-- Verify matter cards do not receive compact task-row styling or lose their 3-block layout.
+	s.tasks.matters = s.tasks.matters or {}
+	s.tasks.matters.items = {
+		{
+			id = "m-1",
+			title = "事项 A",
+			project = "/work/tern-bots",
+			status = "pending",
+			tasks = {},
+		},
+	}
+	s.tasks.matters.total = 1
+	click(s, "task-view-mode=matters")
+	local matter_cards = find_by_class(tasks.render(s), "tb-matter-card")
+	assert(#matter_cards == 1)
+	assert(not string.find(matter_cards[1].props.class, "tb-task-row-compact", 1, true))
+	assert(#matter_cards[1].children == 3)
+end)
+
 mock.reset()
 print("tasks tests: " .. passed .. " passed")

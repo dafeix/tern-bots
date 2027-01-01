@@ -43,6 +43,34 @@ function M.duration(started: any, updated: any): string
 	return string.format("%d 小时 %02d 分", math.floor(seconds / 3600), math.floor(seconds % 3600 / 60))
 end
 
+local function non_blank(value: any): string?
+	if type(value) ~= "string" then return nil end
+	return if string.find(value, "%S") then value else nil
+end
+
+function M.row_text(row: any): string
+	if type(row) ~= "table" then return "尚无回复" end
+	return non_blank(row.error) or non_blank(row.reply) or "尚无回复"
+end
+
+function M.one_line(value: any, max_chars: number?): string
+	if type(value) ~= "string" then return "尚无回复" end
+	local collapsed = string.gsub(value, "%s+", " ")
+	local flat = string.match(collapsed, "^%s*(.-)%s*$") or ""
+	if flat == "" then return "尚无回复" end
+	local limit = if max_chars and max_chars > 0 then math.floor(max_chars) else nil
+	if not limit then return flat end
+	local len = utf8.len(flat)
+	if len then
+		if len <= limit then return flat end
+		local cut = utf8.offset(flat, limit + 1)
+		if cut then return string.sub(flat, 1, cut - 1) .. "…" end
+		return flat
+	end
+	if #flat <= limit then return flat end
+	return string.sub(flat, 1, limit) .. "…"
+end
+
 local function canonical_state(raw: any, done: any): string
 	if raw == "idle" or raw == "done" then return if done == true then "succeeded" else "unknown" end
 	if raw == "exited" or raw == "closed" then return "lost" end
