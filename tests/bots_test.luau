@@ -137,7 +137,9 @@ for _, agent in { "omp", "pi", "claude", "codex", "agy" } do
 				contains(agent_file, "mainAgent: true")
 				contains(agent_file, '"run_command"')
 				contains(agent_file, "\n---\n# System Prompt\ntest persona")
-				contains(agent_file, "test memory")
+				-- AGY global agent file never passes unmarked memory through verbatim (B2a).
+				excludes(agent_file, "test memory")
+				contains(agent_file, HOME .. "/MEMORY.md")
 				contains(agent_file, HOME .. "/skills")
 			else
 				assert(command:sub(1, #("tern acp " .. agent)) == "tern acp " .. agent)
