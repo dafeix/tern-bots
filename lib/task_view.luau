@@ -11,6 +11,7 @@ M.PAGE_SIZE = 12
 M.STATES = { "working", "waiting_input", "failed", "timeout", "lost", "succeeded" }
 M.ACTIONS = { jump = true, interrupt = true, resume = true, retry = true }
 local MAX_JOB_BYTES = 16 * 1024 * 1024
+local RAW_SIG_MAX_BYTES = 256 * 1024
 local DAY_SECONDS = 86400
 
 local function root(): string return (tern.getenv("HOME") or "") .. "/bots/.jobs" end
@@ -295,36 +296,103 @@ local function normalize(raw: any, source: string, mtime: any, size: any): any?
 	return { job = job, mtime = timestamp(mtime) or 0, size = tonumber(size) or 0 }
 end
 
-local function load(filename: string, known: any, now: number): (any, string?)
+local function raw_signature(raw: string): string?
+	local len = #raw
+	if len > RAW_SIG_MAX_BYTES then return nil end
+	local h1 = 2166136261
+	local h2 = 5381
+	for i = 1, len do
+		local b = string.byte(raw, i)
+		h1 = bit32.bxor(h1, b)
+		h1 = (bit32.lshift(h1, 24) + h1 * 403) % 4294967296
+		h2 = (h2 * 33 + b) % 4294967296
+	end
+	return string.format("%d:%08x:%08x", len, h1, h2)
+end
+
+local function same_overrides(a: any, b: any): boolean
+	if a == b then return true end
+	if type(a) ~= "table" or type(b) ~= "table" then return false end
+	for k, v in a do
+		if b[k] ~= v then return false end
+	end
+	for k in b do
+		if a[k] == nil then return false end
+	end
+	return true
+end
+
+local function archive_expires_at(job: any, days: number): number?
+	if days <= 0 or job.explicit_archive or job.archived_at ~= nil or job.done ~= true then return nil end
+	local stamp = timestamp(job.updated_at) or timestamp(job.created_at)
+	if not stamp then return nil end
+	if stamp > 100000000000 then stamp = math.floor(stamp / 1000) end
+	return math.floor(stamp + days * DAY_SECONDS) + 1
+end
+
+local function next_time_expiry(rows: { any }?, time_filter: string?, epoch: number): number?
+	local span = if time_filter == "day" then DAY_SECONDS elseif time_filter == "week" then 7 * DAY_SECONDS else nil
+	if not span or not rows then return nil end
+	local cutoff = epoch - span
+	local min_expire: number? = nil
+	for _, row in rows do
+		local started = row.started_at
+		if type(started) == "number" and started >= cutoff then
+			local exp = math.floor(started + span) + 1
+			if min_expire == nil or exp < min_expire then min_expire = exp end
+		end
+	end
+	return min_expire
+end
+
+local function load(filename: string, known: any, now: number, force_reread: boolean?): (any, string?, boolean)
 	local path = root() .. "/" .. filename
+	local changed = false
 	local ok, entry: any = pcall(function()
 		-- Optional metadata API: never cache running records without a file version.
 		-- Older hosts expose no stat, so completed records are revalidated at most every 30s.
 		local fs: any = tern.fs
 		local stat: any = fs.stat
 		local info = if type(stat) == "function" then (stat :: any)(path) else nil
-		if
-			known
-			and info
-			and known.checked_at
-			and known.mtime == (timestamp(info.mtime) or 0)
-			and known.size == (tonumber(info.size) or 0)
-		then
+		local mtime = if info then (timestamp(info.mtime) or 0) else 0
+		local size = if info then (tonumber(info.size) or 0) else 0
+		if not force_reread and known and info and known.checked_at and known.mtime == mtime and known.size == size then
 			return known
 		end
-		if known and not info and known.job.done and known.checked_at and now - known.checked_at < 30000 then
+		if
+			not force_reread
+			and known
+			and not info
+			and known.job.done
+			and known.checked_at
+			and now - known.checked_at < 30000
+		then
 			return known
 		end
 		local raw = tern.fs.read(path, MAX_JOB_BYTES + 1)
 		if #raw > MAX_JOB_BYTES then error("记录超过 16 MiB", 0) end
+		local sig = raw_signature(raw)
+		if not force_reread and known and sig ~= nil and known.raw_sig == sig then
+			known.mtime = mtime
+			known.size = size
+			known.checked_at = now
+			return known
+		end
 		local decoded = tern.json.decode(raw)
 		local parsed = normalize(decoded, filename, info and info.mtime, info and info.size)
-		if parsed then parsed.checked_at = now end
+		if parsed then
+			parsed.checked_at = now
+			parsed.raw_sig = sig
+			changed = true
+		end
 		return parsed
 	end)
-	if not ok then return nil, filename .. "：" .. tostring(entry) end
-	if not entry then return nil, nil end
-	return entry, nil
+	if not ok then
+		local msg = string.gsub(tostring(entry), "\nstack traceback:.*$", "")
+		return nil, filename .. "：" .. msg, false
+	end
+	if not entry then return nil, nil, false end
+	return entry, nil, changed
 end
 
 -- A single KV write covers the confirmed set. Absence follows the automatic
@@ -343,9 +411,38 @@ local function apply_archive(row: any, overrides: any)
 	row.archived = row.eligible and (if type(manual) == "boolean" then manual else row.job.archived)
 end
 
+local function recompute_archive(d: any, epoch: number, days: number): (boolean, number?)
+	local overrides = d.overrides or {}
+	local any_changed = false
+	local next_exp: number? = nil
+	if d.jobs then
+		for _, job in d.jobs do
+			local next_arch = archived(job, epoch, days)
+			if job.archived ~= next_arch then
+				job.archived = next_arch
+				any_changed = true
+			end
+			if not next_arch then
+				local exp = archive_expires_at(job, days)
+				if exp and (next_exp == nil or exp < next_exp) then next_exp = exp end
+			end
+		end
+	end
+	if d.rows then
+		for _, row in d.rows do
+			local prev_arch = row.archived
+			apply_archive(row, overrides)
+			if row.archived ~= prev_arch then any_changed = true end
+		end
+	end
+	return any_changed, next_exp
+end
+
 -- Listing is necessary to detect new/deleted files; stat/read only visits new or changed JSON files.
 function M.refresh(s: any): boolean
 	local d = s.tasks or s
+	local force_refresh = d.force_refresh == true
+	d.force_refresh = nil
 	d.rows, d.jobs, d.by_key = d.rows or {}, d.jobs or {}, d.by_key or {}
 	local files: { string } = {}
 	local dir_ok, listed: any = pcall(tern.fs.list, root())
@@ -358,30 +455,38 @@ function M.refresh(s: any): boolean
 		end
 		table.sort(files)
 	else
-		d.load_error = if d.loaded
+		local msg = if d.loaded
 			then "无法读取任务目录：" .. tostring(listed)
 			else "暂无任务记录，或任务目录不可读。"
+		local next_err = if d.rows and #d.rows > 0 then msg else d.error
+		if not force_refresh and d.loaded and d.load_error == msg and d.error == next_err then return false end
+		d.load_error = msg
 		d.loaded = true
-		if d.rows and #d.rows > 0 then d.error = d.load_error end
+		if d.rows and #d.rows > 0 then d.error = msg end
 		return true
 	end
+	local had_load_error = d.load_error ~= nil
 	d.load_error = nil
 	local seen = {}
 	local overrides = read_overrides()
+	local overrides_changed = false
 	if not overrides then
 		table.insert(errors, "无法读取手动归档标记，暂时不能批量操作。")
 	else
+		overrides_changed = d.overrides == nil or not same_overrides(d.overrides, overrides)
 		d.overrides = overrides
 	end
 	local days = M.archive_days(s)
 	local epoch = os.time()
 	local now = if type((tern :: any).now) == "function" then (tern :: any).now() else os.time() * 1000
+	local any_entry_changed = false
 	for _, name in files do
 		seen[name] = true
-		local entry: any, problem = load(name, d.cache and d.cache[name], now)
+		local entry: any, problem, entry_changed = load(name, d.cache and d.cache[name], now, force_refresh)
 		if entry then
 			d.cache = d.cache or {}
 			d.cache[name] = entry
+			if entry_changed then any_entry_changed = true end
 		elseif problem then
 			-- Keep the last valid snapshot; a partial write is not proof that a job disappeared.
 			if d.cache and d.cache[name] then
@@ -391,18 +496,97 @@ function M.refresh(s: any): boolean
 			end
 		end
 	end
+	local removed = false
 	if d.cache then
 		for name in d.cache do
-			if not seen[name] then d.cache[name] = nil end
+			if not seen[name] then
+				d.cache[name] = nil
+				removed = true
+			end
 		end
 	end
+
+	local next_error = if #errors > 0 then table.concat(errors, "\n") else nil
+	local error_changed = next_error ~= d.error
+	local jobs_changed = force_refresh or not d.loaded or had_load_error or any_entry_changed or removed
+	local days_changed = d.last_archive_days ~= days
+	local archive_clock_changed = days > 0
+		and (
+			(d.last_archive_epoch ~= nil and epoch < d.last_archive_epoch)
+			or (d.next_archive_at ~= nil and epoch >= d.next_archive_at)
+		)
+
+	d.matters = d.matters or matters.init()
+	local f_time = if d.filters then d.filters.time else "all"
+	local function check_time_filter(): boolean
+		if f_time == "day" or f_time == "week" then
+			if d.last_time_filter ~= f_time or d.last_time_epoch == nil then
+				d.last_time_filter = f_time
+				d.last_time_epoch = epoch
+				d.next_time_expire_at = next_time_expiry(d.rows, f_time, epoch)
+				return false
+			end
+			local expired = epoch < d.last_time_epoch
+				or (d.next_time_expire_at ~= nil and epoch >= d.next_time_expire_at)
+			d.last_time_epoch = epoch
+			if expired then
+				d.now = epoch
+				d.next_time_expire_at = next_time_expiry(d.rows, f_time, epoch)
+				local sel = d.selected and d.by_key[d.selected]
+				if sel and not M.matches(d, sel) then d.selected = nil end
+				return true
+			end
+			return false
+		end
+		d.last_time_filter = f_time
+		d.last_time_epoch = epoch
+		d.next_time_expire_at = nil
+		return false
+	end
+
+	if not jobs_changed then
+		if overrides_changed or days_changed or archive_clock_changed then
+			local archive_changed, next_exp = recompute_archive(d, epoch, days)
+			d.next_archive_at = next_exp
+			d.last_archive_days = days
+			d.last_archive_epoch = epoch
+			d.now = epoch
+			d.error = next_error
+			local sel = d.selected and d.by_key[d.selected]
+			if sel and not M.matches(d, sel) then d.selected = nil end
+			local time_changed = check_time_filter()
+			local matters_changed = matters.refresh(d.matters, d.by_key, false)
+			return overrides_changed
+				or days_changed
+				or archive_changed
+				or error_changed
+				or matters_changed
+				or time_changed
+		end
+		d.last_archive_epoch = epoch
+		d.error = next_error
+		local time_changed = check_time_filter()
+		local matters_changed = matters.refresh(d.matters, d.by_key, false)
+		return error_changed or matters_changed or time_changed
+	end
+
 	d.jobs = {}
+	local next_archive_at: number? = nil
 	if d.cache then
 		for _, entry in d.cache do
 			d.jobs[entry.job.job_id] = entry.job
-			entry.job.archived = archived(entry.job, epoch, days)
+			local is_arch = archived(entry.job, epoch, days)
+			entry.job.archived = is_arch
+			if not is_arch then
+				local exp = archive_expires_at(entry.job, days)
+				if exp and (next_archive_at == nil or exp < next_archive_at) then next_archive_at = exp end
+			end
 		end
 	end
+	d.next_archive_at = next_archive_at
+	d.last_archive_days = days
+	d.last_archive_epoch = epoch
+	d.now = epoch
 	local any_rows, total = {}, 0
 	for _, job in d.jobs do
 		total += 1
@@ -729,9 +913,12 @@ function M.refresh(s: any): boolean
 		end
 	end
 	d.options, d.total = { project = projects, dispatcher = dispatchers, bot = bot_names }, total
-	d.loaded, d.error = true, if #errors > 0 then table.concat(errors, "\n") else nil
+	d.loaded, d.error = true, next_error
 	d.matters = d.matters or matters.init()
-	matters.refresh(d.matters, d.by_key)
+	matters.refresh(d.matters, d.by_key, force_refresh or nil)
+	d.last_time_filter = f_time
+	d.last_time_epoch = epoch
+	d.next_time_expire_at = next_time_expiry(d.rows, f_time, epoch)
 	local selected = d.selected and d.by_key[d.selected]
 	if selected and not M.matches(d, selected) then d.selected = nil end
 	return true
@@ -1384,6 +1571,7 @@ function M.event(s: any, ev: any, dispatch_window: any, confirm_action: any): bo
 			end
 		end
 		if d.matters and d.matters.cache then table.clear(d.matters.cache) end
+		d.force_refresh = true
 		return M.refresh(s)
 	end
 	if act == "task-page-prev" or act == "task-page-next" then
