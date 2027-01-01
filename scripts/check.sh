@@ -35,6 +35,8 @@ done
 
 printf '\n==> Team job store and CLI\n'
 python3 -B tests/job_store_test.py
+printf '\n==> Matter store and CLI\n'
+python3 -B tests/matter_store_test.py
 printf '\n==> Feishu ACP fixture tests\n'
 python3 -B tests/feishu_test.py
 printf '\n==> Local activity avatar generation tests\n'

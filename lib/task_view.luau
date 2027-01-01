@@ -4,6 +4,7 @@ local ARCHIVE_KEY = "team_task_archive"
 local tf = require("./textfield")
 local delivery = require("./delivery")
 local policy = require("./team_policy")
+local matters = require("./matters")
 
 local M = {}
 M.PAGE_SIZE = 12
@@ -247,6 +248,15 @@ local function normalize(raw: any, source: string, mtime: any, size: any): any?
 				retry_of = if type(raw.retry_of) == "table"
 					then text(raw.retry_of.job_id) .. " #" .. tostring(raw.retry_of.index)
 					else optional_text(task.retry_of),
+				retry_of_ref = if type(raw.retry_of) == "table"
+						and type(raw.retry_of.job_id) == "string"
+						and tonumber(raw.retry_of.index)
+					then { job_id = raw.retry_of.job_id, index = math.floor(tonumber(raw.retry_of.index) :: number) }
+					else nil,
+				diff_scope = optional_text(task.diff_scope),
+				diff_ref = optional_text(task.diff_ref),
+				commit = optional_text(task.commit),
+				diff = matters.diff_attribution(task),
 				can_retry = state == "failed" and task.can_retry == true,
 			})
 		end
@@ -692,6 +702,8 @@ function M.refresh(s: any): boolean
 	end
 	d.options, d.total = { project = projects, dispatcher = dispatchers, bot = bot_names }, total
 	d.loaded, d.error = true, if #errors > 0 then table.concat(errors, "\n") else nil
+	d.matters = d.matters or matters.init()
+	matters.refresh(d.matters, d.by_key)
 	local selected = d.selected and d.by_key[d.selected]
 	if selected and not M.matches(d, selected) then d.selected = nil end
 	return true
@@ -1007,13 +1019,288 @@ local function confirm_archive(s: any, archive: boolean, all: boolean, confirm: 
 	return true
 end
 
+function M.matter_of_row(s: any, row: any): any?
+	local d = s.tasks or s
+	local ms = d.matters
+	if not ms or not row or not ms.task_to_matter then return nil end
+	local mid = ms.task_to_matter[row.key]
+	return if mid and ms.by_id then ms.by_id[mid] else nil
+end
+
+function M.matter_event(s: any, act: string, value: any, ev: any, dispatch_window: any, confirm_action: any): boolean
+	local d = s.tasks or s
+	d.matters = d.matters or matters.init()
+	local ms = d.matters
+	if ev and ev.ev == "edit" then
+		local eid = tostring(ev.id or "")
+		if eid ~= "matter-create-title" and not string.match(eid, "%.matter%-create%-title$") then return false end
+		if not ms.creating_for or type(ev.text) ~= "string" then return true end
+		ms.create_title = ms.create_title or tf.new("")
+		tf.apply_edit(
+			ms.create_title,
+			tonumber(ev.from) or 0,
+			tonumber(ev.to) or tonumber(ev.from) or 0,
+			ev.text,
+			tonumber(ev.cursor),
+			false
+		)
+		return true
+	end
+	if act == "task-view-mode" then
+		if value == "jobs" or value == "matters" then
+			d.view_mode = value
+			d.open_filter = nil
+			ms.picker_for = nil
+			ms.creating_for = nil
+		end
+		return true
+	end
+	if not string.match(act, "^matter%-") then return false end
+	ms.notice = nil
+	if act == "matter-select" and type(value) == "string" then
+		if ms.by_id and ms.by_id[value] then
+			ms.selected = value
+			d.view_mode = "matters"
+			d.selected = nil
+			ms.picker_for = nil
+			ms.creating_for = nil
+		end
+		return true
+	end
+	if act == "matter-close-detail" then
+		ms.selected = nil
+		return true
+	end
+	if act == "matter-toggle-archived" then
+		ms.show_archived = not ms.show_archived
+		return true
+	end
+	if act == "matter-open-task" and type(value) == "string" then
+		local jid, idx = string.match(value, "^(.+):(%d+)$")
+		local row = M.locate(s, jid, tonumber(idx))
+		if not row then
+			d.error = "找不到该任务记录：" .. value
+			return true
+		end
+		if not M.matches(d, row) then
+			d.filters = {
+				project = "all",
+				dispatcher = "all",
+				bot = "all",
+				time = "all",
+				state = "all",
+				archive = if row.archived then "archived" else "active",
+			}
+		end
+		d.view_mode = "jobs"
+		d.selected = row.key
+		d.page = 1
+		return true
+	end
+	if act == "matter-open-diff" and type(value) == "string" then
+		local m = ms.by_id and ms.by_id[value]
+		if not m or type(m.project) ~= "string" or m.project == "" then
+			d.error = "此事项缺少项目路径，无法打开 Diff。"
+			return true
+		end
+		if type(dispatch_window) ~= "function" then return stale_error(d, "当前页面未集成打开入口。") end
+		local ok, res = pcall(dispatch_window, s, { op = "open_diff", cwd = m.project })
+		if not ok or res == false then d.error = "未能打开 Diff：" .. tostring(res) end
+		return true
+	end
+	if act == "matter-open-artifact" and type(value) == "string" then
+		if type(dispatch_window) ~= "function" then return stale_error(d, "当前页面未集成打开入口。") end
+		local m = ms.selected and ms.by_id and ms.by_id[ms.selected]
+		local allowed = false
+		if m and type(m.rounds) == "table" then
+			for _, r in m.rounds do
+				for _, st in (r.steps or {}) do
+					if st.output_file == value and st.artifact_exists == true then
+						allowed = true
+						break
+					end
+				end
+				if allowed then break end
+			end
+		end
+		if not allowed then return stale_error(d, "该产物不存在或不属于当前事项。") end
+		local ok, res = pcall(dispatch_window, s, { op = "open", path = value })
+		if not ok or res == false then d.error = "未能打开产物：" .. tostring(res) end
+		return true
+	end
+	if act == "matter-archive" or act == "matter-restore" then
+		local mid = if type(value) == "string" then value else ms.selected
+		local m = mid and ms.by_id and ms.by_id[mid]
+		if not m or m.corrupt then return stale_error(d, "事项不存在或文件损坏，无法操作。") end
+		if type(dispatch_window) ~= "function" then
+			return stale_error(d, "当前页面未集成事项写入入口。")
+		end
+		local do_archive = act == "matter-archive"
+		local function run()
+			local ok, res = pcall(dispatch_window, s, {
+				op = "matter",
+				sub = if do_archive then "archive" else "restore",
+				body = { id = mid },
+			})
+			if not ok or res == false then
+				d.error = "未能提交事项操作：" .. tostring(res)
+			else
+				ms.notice = if do_archive
+					then "已提交归档请求（刷新后更新）"
+					else "已提交恢复请求（刷新后更新）"
+				d.error = nil
+			end
+		end
+		if type(confirm_action) == "function" then
+			local label = if do_archive then "归档" else "恢复"
+			local confirm: any = confirm_action
+			confirm(
+				s,
+				label .. "事项「" .. m.title .. "」？",
+				if do_archive
+					then "归档后从默认事项列表隐藏；不删除事项记录、任务记录或交付物，可随时恢复。"
+					else "恢复后将重新出现在默认事项列表中。",
+				"确认" .. label,
+				run
+			)
+		else
+			run()
+		end
+		return true
+	end
+	if act == "matter-unlink" and type(value) == "string" then
+		local mid, jid, idx_s = string.match(value, "^([^|]+)|(.+):(%d+)$")
+		if not mid or not jid or not idx_s then return stale_error(d, "取消关联参数无效。") end
+		if type(dispatch_window) ~= "function" then
+			return stale_error(d, "当前页面未集成事项写入入口。")
+		end
+		local ok, res = pcall(dispatch_window, s, {
+			op = "matter",
+			sub = "unlink",
+			body = { id = mid, job_id = jid, index = tonumber(idx_s) },
+		})
+		if not ok or res == false then
+			d.error = "未能取消关联：" .. tostring(res)
+		else
+			ms.notice = "已提交取消关联请求（刷新后更新）"
+			d.error = nil
+		end
+		return true
+	end
+	if act == "matter-join-open" then
+		local row = M.selected(s)
+		if not row then return stale_error(d, "请先选择一个任务。") end
+		if not row.cwd then return stale_error(d, "该任务缺少项目路径，无法加入事项。") end
+		if ms.task_to_matter and ms.task_to_matter[row.key] then
+			return stale_error(
+				d,
+				"该任务已属于事项 " .. ms.task_to_matter[row.key] .. "，不能重复加入。"
+			)
+		end
+		ms.picker_for = row.key
+		ms.creating_for = nil
+		return true
+	end
+	if act == "matter-join-cancel" then
+		ms.picker_for = nil
+		ms.creating_for = nil
+		return true
+	end
+	if act == "matter-join-pick" and type(value) == "string" then
+		local row = M.selected(s)
+		if not row or ms.picker_for ~= row.key then return stale_error(d, "任务选择已变化，请重试。") end
+		local m = ms.by_id and ms.by_id[value]
+		if not m or m.corrupt then return stale_error(d, "目标事项不可用。") end
+		local row_proj = matters.norm_project(row.cwd)
+		if not row_proj or m.project ~= row_proj then
+			return stale_error(d, "跨项目拒绝加入：任务项目与事项项目完整路径不一致。")
+		end
+		if type(dispatch_window) ~= "function" then
+			return stale_error(d, "当前页面未集成事项写入入口。")
+		end
+		local ok, res = pcall(dispatch_window, s, {
+			op = "matter",
+			sub = "link",
+			body = { id = m.id, job_id = row.job_id, index = row.index, version = row.version },
+		})
+		ms.picker_for = nil
+		if not ok or res == false then
+			d.error = "未能加入事项：" .. tostring(res)
+		else
+			ms.notice = "已提交加入事项「" .. m.title .. "」请求（刷新后更新）"
+			d.error = nil
+		end
+		return true
+	end
+	if act == "matter-create-open" then
+		local row = M.selected(s)
+		if row then
+			if not row.cwd then return stale_error(d, "该任务缺少项目路径，无法创建事项。") end
+			if ms.task_to_matter and ms.task_to_matter[row.key] then
+				return stale_error(
+					d,
+					"该任务已属于事项 " .. ms.task_to_matter[row.key] .. "，不能重复加入。"
+				)
+			end
+			ms.creating_for = { job_id = row.job_id, index = row.index, version = row.version, project = row.cwd }
+		else
+			local proj = if d.filters and d.filters.project ~= "all" then d.filters.project else nil
+			ms.creating_for = { project = proj }
+		end
+		ms.create_title = tf.new("")
+		ms.picker_for = nil
+		return true
+	end
+	if act == "matter-create-submit" then
+		if not ms.creating_for then return true end
+		local title = string.match(if ms.create_title then ms.create_title.text else "", "^%s*(.-)%s*$")
+		if title == "" then
+			d.error = "请填写事项标题。"
+			return true
+		end
+		local proj = ms.creating_for.project
+		local norm_p, perr = matters.norm_project(proj)
+		if not norm_p then
+			d.error = perr
+				or "请先在任务筛选中指定项目绝对路径，或从某个任务详情新建事项。"
+			return true
+		end
+		if type(dispatch_window) ~= "function" then
+			return stale_error(d, "当前页面未集成事项写入入口。")
+		end
+		local body: any = { title = title, project = norm_p }
+		if ms.creating_for.job_id and ms.creating_for.index then
+			body.tasks = {
+				{
+					job_id = ms.creating_for.job_id,
+					index = ms.creating_for.index,
+					version = ms.creating_for.version,
+				},
+			}
+		end
+		local ok, res = pcall(dispatch_window, s, { op = "matter", sub = "create", body = body })
+		if not ok or res == false then
+			d.error = "未能创建事项：" .. tostring(res)
+		else
+			ms.creating_for = nil
+			ms.create_title = nil
+			ms.notice = "已提交新建事项「" .. tostring(title) .. "」请求（刷新后更新）"
+			d.error = nil
+		end
+		return true
+	end
+	return false
+end
+
 function M.event(s: any, ev: any, dispatch_window: any, confirm_action: any): boolean
 	local d = s.tasks or s
 	if type(ev) ~= "table" then return false end
 	if ev.ev == "edit" then
-		if ev.id ~= "task-retry-prompt" and not string.match(tostring(ev.id), "%.task%-retry%-prompt$") then
-			return false
+		local eid = tostring(ev.id or "")
+		if eid == "matter-create-title" or string.match(eid, "%.matter%-create%-title$") then
+			return M.matter_event(s, "", nil, ev, dispatch_window, confirm_action)
 		end
+		if eid ~= "task-retry-prompt" and not string.match(eid, "%.task%-retry%-prompt$") then return false end
 		if not d.retry_target or type(ev.text) ~= "string" then return true end
 		tf.apply_edit(
 			d.retry_prompt,
@@ -1033,6 +1320,9 @@ function M.event(s: any, ev: any, dispatch_window: any, confirm_action: any): bo
 		if action then
 			act, value = action, argument
 		end
+	end
+	if act == "task-view-mode" or string.match(act, "^matter%-") then
+		return M.matter_event(s, act, value, ev, dispatch_window, confirm_action)
 	end
 	if string.match(act, "^task%-") then d.notice = nil end
 	if act == "task-multi" then
@@ -1065,6 +1355,7 @@ function M.event(s: any, ev: any, dispatch_window: any, confirm_action: any): bo
 				entry.checked_at = nil
 			end
 		end
+		if d.matters and d.matters.cache then table.clear(d.matters.cache) end
 		return M.refresh(s)
 	end
 	if act == "task-page-prev" or act == "task-page-next" then
@@ -1108,6 +1399,10 @@ function M.event(s: any, ev: any, dispatch_window: any, confirm_action: any): bo
 	end
 	if act == "task-close-detail" then
 		d.selected, d.retry_target = nil, nil
+		if d.matters then
+			d.matters.picker_for = nil
+			d.matters.creating_for = nil
+		end
 		return true
 	end
 	if act == "task-filter-clear" then
@@ -1261,6 +1556,8 @@ function M.init(s: any): any
 		archive_days = 30,
 		options = { project = {}, dispatcher = {}, bot = {} },
 		total = 0,
+		view_mode = "jobs",
+		matters = matters.init(),
 	}
 	if s then s.tasks = d end
 	return d

@@ -4094,6 +4094,47 @@ tern.route.link(function(link: any, cx: WindowCx)
 		end
 	elseif payload.op == "open" and type(payload.path) == "string" then
 		cx:open(payload.path, "beside")
+	elseif payload.op == "matter" and type(payload.sub) == "string" then
+		local allowed_sub: { [string]: boolean } = {
+			create = true,
+			link = true,
+			unlink = true,
+			archive = true,
+			restore = true,
+			criterion = true,
+			dep = true,
+		}
+		if not allowed_sub[payload.sub] then
+			cx:toast("error", "事项操作无效", tostring(payload.sub))
+		else
+			local sub = payload.sub
+			local body_json = tern.json.encode(if type(payload.body) == "table" then payload.body else {})
+			local ok_run, run_err = pcall(function()
+				tern.process
+					.run(
+						{ "python3", "-I", tern.plugin.dir .. "/lib/matter_store.py", "json", sub },
+						{ stdin = body_json, timeout_ms = 12000 }
+					)
+					:next(function(res, _, ncx)
+						local decoded, value = pcall(tern.json.decode, if res then res.stdout else "")
+						if not decoded or type(value) ~= "table" or not res or res.status ~= 0 or value.error then
+							local msg = if decoded
+									and type(value) == "table"
+									and value.error
+								then tostring(value.error)
+								else tostring(if res then res.stderr else "事项写入失败")
+							ncx:toast("error", "事项操作失败", msg)
+						else
+							local title = if type(value.matter) == "table"
+									and type(value.matter.title) == "string"
+								then value.matter.title
+								else sub
+							ncx:toast("success", "事项已更新", title)
+						end
+					end)
+			end)
+			if not ok_run then cx:toast("error", "事项操作失败", tostring(run_err)) end
+		end
 	end
 	return { handled = true }
 end)

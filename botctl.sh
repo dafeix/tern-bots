@@ -12,6 +12,7 @@ Usage:
   botctl.sh close <pane...> [--force]
   botctl.sh gc [--idle-sec N] [--bot 名字]
   botctl.sh profile list | use <id|none> | save <id> <name> [--note "..."] [--no-activate] | delete <id>
+  botctl.sh matter create|show|list|link|unlink|archive|restore|criterion|dep ...
   botctl.sh health
   botctl.sh check < tasks.json
   botctl.sh dispatch [--async] < tasks.json
@@ -26,6 +27,7 @@ peers / say / ask / log / close / gc:
   close 主动关闭指定 dispatch 分块（保护手动会话；非空闲需 --force）；
   gc    清理空闲达到 N 秒（默认 0）的后台停靠 dispatch 分块；
   profile 管理 ~/bots/profiles.json 预设（叠加层，不覆盖各 bot.json；仅对新会话生效）；
+  matter  管理 ~/bots/.jobs/matters/ 事项记录（只关联 (job_id, index)，不改写任务 JSON）；
   health  只读预览全部预设的岗位、模型、冲突、只读降级、缺备、网关与旧会话（不写配置）；
   check   只读预检派单请求并返回原因、条件、下一步与合格一次性路线（不启动分块）。
   说明：交付结论仅由可信宿主终态回执或人工确认界面写入，不保留 CLI 自证写入入口。
@@ -67,7 +69,12 @@ profile_name=""
 profile_note=""
 profile_activate=true
 
+matter_args=()
 case $op in
+  matter)
+    [[ $# -ge 1 ]] || usage
+    matter_args=("$@")
+    ;;
   list)
     [[ $# == 0 ]] || usage
     ;;
@@ -238,9 +245,11 @@ PY
 esac
 
 job_store="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/job_store.py"
+matter_store="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/matter_store.py"
 case $op in
   status) exec python3 -B "$job_store" status "$job_id_arg" ;;
   wait) exec python3 -B "$job_store" wait "$job_id_arg" "$wait_timeout" ;;
+  matter) exec python3 -B "$matter_store" "${matter_args[@]}" ;;
 esac
 
 umask 077

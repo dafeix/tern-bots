@@ -2279,6 +2279,29 @@
 		padding-left: 6px;
 		border-left: 2px solid var(--bd, rgb(128 128 128 / 30%));
 	}
+	.tb-matter-box {
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		padding: 8px;
+		border: 1px solid var(--bd, rgb(128 128 128 / 25%));
+		border-radius: 6px;
+		background: var(--l1);
+		flex: 0 0 auto;
+	}
+	.tb-matter-card {
+		height: auto;
+		flex: 0 0 auto;
+	}
+	.tb-matter-step {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		padding: 6px;
+		border-radius: 4px;
+		background: var(--l1);
+		flex: 0 0 auto;
+	}
 	.tb-health-strip:focus-visible,
 	.tb-health-item:focus-visible,
 	.kfocus,

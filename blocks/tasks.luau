@@ -2,6 +2,7 @@
 -- Read-only task-center presentation. Page mounting, timers and window actions stay with the host.
 local tf = require("../lib/textfield")
 local view = require("../lib/task_view")
+local matters = require("../lib/matters")
 local ui_kit = require("../lib/ui_kit")
 local ui = tern.ui
 
@@ -262,6 +263,378 @@ local function retry_editor(d: any): any
 		)
 	end
 	return ui.el("div", { key = "retry", class = "tb-field" }, fields)
+end
+
+local function matter_tone(status: string?): string
+	if status == "blocked" then return "err" end
+	if status == "passed" then return "ok" end
+	if status == "pending" or status == "pending_verification" or status == "unverified" or status == "in_progress" then
+		return "warn"
+	end
+	return "info"
+end
+
+local function matter_inline_forms(d: any, row: any?): any
+	local ms = d.matters
+	if not ms then return nil end
+	if ms.creating_for and (not row or ms.creating_for.job_id == row.job_id and ms.creating_for.index == row.index) then
+		local field = ms.create_title or tf.new("")
+		local proj_label = ms.creating_for.project or "请先在项目筛选中选择绝对路径"
+		return ui.el("div", { key = "matter-create-box", class = "tb-field tb-matter-box" }, {
+			ui.el("span", { class = "tb-label", text = "新建事项" }),
+			note("项目（完整路径）：" .. proj_label),
+			ui.node("input", {
+				key = "matter-create-title",
+				text = field.text,
+				cursor = tf.utf16(field),
+				placeholder = "输入事项标题…",
+			}),
+			ui.el("div", { class = "tb-toolbar" }, {
+				btn("取消", "matter-join-cancel"),
+				btn("创建事项", "matter-create-submit", { icon = "check" }),
+			}),
+		})
+	end
+	if row and ms.picker_for == row.key then
+		local row_proj = matters.norm_project(row.cwd)
+		local choices: { any } = {}
+		for _, m in (ms.items or {}) do
+			if not m.corrupt and m.archived ~= true and m.project == row_proj then
+				table.insert(
+					choices,
+					btn(m.title .. "（" .. m.id .. "）", "matter-join-pick=" .. m.id, {
+						title = "将任务加入事项：" .. m.project,
+					})
+				)
+			end
+		end
+		if #choices == 0 then
+			table.insert(choices, note("当前项目暂无可加入的未归档事项，请先新建事项。"))
+		end
+		table.insert(choices, btn("取消", "matter-join-cancel"))
+		return ui.el("div", { key = "matter-join-box", class = "tb-field tb-matter-box" }, {
+			ui.el("span", { class = "tb-label", text = "加入同项目事项" }),
+			ui.el("div", { class = "tb-toolbar tb-wrap" }, choices),
+		})
+	end
+	return nil
+end
+
+local function matter_row(m: any, all_items: { any }): any
+	local tone = matter_tone(m.status)
+	local s_label = m.status_label or matters.status_label(m.status)
+	local proj_disp = matters.project_display(m.project, all_items)
+	local meta_parts: { string } = {
+		proj_disp,
+		m.id,
+	}
+	if m.current_round and m.current_round > 0 then
+		table.insert(meta_parts, "第 " .. tostring(m.current_round) .. " 轮")
+	end
+	if m.current_version then table.insert(meta_parts, "v:" .. m.current_version) end
+	if m.next_owner then table.insert(meta_parts, "下一责任人：" .. m.next_owner) end
+	local b_count = if type(m.blockers) == "table" then #m.blockers else 0
+	if b_count > 0 then table.insert(meta_parts, "阻塞 " .. tostring(b_count)) end
+	if m.archived then table.insert(meta_parts, "已归档") end
+	local extra_line = if m.corrupt
+		then (m.error or "事项文件损坏，已标为未判定")
+		elseif type(m.goals) == "table" and #m.goals > 0 then m.goals[1]
+		else ("关联任务 " .. tostring(#(m.tasks or {})) .. " 项")
+	return ui.el("div", { key = "matter:" .. m.id, class = "tb-list-item" }, {
+		ui.el("div", {
+			class = "tb-task-card tb-matter-card",
+			title = m.title .. "\n" .. (m.project or "项目未知") .. "\n" .. extra_line,
+			aria = m.title .. "，" .. s_label,
+			actions = { click = "matter-select=" .. m.id },
+		}, {
+			ui.el("div", { class = "tb-wrap tb-task-head" }, {
+				ui.el("span", { text = m.title }),
+				ui.el("span", { class = "tb-badge tb-delivery-badge " .. tone, text = s_label }),
+			}),
+			ui.el("div", { class = "tb-note tb-wrap", text = table.concat(meta_parts, " · ") }),
+			ui.el("div", { class = "tb-note tb-wrap", text = extra_line }),
+		}),
+	})
+end
+
+local function matter_details(d: any, m: any): (any, any)
+	local tone = matter_tone(m.status)
+	local s_label = m.status_label or matters.status_label(m.status)
+	local head = ui.el("div", { key = "matter-detail-head", class = "tb-task-detail-head" }, {
+		ui.el("span", {
+			class = "tb-label tb-task-detail-title",
+			text = m.title,
+			title = m.title,
+		}),
+		ui.el("span", { class = "tb-badge tb-delivery-badge " .. tone, text = s_label }),
+		btn("", "matter-close-detail", { icon = "x", variant = "ghost", title = "关闭事项详情" }),
+	})
+	local kids: { any } = {}
+	if m.corrupt then
+		table.insert(
+			kids,
+			ui_kit.banner(ui, "error", {
+				key = "matter-corrupt",
+				wrap = true,
+				text = "该事项文件损坏，已标为未判定：" .. tostring(m.error or "未知错误"),
+			})
+		)
+		return head,
+			ui.node("scroll", { key = "matter-detail", role = "tern-bots.matters.detail", gap = "sm", grow = 1 }, kids)
+	end
+	if m.has_conflict then
+		table.insert(
+			kids,
+			ui_kit.banner(ui, "error", {
+				key = "matter-conflict",
+				wrap = true,
+				text = "存在任务归属冲突，该事项状态已置为未判定，请先核查并解除冲突。",
+			})
+		)
+	end
+	local meta_lines = {
+		"ID：" .. m.id .. " · Schema v" .. tostring(m.version or 1),
+		"项目（完整路径）：" .. tostring(m.project or "未知"),
+		"负责人：" .. tostring(m.owner or "未指定"),
+		"下一责任人：" .. tostring(m.next_owner or "未指定"),
+		"当前轮次：" .. (if m.current_round and m.current_round > 0
+			then "第 " .. tostring(m.current_round) .. " 轮"
+			else "无") .. (if m.current_version then " · 版本 " .. m.current_version else ""),
+		"状态：" .. s_label .. (if m.archived then " · 已归档（记录与交付物均保留）" else ""),
+	}
+	table.insert(kids, note(table.concat(meta_lines, "\n")))
+
+	local actions: { any } = {
+		btn("项目当前 Diff", "matter-open-diff=" .. m.id, {
+			icon = "git",
+			disabled = not m.project,
+			title = "打开项目当前 Git Diff：" .. tostring(m.project or ""),
+		}),
+	}
+	if m.archived then
+		table.insert(actions, btn("恢复事项", "matter-restore=" .. m.id, { icon = "redo" }))
+	else
+		table.insert(actions, btn("归档事项", "matter-archive=" .. m.id, { icon = "archive" }))
+	end
+	table.insert(kids, ui.el("div", { class = "tb-toolbar tb-wrap" }, actions))
+
+	table.insert(kids, ui.el("span", { class = "tb-label", text = "目标" }))
+	if #(m.goals or {}) > 0 then
+		for _, g in m.goals do
+			table.insert(kids, note("• " .. g))
+		end
+	else
+		table.insert(kids, note("未填写目标"))
+	end
+
+	table.insert(kids, ui.el("span", { class = "tb-label", text = "非目标" }))
+	if #(m.non_goals or {}) > 0 then
+		for _, g in m.non_goals do
+			table.insert(kids, note("• " .. g))
+		end
+	else
+		table.insert(kids, note("未填写非目标"))
+	end
+
+	table.insert(kids, ui.el("span", { class = "tb-label", text = "验收条目" }))
+	if #(m.criteria_eval or {}) > 0 then
+		for idx, c in m.criteria_eval do
+			local c_line = "["
+				.. tostring(c.status_label or matters.criterion_label(c.status))
+				.. "] "
+				.. c.text
+				.. "\n来源："
+				.. tostring(c.source_label or "未知")
+				.. (if c.bound_version then " · 版本 " .. c.bound_version else "")
+				.. (if c.artifact_path then "\n产物：" .. c.artifact_path else "")
+			local c_cls = if c.status == "blocked" then "err" elseif c.status == "passed" then "ok" else "warn"
+			table.insert(
+				kids,
+				ui.el("div", { key = "mc:" .. tostring(idx), class = "tb-blocker-row " .. c_cls, text = c_line })
+			)
+		end
+	else
+		table.insert(kids, note("暂无验收条目"))
+	end
+
+	table.insert(kids, ui.el("span", { class = "tb-label", text = "依赖" }))
+	if #(m.dependencies_eval or {}) > 0 then
+		for idx, dep in m.dependencies_eval do
+			local d_cls = if dep.blocking then "warn" else "ok"
+			local d_line = "["
+				.. (if dep.blocking then "未完成/阻塞" else "已满足")
+				.. "] "
+				.. dep.id
+				.. "（"
+				.. dep.kind
+				.. "）："
+				.. tostring(dep.note or "")
+			table.insert(
+				kids,
+				ui.el("div", { key = "mdep:" .. tostring(idx), class = "tb-blocker-row " .. d_cls, text = d_line })
+			)
+		end
+	else
+		table.insert(kids, note("无依赖"))
+	end
+
+	table.insert(kids, ui.el("span", { class = "tb-label", text = "当前阻塞" }))
+	if #(m.blockers or {}) > 0 then
+		for idx, b in m.blockers do
+			local b_cls = if b.severity == "high" then "err" else "warn"
+			local b_line = "["
+				.. tostring(b.kind)
+				.. "/"
+				.. tostring(b.severity)
+				.. "] "
+				.. tostring(b.summary)
+				.. (if b.version then " · v:" .. b.version else "")
+			table.insert(
+				kids,
+				ui.el("div", { key = "mblk:" .. tostring(idx), class = "tb-blocker-row " .. b_cls, text = b_line })
+			)
+		end
+	else
+		table.insert(kids, note("当前无阻塞项"))
+	end
+
+	table.insert(kids, ui.el("span", { class = "tb-label", text = "轮次与任务" }))
+	if #(m.rounds or {}) > 0 then
+		for _, r in m.rounds do
+			local r_title = "第 "
+				.. tostring(r.round)
+				.. " 轮 · "
+				.. tostring(r.status_label or matters.round_label(r.status))
+				.. (if #r.versions > 0 then " · v:" .. table.concat(r.versions, ",") else "")
+				.. (
+					if #r.rework_from > 0 then " · 返修自第 " .. table.concat(r.rework_from, ",") .. " 轮" else ""
+				)
+			local step_kids: { any } = { ui.el("span", { class = "tb-label", text = r_title }) }
+			for _, st in r.steps do
+				local flags: { string } = {}
+				if st.superseded then
+					table.insert(flags, "已被替代→" .. tostring(st.superseded_by or "新版"))
+				end
+				if st.is_replaced_retry then
+					table.insert(flags, "已由重试替代→" .. tostring(st.replaced_by_retry or ""))
+				end
+				if st.replaces_retry then table.insert(flags, "重试替代 " .. st.replaces_retry) end
+				if st.invalid_retry then table.insert(flags, st.invalid_retry) end
+				local diff_lbl = if st.diff and st.diff.label then st.diff.label else "项目当前 Diff"
+				local s_line = st.bot
+					.. (if st.task_type then "（" .. st.task_type .. "）" else "")
+					.. " · "
+					.. view.state_label(st.state)
+					.. " / "
+					.. tostring(st.delivery_label)
+					.. (if st.version then " · v:" .. st.version else "")
+					.. " · "
+					.. st.key
+					.. "\nDiff："
+					.. diff_lbl
+					.. (if st.diff and st.diff.ref then "（" .. st.diff.ref .. "）" else "")
+					.. (if st.output_file then "\n产物：" .. st.output_file else "")
+					.. (if #flags > 0 then "\n" .. table.concat(flags, "；") else "")
+				local s_btns: { any } = {
+					btn("查看任务", "matter-open-task=" .. st.key, { icon = "arrow-right" }),
+				}
+				if st.output_file and st.artifact_exists then
+					table.insert(
+						s_btns,
+						btn("打开产物", "matter-open-artifact=" .. st.output_file, { icon = "open" })
+					)
+				end
+				table.insert(
+					s_btns,
+					btn("移出事项", "matter-unlink=" .. m.id .. "|" .. st.key, { variant = "ghost" })
+				)
+				table.insert(
+					step_kids,
+					ui.el("div", { key = "mstep:" .. st.key, class = "tb-matter-step" }, {
+						note(s_line),
+						ui.el("div", { class = "tb-toolbar tb-wrap" }, s_btns),
+					})
+				)
+			end
+			table.insert(
+				kids,
+				ui.el("div", { key = "mround:" .. tostring(r.round), class = "tb-delivery-card" }, step_kids)
+			)
+		end
+	else
+		table.insert(kids, note("暂未关联已加载的任务"))
+	end
+	if #(m.missing_tasks or {}) > 0 then
+		table.insert(kids, ui.el("span", { class = "tb-label", text = "缺失引用" }))
+		for _, mt in m.missing_tasks do
+			table.insert(
+				kids,
+				note(mt.key .. (if mt.version then " · v:" .. mt.version else "") .. "（记录缺失或未加载）")
+			)
+		end
+	end
+	local _unused = d
+	return head,
+		ui.node("scroll", { key = "matter-detail", role = "tern-bots.matters.detail", gap = "sm", grow = 1 }, kids)
+end
+
+local function render_matters(d: any, header_bar: any): any
+	local ms = d.matters or matters.init()
+	local children: { any } = { header_bar }
+	local selected = ms.selected and ms.by_id and ms.by_id[ms.selected]
+	if selected then
+		if ms.notice then table.insert(children, note(ms.notice)) end
+		if d.error then
+			table.insert(children, ui_kit.banner(ui, "error", { key = "task-err", wrap = true, text = d.error }))
+		end
+		local dh, db = matter_details(d, selected)
+		table.insert(children, dh)
+		table.insert(children, db)
+		return ui.el("div", { class = "tb-tasks" }, children)
+	end
+	local proj_filter = if d.filters and d.filters.project then d.filters.project else "all"
+	local items = matters.visible(ms, proj_filter)
+	table.insert(
+		children,
+		ui.el("div", { key = "matter-tools", class = "tb-toolbar tb-wrap" }, {
+			btn("新建事项", "matter-create-open", { icon = "plus", title = "新建事项" }),
+			btn(
+				if ms.show_archived then "隐藏已归档" else "显示已归档",
+				"matter-toggle-archived",
+				{ icon = "archive", selected = ms.show_archived }
+			),
+			note("共 " .. tostring(#items) .. " 项"),
+		})
+	)
+	local create_box = matter_inline_forms(d, nil)
+	if create_box then table.insert(children, create_box) end
+	if ms.notice then table.insert(children, note(ms.notice)) end
+	if ms.error then
+		table.insert(children, ui_kit.banner(ui, "warn", { key = "matter-err", wrap = true, text = ms.error }))
+	end
+	if d.error then
+		table.insert(children, ui_kit.banner(ui, "error", { key = "task-err", wrap = true, text = d.error }))
+	end
+	local rows: { any } = {}
+	for _, m in items do
+		table.insert(rows, matter_row(m, ms.items or {}))
+	end
+	if #rows == 0 then
+		table.insert(
+			rows,
+			ui_kit.empty_state(ui, {
+				key = "matter-empty",
+				icon = "list",
+				title = if ms.total == 0 then "暂无事项记录。" else "没有符合当前筛选的事项",
+				description = "可点击「新建事项」或从任意任务详情加入事项；原 Job 列表仍完整保留。",
+			})
+		)
+	end
+	table.insert(
+		children,
+		ui.node("scroll", { key = "matter-list", role = "tern-bots.matters.list", gap = "sm", grow = 1 }, rows)
+	)
+	return ui.el("div", { class = "tb-tasks" }, children)
 end
 
 local function details(d: any): any
@@ -532,6 +905,37 @@ local function details(d: any): any
 		ui.el("span", { class = "tb-badge tb-delivery-badge " .. d_tone, text = d_label }),
 		btn("", "task-close-detail", { icon = "x", variant = "ghost", title = "关闭任务详情" }),
 	})
+	local diff_info = row.diff or matters.diff_attribution(row)
+	local owning_matter = view.matter_of_row(d, row)
+	local matter_controls: { any } = {}
+	if owning_matter then
+		table.insert(
+			matter_controls,
+			btn("所属事项：" .. owning_matter.title, "matter-select=" .. owning_matter.id, {
+				icon = "list",
+				title = "打开所属事项详情（" .. owning_matter.id .. "）",
+			})
+		)
+	else
+		table.insert(
+			matter_controls,
+			btn("加入事项", "matter-join-open", {
+				icon = "list",
+				disabled = not row.cwd,
+				title = "将当前任务加入同项目事项",
+			})
+		)
+		table.insert(
+			matter_controls,
+			btn("新建事项", "matter-create-open", {
+				icon = "plus",
+				disabled = not row.cwd,
+				title = "以当前任务为起点新建事项",
+			})
+		)
+	end
+	local inline_matter_box = matter_inline_forms(d, row)
+
 	local contents = {
 		note(
 			"任务 #"
@@ -540,6 +944,7 @@ local function details(d: any): any
 				.. row.job_id
 				.. (if row.task_type then " · 类型 " .. row.task_type else "")
 		),
+		ui.el("div", { key = "matter-link-bar", class = "tb-toolbar tb-wrap" }, matter_controls),
 		ui.el("div", { key = "delivery-card", class = "tb-delivery-card" }, delivery_kids),
 		note(
 			"项目："
@@ -610,19 +1015,30 @@ local function details(d: any): any
 				disabled = not row.output_file or not row.artifact_exists,
 				title = if row.output_file then row.output_file else "旧记录未包含产物路径",
 			}),
-			btn("查看变更", "task-open-diff", {
+			btn(diff_info.label, "task-open-diff", {
 				icon = "git",
 				disabled = not row.cwd,
-				title = if row.cwd then "打开项目 Git Diff：" .. row.cwd else "旧记录未包含项目路径",
+				title = if row.cwd
+					then ("打开 " .. diff_info.label .. "：" .. row.cwd .. (if diff_info.ref
+						then " · " .. diff_info.ref
+						else ""))
+					else "旧记录未包含项目路径",
 			}),
 		}),
 		note(
-			"产物："
+			"Diff 归属："
+				.. diff_info.label
+				.. (if diff_info.ref
+					then "（" .. diff_info.ref .. "）"
+					elseif diff_info.reason then "（" .. diff_info.reason .. "）"
+					else "")
+				.. "\n产物："
 				.. (row.output_file or "未知")
 				.. "\n状态："
 				.. (if row.artifact_exists then "记录为存在" else "不存在或无法确认")
 		),
 	}
+	if inline_matter_box then table.insert(contents, 3, inline_matter_box) end
 	if d.retry_target then
 		return head,
 			ui.node(
@@ -741,19 +1157,30 @@ function M.render(s: any, _btn: any?): any
 		btn("下一页", "task-page-next", { disabled = d.page >= d.pages }),
 	})
 	if not d.checked then table.insert(rows, pager) end
-	local children = {}
-	local function add(child: any)
-		if child ~= nil then table.insert(children, child) end
-	end
-	add(ui.el("div", { key = "tools", class = "tb-toolbar" }, {
+	local ms = d.matters
+	local matter_count = if ms and type(ms.total) == "number" then ms.total else 0
+	local is_matters = d.view_mode == "matters"
+	local header_bar = ui.el("div", { key = "tools", class = "tb-toolbar" }, {
 		ui.el("span", { class = "tb-label tb-grow", text = "任务" }),
-		btn("", "task-refresh", { icon = "refresh", variant = "ghost", title = "刷新任务记录" }),
+		btn("Job 列表", "task-view-mode=jobs", { selected = not is_matters, title = "查看原 Job 任务列表" }),
+		btn(
+			if matter_count > 0 then "事项 " .. tostring(matter_count) else "事项",
+			"task-view-mode=matters",
+			{ selected = is_matters, title = "查看事项视图" }
+		),
+		btn("", "task-refresh", { icon = "refresh", variant = "ghost", title = "刷新任务与事项记录" }),
 		btn(
 			"",
 			"task-settings",
 			{ icon = "settings", variant = "ghost", title = "归档设置", selected = d.settings }
 		),
-	}))
+	})
+	if is_matters then return render_matters(d, header_bar) end
+	local children = {}
+	local function add(child: any)
+		if child ~= nil then table.insert(children, child) end
+	end
+	add(header_bar)
 	if not view.selected(d) then
 		add(state_facets(d))
 		local toolbar, picker = filters(d)
@@ -789,12 +1216,22 @@ end
 
 function M.key(s: any, k: any): boolean
 	local d = s.tasks
+	if d and d.matters and (d.matters.picker_for or d.matters.creating_for) and k.name == "escape" then
+		d.matters.picker_for = nil
+		d.matters.creating_for = nil
+		return true
+	end
 	if d and d.open_filter and k.name == "escape" then
 		d.open_filter = nil
 		return true
 	end
 	if not d or not s.focus then return false end
 	local id = "." .. s.focus
+	if d.matters and d.matters.creating_for and id:match("%.matter%-create%-title$") then
+		d.matters.create_title = d.matters.create_title or tf.new("")
+		if k.name == "enter" then return true end
+		return tf.key(d.matters.create_title, k, false)
+	end
 	if d.retry_target and id:match("%.task%-retry%-prompt$") then
 		if k.name == "enter" then return tf.insert(d.retry_prompt, "\n") end
 		return tf.key(d.retry_prompt, k, true)

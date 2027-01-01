@@ -1,0 +1,543 @@
+{
+  "jobs": [
+    {
+      "job_id": "job-impl-v1",
+      "dispatcher": "飞哥",
+      "window": "",
+      "created_at": 1700000100,
+      "updated_at": 1700000120,
+      "done": true,
+      "tasks": [
+        {
+          "bot": "铁柱",
+          "agent": "agy",
+          "model": "gemini-test",
+          "actual_model": "gemini-test",
+          "model_evidence_source": "runner_chain",
+          "model_evidence_complete": true,
+          "model_chain": ["gemini-test"],
+          "cwd": "/synth/alpha/webapp",
+          "task_type": "implement",
+          "version": "v1",
+          "diff_scope": "exclusive",
+          "diff_ref": "commit:aaa1111",
+          "state": "succeeded",
+          "done": true,
+          "started_at": 1700000100,
+          "updated_at": 1700000120,
+          "output_file": "/synth/alpha/webapp/out-v1.md",
+          "artifact_exists": true
+        }
+      ]
+    },
+    {
+      "job_id": "job-rev-v1",
+      "dispatcher": "飞哥",
+      "window": "",
+      "created_at": 1700000200,
+      "updated_at": 1700000220,
+      "done": true,
+      "tasks": [
+        {
+          "bot": "翠花",
+          "agent": "kiro",
+          "model": "claude-sonnet-5-5",
+          "actual_model": "claude-sonnet-5-5",
+          "model_evidence_source": "runner_chain",
+          "model_evidence_complete": true,
+          "model_chain": ["claude-sonnet-5-5"],
+          "cwd": "/synth/alpha/webapp",
+          "task_type": "review",
+          "version": "v1",
+          "review_of": { "job_id": "job-impl-v1", "index": 1, "version": "v1" },
+          "state": "succeeded",
+          "done": true,
+          "delivery_rev": 1,
+          "started_at": 1700000200,
+          "updated_at": 1700000220,
+          "delivery": {
+            "status": "review_blocked",
+            "check_type": "static_review",
+            "version": "v1",
+            "source": { "kind": "bot", "name": "翠花", "role": "review" },
+            "next_owner": "铁柱",
+            "requires_runtime_test": true,
+            "runtime_test_done": false,
+            "model_check": { "status": "ok", "reasons": [] },
+            "blockers": [
+              { "id": "b1", "severity": "medium", "status": "open", "summary": "缺少空指针保护" }
+            ],
+            "evidence": [
+              { "label": "v1 审查报告", "path": "docs/review-v1.md" }
+            ],
+            "recorded_at": 1700000220
+          }
+        }
+      ]
+    },
+    {
+      "job_id": "job-impl-v2",
+      "dispatcher": "飞哥",
+      "window": "",
+      "created_at": 1700000300,
+      "updated_at": 1700000320,
+      "done": true,
+      "tasks": [
+        {
+          "bot": "铁柱",
+          "agent": "agy",
+          "model": "gemini-test",
+          "actual_model": "gemini-test",
+          "model_evidence_source": "runner_chain",
+          "model_evidence_complete": true,
+          "model_chain": ["gemini-test"],
+          "cwd": "/synth/alpha/webapp",
+          "task_type": "implement",
+          "version": "v2",
+          "rework_of": { "job_id": "job-rev-v1", "index": 1, "version": "v1" },
+          "state": "succeeded",
+          "done": true,
+          "started_at": 1700000300,
+          "updated_at": 1700000320
+        }
+      ]
+    },
+    {
+      "job_id": "job-rev-v2",
+      "dispatcher": "飞哥",
+      "window": "",
+      "created_at": 1700000400,
+      "updated_at": 1700000420,
+      "done": true,
+      "tasks": [
+        {
+          "bot": "翠花",
+          "agent": "kiro",
+          "model": "claude-sonnet-5-5",
+          "actual_model": "claude-sonnet-5-5",
+          "model_evidence_source": "runner_chain",
+          "model_evidence_complete": true,
+          "model_chain": ["claude-sonnet-5-5"],
+          "cwd": "/synth/alpha/webapp",
+          "task_type": "review",
+          "version": "v2",
+          "review_of": { "job_id": "job-impl-v2", "index": 1, "version": "v2" },
+          "state": "succeeded",
+          "done": true,
+          "delivery_rev": 1,
+          "started_at": 1700000400,
+          "updated_at": 1700000420,
+          "delivery": {
+            "status": "passed",
+            "check_type": "static_review",
+            "version": "v2",
+            "source": { "kind": "bot", "name": "翠花", "role": "review" },
+            "next_owner": "飞哥",
+            "requires_runtime_test": true,
+            "runtime_test_done": false,
+            "model_check": { "status": "ok", "reasons": [] },
+            "blockers": [
+              { "id": "b1", "severity": "medium", "status": "resolved", "summary": "空指针保护已补齐" }
+            ],
+            "evidence": [
+              { "label": "v2 复审报告", "path": "docs/review-v2.md" }
+            ],
+            "recorded_at": 1700000420
+          }
+        }
+      ]
+    },
+    {
+      "job_id": "job-beta-batch",
+      "dispatcher": "飞哥",
+      "window": "",
+      "created_at": 1700000500,
+      "updated_at": 1700000520,
+      "done": true,
+      "tasks": [
+        {
+          "bot": "铁柱",
+          "agent": "agy",
+          "model": "gemini-test",
+          "actual_model": "gemini-test",
+          "model_evidence_source": "runner_chain",
+          "model_evidence_complete": true,
+          "model_chain": ["gemini-test"],
+          "cwd": "/synth/beta/webapp",
+          "task_type": "implement",
+          "version": "v1",
+          "state": "succeeded",
+          "done": true,
+          "started_at": 1700000500,
+          "updated_at": 1700000510
+        },
+        {
+          "bot": "翠花",
+          "agent": "kiro",
+          "model": "claude-sonnet-5-5",
+          "cwd": "/synth/beta/webapp",
+          "task_type": "review",
+          "version": "v1",
+          "review_of": { "job_id": "job-beta-batch", "index": 1, "version": "v1" },
+          "state": "failed",
+          "can_retry": true,
+          "not_started": true,
+          "error": "模拟启动失败",
+          "done": true,
+          "started_at": 1700000510,
+          "updated_at": 1700000520
+        }
+      ]
+    },
+    {
+      "job_id": "job-beta-retry",
+      "dispatcher": "飞哥",
+      "window": "",
+      "retry_of": { "job_id": "job-beta-batch", "index": 2 },
+      "created_at": 1700000600,
+      "updated_at": 1700000620,
+      "done": true,
+      "tasks": [
+        {
+          "bot": "翠花",
+          "agent": "kiro",
+          "model": "claude-sonnet-5-5",
+          "actual_model": "claude-sonnet-5-5",
+          "model_evidence_source": "runner_chain",
+          "model_evidence_complete": true,
+          "model_chain": ["claude-sonnet-5-5"],
+          "cwd": "/synth/beta/webapp",
+          "task_type": "review",
+          "version": "v1",
+          "review_of": { "job_id": "job-beta-batch", "index": 1, "version": "v1" },
+          "state": "succeeded",
+          "done": true,
+          "delivery_rev": 1,
+          "started_at": 1700000600,
+          "updated_at": 1700000620,
+          "delivery": {
+            "status": "passed",
+            "check_type": "static_review",
+            "version": "v1",
+            "source": { "kind": "bot", "name": "翠花", "role": "review" },
+            "model_check": { "status": "ok", "reasons": [] },
+            "blockers": [],
+            "evidence": [{ "label": "重试复审报告", "ref": "job-beta-retry#1" }],
+            "recorded_at": 1700000620
+          }
+        }
+      ]
+    },
+    {
+      "job_id": "job-beta-bad-retry",
+      "dispatcher": "飞哥",
+      "window": "",
+      "retry_of": { "job_id": "job-beta-batch", "index": 1 },
+      "created_at": 1700000650,
+      "updated_at": 1700000660,
+      "done": true,
+      "tasks": [
+        {
+          "bot": "铁柱",
+          "agent": "agy",
+          "model": "gemini-test",
+          "cwd": "/synth/beta/webapp",
+          "task_type": "implement",
+          "version": "v1",
+          "state": "succeeded",
+          "done": true,
+          "started_at": 1700000650,
+          "updated_at": 1700000660
+        }
+      ]
+    },
+    {
+      "job_id": "job-conflict",
+      "dispatcher": "飞哥",
+      "window": "",
+      "created_at": 1700000700,
+      "updated_at": 1700000710,
+      "done": true,
+      "tasks": [
+        {
+          "bot": "铁柱",
+          "agent": "agy",
+          "model": "gemini-test",
+          "cwd": "/synth/alpha/webapp",
+          "task_type": "implement",
+          "version": "v1",
+          "state": "succeeded",
+          "done": true,
+          "started_at": 1700000700,
+          "updated_at": 1700000710
+        }
+      ]
+    },
+    {
+      "job_id": "job-legacy",
+      "dispatcher": "飞哥",
+      "window": "",
+      "created_at": 1700000800,
+      "updated_at": 1700000810,
+      "done": true,
+      "tasks": [
+        {
+          "bot": "小满",
+          "agent": "omp",
+          "model": "legacy-m",
+          "cwd": "/synth/alpha/webapp",
+          "state": "succeeded",
+          "done": true,
+          "reply": "旧任务纯文本回复"
+        }
+      ]
+    },
+    {
+      "job_id": "job-manual-pass",
+      "dispatcher": "飞哥",
+      "window": "",
+      "created_at": 1700000900,
+      "updated_at": 1700000910,
+      "done": true,
+      "tasks": [
+        {
+          "bot": "铁柱",
+          "agent": "agy",
+          "model": "gemini-test",
+          "cwd": "/synth/gamma/webapp",
+          "task_type": "implement",
+          "version": "v1",
+          "requires_runtime_test": false,
+          "state": "succeeded",
+          "done": true,
+          "delivery_rev": 1,
+          "started_at": 1700000900,
+          "updated_at": 1700000910,
+          "delivery": {
+            "status": "passed",
+            "version": "v1",
+            "source": { "kind": "bot", "name": "铁柱", "role": "implement" },
+            "requires_runtime_test": false,
+            "runtime_test_done": false,
+            "model_check": { "status": "ok", "reasons": [] },
+            "blockers": [],
+            "evidence": [{ "label": "已通过任务", "path": "docs/pass.md" }],
+            "recorded_at": 1700000910
+          }
+        }
+      ]
+    }
+  ],
+  "matters": [
+    {
+      "version": 1,
+      "id": "m-alpha",
+      "title": "Alpha 登录修复",
+      "project": "/synth/alpha/webapp",
+      "owner": "铁柱",
+      "goals": ["修复空指针并完成复审"],
+      "non_goals": ["不重构鉴权模块"],
+      "dependencies": [
+        { "id": "ext-ci", "kind": "external", "label": "CI 环境可用", "status": "resolved" }
+      ],
+      "criteria": [
+        {
+          "id": "ac-1",
+          "text": "通过 v2 独立复审",
+          "kind": "review",
+          "version": "v2",
+          "task_ref": { "job_id": "job-rev-v2", "index": 1, "version": "v2" }
+        },
+        {
+          "id": "ac-2",
+          "text": "业务验收签字（非法 Bot 代签）",
+          "kind": "manual",
+          "manual_status": "passed",
+          "source": { "kind": "manual", "by": "铁柱", "role": "implement", "note": "试图代签", "at": 1700000430 }
+        },
+        {
+          "id": "ac-3",
+          "text": "业务验收签字（source.kind=bot 伪装 owner）",
+          "kind": "manual",
+          "manual_status": "passed",
+          "source": { "kind": "bot", "by": "铁柱", "role": "owner", "note": "伪装 owner", "at": 1700000440 }
+        },
+        {
+          "id": "ac-4",
+          "text": "非 manual 人工标注（两端读侧策略一致）",
+          "kind": "review",
+          "manual_status": "passed",
+          "source": { "kind": "manual", "by": "铁柱", "role": "implement", "note": "非 manual 标注", "at": 1700000445 }
+        }
+      ],
+      "tasks": [
+        { "job_id": "job-impl-v1", "index": 1, "version": "v1" },
+        { "job_id": "job-rev-v1", "index": 1, "version": "v1" },
+        { "job_id": "job-impl-v2", "index": 1, "version": "v2" },
+        { "job_id": "job-rev-v2", "index": 1, "version": "v2" }
+      ],
+      "archived": false,
+      "created_at": 1700000100,
+      "updated_at": 1700000450
+    },
+    {
+      "version": 1,
+      "id": "m-beta",
+      "title": "Beta 表单校验",
+      "project": "/synth/beta/webapp",
+      "owner": "铁柱",
+      "goals": ["校验重试替代仅覆盖失败步骤"],
+      "non_goals": [],
+      "dependencies": [],
+      "criteria": [
+        {
+          "id": "ac-1",
+          "text": "重试后的审查结论",
+          "kind": "review",
+          "version": "v1",
+          "task_ref": { "job_id": "job-beta-batch", "index": 2, "version": "v1" }
+        },
+        {
+          "id": "ac-2",
+          "text": "业务人工标注",
+          "kind": "manual",
+          "manual_status": "passed",
+          "source": { "kind": "manual", "by": "飞哥", "role": "owner", "note": "业务确认", "at": 1700000630 }
+        }
+      ],
+      "tasks": [
+        { "job_id": "job-beta-batch", "index": 1, "version": "v1" },
+        { "job_id": "job-beta-batch", "index": 2, "version": "v1" },
+        { "job_id": "job-beta-retry", "index": 1, "version": "v1" },
+        { "job_id": "job-beta-bad-retry", "index": 1, "version": "v1" }
+      ],
+      "archived": false,
+      "created_at": 1700000500,
+      "updated_at": 1700000660
+    },
+    {
+      "version": 1,
+      "id": "m-dep-child",
+      "title": "依赖 Alpha 的后续事项",
+      "project": "/synth/alpha/webapp",
+      "owner": "嘎子",
+      "goals": ["等待 Alpha 完成"],
+      "non_goals": [],
+      "dependencies": [
+        { "id": "m-alpha", "kind": "matter", "status": "open" }
+      ],
+      "criteria": [],
+      "tasks": [],
+      "archived": false,
+      "created_at": 1700000700,
+      "updated_at": 1700000710
+    },
+    {
+      "version": 1,
+      "id": "m-archived",
+      "title": "已归档旧事项",
+      "project": "/synth/alpha/webapp",
+      "owner": "飞哥",
+      "goals": ["验证归档与恢复"],
+      "non_goals": [],
+      "dependencies": [],
+      "criteria": [],
+      "tasks": [],
+      "archived": true,
+      "archived_at": 1700000750,
+      "created_at": 1700000700,
+      "updated_at": 1700000750
+    },
+    {
+      "version": 1,
+      "id": "m-conflict-a",
+      "title": "冲突事项 A",
+      "project": "/synth/alpha/webapp",
+      "goals": [],
+      "non_goals": [],
+      "dependencies": [],
+      "criteria": [],
+      "tasks": [
+        { "job_id": "job-conflict", "index": 1, "version": "v1" }
+      ],
+      "archived": false,
+      "created_at": 1700000700,
+      "updated_at": 1700000710
+    },
+    {
+      "version": 1,
+      "id": "m-conflict-b",
+      "title": "冲突事项 B",
+      "project": "/synth/alpha/webapp",
+      "goals": [],
+      "non_goals": [],
+      "dependencies": [],
+      "criteria": [],
+      "tasks": [
+        { "job_id": "job-conflict", "index": 1, "version": "v1" }
+      ],
+      "archived": false,
+      "created_at": 1700000700,
+      "updated_at": 1700000710
+    },
+    {
+      "version": 1,
+      "id": "m-manual-ref",
+      "title": "人工条目带 task_ref 读侧兜底",
+      "project": "/synth/gamma/webapp",
+      "owner": "飞哥",
+      "goals": ["验证读侧忽略 manual 条目的 task_ref"],
+      "non_goals": [],
+      "dependencies": [],
+      "criteria": [
+        {
+          "id": "ac-control",
+          "text": "对照组：非 manual 可由 task_ref 推导为 passed",
+          "kind": "review",
+          "version": "v1",
+          "task_ref": { "job_id": "job-manual-pass", "index": 1, "version": "v1" }
+        },
+        {
+          "id": "ac-manual-no-status",
+          "text": "手改文件：manual 带 task_ref 且无 manual_status",
+          "kind": "manual",
+          "version": "v1",
+          "task_ref": { "job_id": "job-manual-pass", "index": 1, "version": "v1" }
+        },
+        {
+          "id": "ac-manual-owner",
+          "text": "手改文件：manual 带 task_ref 且 owner 签 passed",
+          "kind": "manual",
+          "version": "v1",
+          "task_ref": { "job_id": "job-manual-pass", "index": 1, "version": "v1" },
+          "manual_status": "passed",
+          "source": { "kind": "manual", "by": "飞哥", "role": "owner", "at": 1700000920 }
+        },
+        {
+          "id": "ac-manual-bot",
+          "text": "手改文件：manual 带 task_ref 且 bot 试图签 passed",
+          "kind": "manual",
+          "version": "v1",
+          "task_ref": { "job_id": "job-manual-pass", "index": 1, "version": "v1" },
+          "manual_status": "passed",
+          "source": { "kind": "manual", "by": "铁柱", "role": "implement", "at": 1700000930 }
+        },
+        {
+          "id": "ac-manual-blocked",
+          "text": "手改文件：manual 带 task_ref 且 owner 签 blocked",
+          "kind": "manual",
+          "version": "v1",
+          "task_ref": { "job_id": "job-manual-pass", "index": 1, "version": "v1" },
+          "manual_status": "blocked",
+          "source": { "kind": "manual", "by": "飞哥", "role": "owner", "at": 1700000940 }
+        }
+      ],
+      "tasks": [
+        { "job_id": "job-manual-pass", "index": 1, "version": "v1" }
+      ],
+      "archived": false,
+      "created_at": 1700000900,
+      "updated_at": 1700000940
+    }
+  ]
+}
