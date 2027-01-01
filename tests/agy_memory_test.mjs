@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -78,4 +79,88 @@ test('AGY routes by session and request, scrubs secrets, ignores history, though
   assert.deepEqual(writes.map(item => item.metadata.session_id), ['b', 'a', 'e']);
   assert.match(writes[0].content, /second[\s\S]*beta/);
   assert.match(writes[1].content, /first[\s\S]*alpha answer/);
+});
+
+test('AGY binds session context only to verified session/new cwd, once, and skips mismatch/load/unknown (B5)', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tern-agy-ctx-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ctxFile = join(dir, 'context.md');
+  writeFileSync(ctxFile, 'SESSION_ALPHA_CONTEXT');
+
+  const ctxPeer = `
+import { createInterface } from 'node:readline';
+import assert from 'node:assert/strict';
+assert(!process.env.TERN_BOT_AGY_CONTEXT && !process.env.TERN_BOT_AGY_CWD);
+const send = frame => console.log(JSON.stringify(frame));
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'session/new') {
+    const sid = params.cwd.includes('alpha') ? 's-alpha' : 's-beta';
+    send({ id, result: { sessionId: sid } });
+    continue;
+  }
+  if (method === 'session/load') {
+    send({ id, result: {} });
+    continue;
+  }
+  if (method === 'session/prompt') {
+    const text = params.prompt.map(p => p.text).join('\\n');
+    send({ id, result: { stopReason: 'end_turn', sid: params.sessionId, hasCtx: text.includes('SESSION_ALPHA_CONTEXT') } });
+  }
+}`;
+
+  async function runSession(env, sequence) {
+    const child = spawn(process.execPath, [bridge, process.execPath, '--input-type=module', '-e', ctxPeer], {
+      env, stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const rl = createInterface({ input: child.stdout });
+    const iter = rl[Symbol.asyncIterator]();
+    const responses = [];
+    for (const frame of sequence) {
+      child.stdin.write(JSON.stringify(frame) + '\n');
+      const { value, done } = await iter.next();
+      assert(!done, `unexpected EOF: ${stderr}`);
+      responses.push(JSON.parse(value));
+    }
+    child.stdin.end();
+    const code = await new Promise(resolve => child.on('close', resolve));
+    assert.equal(code, 0, stderr);
+    return responses;
+  }
+
+  const res = await runSession(
+    { TERN_BOT_AGY_CONTEXT: ctxFile, TERN_BOT_AGY_CWD: '/Users/rex/dev/alpha' },
+    [
+      { method: 'session/new', id: 1, params: { cwd: '/Users/rex/dev/alpha/' } },
+      { method: 'session/new', id: 2, params: { cwd: '/Users/rex/dev/beta' } },
+      { method: 'session/load', id: 3, params: { sessionId: 's-loaded' } },
+      { method: 'session/prompt', id: 10, params: { sessionId: 's-alpha', prompt: [{ type: 'text', text: 'p1' }] } },
+      { method: 'session/prompt', id: 11, params: { sessionId: 's-alpha', prompt: [{ type: 'text', text: 'p2' }] } },
+      { method: 'session/prompt', id: 12, params: { sessionId: 's-beta', prompt: [{ type: 'text', text: 'p3' }] } },
+      { method: 'session/prompt', id: 13, params: { sessionId: 's-loaded', prompt: [{ type: 'text', text: 'p4' }] } },
+      { method: 'session/prompt', id: 14, params: { sessionId: 's-unknown', prompt: [{ type: 'text', text: 'p5' }] } },
+    ]
+  );
+  const promptResults = res.slice(3).map(r => ({ id: r.id, sid: r.result.sid, hasCtx: r.result.hasCtx }));
+  assert.deepEqual(promptResults, [
+    { id: 10, sid: 's-alpha', hasCtx: true },
+    { id: 11, sid: 's-alpha', hasCtx: false },
+    { id: 12, sid: 's-beta', hasCtx: false },
+    { id: 13, sid: 's-loaded', hasCtx: false },
+    { id: 14, sid: 's-unknown', hasCtx: false },
+  ]);
+
+  // Fail closed when TERN_BOT_AGY_CWD is missing.
+  const fcRes = await runSession(
+    { TERN_BOT_AGY_CONTEXT: ctxFile },
+    [
+      { method: 'session/new', id: 1, params: { cwd: '/Users/rex/dev/alpha' } },
+      { method: 'session/prompt', id: 2, params: { sessionId: 's-alpha', prompt: [{ type: 'text', text: 'p1' }] } },
+    ]
+  );
+  assert.deepEqual(fcRes.slice(1).map(r => ({ id: r.id, sid: r.result.sid, hasCtx: r.result.hasCtx })), [
+    { id: 2, sid: 's-alpha', hasCtx: false },
+  ]);
 });

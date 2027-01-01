@@ -6,6 +6,7 @@ local tern_types = require("./tern_types")
 local profiles = require("./profiles")
 local delivery = require("./delivery")
 local window_state = require("./window-state")
+local memory_select = require("./memory_select")
 type Child = tern_types.Child
 type TimerHandle = tern_types.TimerHandle
 type WindowCx = tern_types.WindowCx
@@ -1680,9 +1681,25 @@ function bots.set_icon(name: string, icon: string)
 	bots.clear_avatar_files(name)
 end
 
-local function prompt_text(name: string, skill_dir: string?, resolved_skills: ResolvedSkills?): string
+local function prompt_text(
+	name: string,
+	skill_dir: string?,
+	resolved_skills: ResolvedSkills?,
+	cwd: string?,
+	memory_scope: memory_select.Scope?,
+	raw_memory: string?
+): (string, memory_select.SelectResult)
 	local dir = bots.dir(name)
-	local prompt = bots.read_soul(name) .. "\n" .. string.format(RULES, dir, dir, dir) .. "\n" .. bots.read_memory(name)
+	local source_mem = if raw_memory ~= nil then raw_memory else bots.read_memory(name)
+	local mem = memory_select.select(source_mem, {
+		cwd = cwd,
+		bot_dir = dir,
+		bot_root = BOTS,
+		home = HOME,
+		memory_path = dir .. "/MEMORY.md",
+		scope = memory_scope or "session",
+	})
+	local prompt = bots.read_soul(name) .. "\n" .. string.format(RULES, dir, dir, dir) .. "\n" .. mem.text
 	if resolved_skills and resolved_skills.no_skills then
 		if #resolved_skills.paths > 0 then
 			local lines = { "\n\nSkills selected for this bot (read SKILL.md before using):" }
@@ -1696,7 +1713,7 @@ local function prompt_text(name: string, skill_dir: string?, resolved_skills: Re
 	elseif skill_dir then
 		prompt ..= "\n\nBot skills are in `" .. skill_dir .. "`. Read the relevant SKILL.md before using a skill."
 	end
-	return prompt
+	return prompt, mem
 end
 
 function bots.sessions_dir(name: string, tern_session_id: number?): string
@@ -1977,12 +1994,19 @@ local AGY_TOOLS =
 	'["run_command","manage_task","read_file","write_file","edit_file","define_subagent","invoke_subagent","manage_subagents","send_message","search_web","ask_question","update_steps","schedule","run_workflow"]'
 
 -- AGY has no system-prompt flag, so each launch refreshes a hidden global custom agent
--- carrying the Bot persona; `--agent` selects it for new and resumed conversations alike.
-local function write_agy_agent(name: string, resolved_skills: ResolvedSkills, skill_dir: string?): string
+-- carrying the Bot persona and shared core memory only; project-specific memory is never
+-- written here (new launches pass it via per-session TERN_BOT_AGY_CONTEXT instead).
+local function write_agy_agent(
+	name: string,
+	resolved_skills: ResolvedSkills,
+	skill_dir: string?,
+	raw_memory: string
+): (string, memory_select.SelectResult)
 	local id = "tern-bot-" .. name
 	local dir = HOME .. "/.gemini/config/agents"
 	tern.fs.mkdir(dir)
 	local skills = if resolved_skills.no_skills then resolved_skills.paths else { skill_dir }
+	local prompt, core_mem = prompt_text(name, skill_dir, resolved_skills, nil, "core", raw_memory)
 	tern.fs.write(
 		dir .. "/" .. id .. ".md",
 		"---\nname: "
@@ -1994,10 +2018,10 @@ local function write_agy_agent(name: string, resolved_skills: ResolvedSkills, sk
 			.. "\nskills: "
 			.. tern.json.encode(tern.json.array(skills))
 			.. "\n---\n# System Prompt\n"
-			.. prompt_text(name, skill_dir, resolved_skills)
+			.. prompt
 			.. "\n"
 	)
-	return id
+	return id, core_mem
 end
 
 function bots.cleanup_launch_files()
@@ -2076,7 +2100,10 @@ function bots.build_command(
 	end
 	local tracked_sid: string? = nil
 	local prompt_file = if agent == "omp" or agent == "pi" then launch_file("launch-prompts", ".md") else nil
-	if prompt_file then tern.fs.write(prompt_file, prompt_text(name, nil, nil)) end
+	if prompt_file then
+		local text = prompt_text(name, nil, nil, cwd, "session")
+		tern.fs.write(prompt_file, text)
+	end
 	local bank = if type(json.hindsightBank) == "string" and json.hindsightBank ~= ""
 		then json.hindsightBank
 		else "feige-" .. name
@@ -2178,8 +2205,59 @@ function bots.build_command(
 			cmd ..= " --prompt " .. bots.shq(prompt)
 		end
 	elseif agent == "agy" then
+		local raw_memory = bots.read_memory(name)
+		-- Keep the shared global agent file strictly scoped to global/private skills and core memory.
+		local global_skills = bots.resolve_skills(name, nil, json)
+		local global_skill_dir = if global_skills.mode == "inherit" then global_skills.paths[1] else nil
+		local agy_agent_id, core_mem = write_agy_agent(name, global_skills, global_skill_dir, raw_memory)
+		-- Bind session-only project memory and workspace skills to this launch's cwd via agy-bot.mjs.
+		if not sid and cwd and cwd ~= "" then
+			local remaining_budget = math.max(0, memory_select.DEFAULT_TOTAL_BUDGET_BYTES - core_mem.bytes)
+			local dir = bots.dir(name)
+			local proj_delta = memory_select.select(raw_memory, {
+				cwd = cwd,
+				bot_dir = dir,
+				bot_root = BOTS,
+				home = HOME,
+				memory_path = dir .. "/MEMORY.md",
+				scope = "project_only",
+				total_budget_bytes = remaining_budget,
+				project_budget_bytes = math.min(memory_select.DEFAULT_PROJECT_BUDGET_BYTES, remaining_budget),
+			})
+			local global_skill_paths: { [string]: boolean } = {}
+			for _, gp in global_skills.paths do
+				global_skill_paths[gp] = true
+			end
+			local ws_skill_lines: { string } = {}
+			if resolved_skills.no_skills then
+				for i, sp in resolved_skills.paths do
+					if not global_skill_paths[sp] then
+						table.insert(ws_skill_lines, "- " .. (resolved_skills.names[i] or sp) .. ": `" .. sp .. "`")
+					end
+				end
+			end
+			local ctx_parts: { string } = {}
+			if proj_delta.text ~= "" then table.insert(ctx_parts, proj_delta.text) end
+			if #ws_skill_lines > 0 then
+				table.insert(
+					ctx_parts,
+					"## Workspace Skills (session-only for this cwd; read SKILL.md before using)\n"
+						.. table.concat(ws_skill_lines, "\n")
+				)
+			end
+			if #ctx_parts > 0 then
+				local context_file = launch_file("launch-prompts", ".md")
+				tern.fs.write(context_file, table.concat(ctx_parts, "\n\n") .. "\n")
+				cmd = "TERN_BOT_AGY_CONTEXT="
+					.. bots.shq(context_file)
+					.. " TERN_BOT_AGY_CWD="
+					.. bots.shq(cwd)
+					.. " "
+					.. cmd
+			end
+		end
 		cmd = "PATH=" .. bots.shq(tern.plugin.dir .. "/lib/agy-bin") .. ':"$PATH" ' .. cmd
-		cmd ..= " --agent " .. bots.shq(write_agy_agent(name, resolved_skills, skill_dir))
+		cmd ..= " --agent " .. bots.shq(agy_agent_id)
 		if sid then
 			cmd ..= " --conversation " .. bots.shq(sid)
 			tracked_sid = sid
@@ -2193,7 +2271,7 @@ function bots.build_command(
 			tracked_sid = sid
 		end
 		if prompt and prompt ~= "" then
-			local context = prompt_text(name, skill_dir, resolved_skills)
+			local context = prompt_text(name, skill_dir, resolved_skills, cwd, "session")
 			cmd ..= " --prompt " .. bots.shq(context .. "\n\n本轮用户消息：\n" .. prompt)
 		end
 	end
