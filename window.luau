@@ -713,7 +713,7 @@ local function remember_pick(payload: { [string]: any })
 	if payload.pick == true and launch.agent then bots.remember_launch(payload.bot, launch.agent, launch.model) end
 end
 
-local function sync_live_snapshot(cx: WindowCx, verify: boolean?, skip_reconcile: boolean?)
+local function sync_live_snapshot(cx: WindowCx, verify: boolean?, skip_reconcile: boolean?, allow_probe: boolean?)
 	if snapshot_timer then
 		snapshot_timer:cancel()
 		snapshot_timer = nil
@@ -775,7 +775,15 @@ local function sync_live_snapshot(cx: WindowCx, verify: boolean?, skip_reconcile
 	if not skip_reconcile and reconcile_folds then reconcile_folds(cx, panes, tabs) end
 	if update_activity then update_activity(cx, snapshot, panes) end
 	if sync_host_rails then
-		sync_host_rails(cx, window, snapshot, panes, tabs, wrote_snapshot and changed_panel_state, verify == true)
+		sync_host_rails(
+			cx,
+			window,
+			snapshot,
+			panes,
+			tabs,
+			wrote_snapshot and changed_panel_state,
+			if allow_probe ~= nil then allow_probe else verify == true
+		)
 	end
 end
 local function queue_snapshot(cx: WindowCx)
@@ -2382,9 +2390,14 @@ tern.route.open(function(req, cx)
 	return { handled = true }
 end)
 
+local IC_QUEUE_BASE_MS = 180
+local IC_QUEUE_MAX_IDLE_MS = 720
+local ic_queue_delay_ms = IC_QUEUE_BASE_MS
+
 local function poll_ic_queue()
-	ic_queue_timer = tern.timer(180, function(now_cx)
+	ic_queue_timer = tern.timer(ic_queue_delay_ms, function(now_cx)
 		ic_queue_timer = nil
+		local handled_any = false
 		if now_cx then
 			local ok_list, entries = pcall(tern.fs.list, IC_QUEUE_DIR)
 			if ok_list and type(entries) == "table" then
@@ -2396,11 +2409,17 @@ local function poll_ic_queue()
 							and not tern.fs.exists(dir .. "/claimed")
 							and not tern.fs.exists(dir .. "/result.json")
 						then
+							handled_any = true
 							handle_cli_request(now_cx :: WindowCx, dir, name, true)
 						end
 					end
 				end
 			end
+		end
+		if handled_any then
+			ic_queue_delay_ms = IC_QUEUE_BASE_MS
+		else
+			ic_queue_delay_ms = math.min(IC_QUEUE_MAX_IDLE_MS, ic_queue_delay_ms * 2)
 		end
 		poll_ic_queue()
 	end)
@@ -3523,7 +3542,7 @@ local function refresh_snapshot()
 			for pane in dispatch_close do
 				close_dispatch_when_ready(pane)
 			end
-			sync_live_snapshot(cx, true)
+			sync_live_snapshot(cx, false, false, true)
 		end
 		refresh_snapshot()
 	end)

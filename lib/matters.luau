@@ -1273,36 +1273,68 @@ function M.evaluate(valid_matters: { any }, corrupt_entries: { any }, by_key: { 
 	}
 end
 
-local function load_one(filename: string, known: any, now: number): (any?, any?)
+local function raw_signature(raw: string): string?
+	local len = #raw
+	if len > M.MAX_MATTER_BYTES then return nil end
+	local h1 = 2166136261
+	local h2 = 5381
+	for i = 1, len do
+		local b = string.byte(raw, i)
+		h1 = bit32.bxor(h1, b)
+		h1 = (bit32.lshift(h1, 24) + h1 * 403) % 4294967296
+		h2 = (h2 * 33 + b) % 4294967296
+	end
+	return string.format("%d:%08x:%08x", len, h1, h2)
+end
+
+local function load_one(filename: string, known: any, now: number, force_reread: boolean?): (any?, any?, boolean)
 	local mid = string.match(filename, "^(.+)%.json$") or filename
 	if not valid_matter_id(mid) then
-		return nil, corrupt_entry(mid, filename, "事项文件名无效：" .. filename)
+		return nil, corrupt_entry(mid, filename, "事项文件名无效：" .. filename), false
 	end
 	local path = matters_root() .. "/" .. filename
+	local changed = false
 	local ok, entry: any = pcall(function()
 		local fs: any = tern.fs
 		local stat: any = fs.stat
 		local info = if type(stat) == "function" then (stat :: any)(path) else nil
 		local mtime = if info then as_int_ts(info.mtime) else 0
 		local size = if info then (tonumber(info.size) or 0) else 0
-		if known and info and known.checked_at and known.mtime == mtime and known.size == size then return known end
+		if not force_reread and known and info and known.checked_at and known.mtime == mtime and known.size == size then
+			return known
+		end
 		local raw = tern.fs.read(path, M.MAX_MATTER_BYTES + 1)
 		if #raw > M.MAX_MATTER_BYTES then error("事项文件超过 256 KiB 上限", 0) end
+		local sig = raw_signature(raw)
+		if not force_reread and known and sig ~= nil and known.raw_sig == sig then
+			known.mtime = mtime
+			known.size = size
+			known.checked_at = now
+			return known
+		end
 		local decoded = tern.json.decode(raw)
 		local valid, verr = M.validate_matter(decoded, mid)
 		if not valid then error(verr or "事项记录校验失败", 0) end
-		return { record = valid, mtime = mtime, size = size, checked_at = now }
+		changed = true
+		return { record = valid, mtime = mtime, size = size, checked_at = now, raw_sig = sig }
 	end)
-	if not ok then return nil, corrupt_entry(mid, filename, "事项损坏：" .. tostring(entry)) end
-	return entry, nil
+	if not ok then
+		local msg = string.gsub(tostring(entry), "\nstack traceback:.*$", "")
+		return nil, corrupt_entry(mid, filename, "事项损坏：" .. msg), false
+	end
+	return entry, nil, changed
 end
 
-function M.refresh(ms: any, by_key: { [string]: any }): boolean
+function M.refresh(ms: any, by_key: { [string]: any }, force_eval: boolean?): boolean
 	ms.cache = ms.cache or {}
 	local root = matters_root()
 	local dir_ok, listed: any = pcall(tern.fs.list, root)
 	if not dir_ok then
 		-- No matters directory is completely normal (legacy records without matters).
+		if not force_eval and ms.loaded and ms.dir_exists == false and ms.error == nil and (ms.total or 0) == 0 then
+			ms.last_by_key = by_key
+			return false
+		end
 		ms.cache = {}
 		local empty_eval = M.evaluate({}, {}, by_key)
 		ms.items = empty_eval.items
@@ -1312,9 +1344,15 @@ function M.refresh(ms: any, by_key: { [string]: any }): boolean
 		ms.corrupt_count = 0
 		ms.error = nil
 		ms.total = 0
+		ms.loaded = true
+		ms.dir_exists = false
+		ms.last_corrupt_sig = ""
+		ms.last_truncated = false
+		ms.last_by_key = by_key
 		return true
 	end
 
+	local had_no_dir = not ms.loaded or ms.dir_exists ~= true
 	local files: { string } = {}
 	for _, name in listed do
 		if type(name) == "string" and string.sub(name, -5) == ".json" and string.sub(name, 1, 1) ~= "." then
@@ -1336,20 +1374,39 @@ function M.refresh(ms: any, by_key: { [string]: any }): boolean
 	local seen: { [string]: boolean } = {}
 	local valid_records: { any } = {}
 	local corrupt_entries: { any } = {}
+	local corrupt_parts: { string } = {}
+	local any_entry_changed = false
 	for _, name in files do
 		seen[name] = true
-		local entry, c_err = load_one(name, ms.cache[name], now)
+		local entry, c_err, entry_changed = load_one(name, ms.cache[name], now, force_eval)
 		if entry then
 			ms.cache[name] = entry
 			table.insert(valid_records, entry.record)
+			if entry_changed then any_entry_changed = true end
 		elseif c_err then
+			if ms.cache[name] ~= nil then any_entry_changed = true end
 			ms.cache[name] = nil
 			table.insert(corrupt_entries, c_err)
+			table.insert(corrupt_parts, name .. "\0" .. tostring(c_err.error or ""))
 		end
 	end
+	local removed = false
 	for name in ms.cache do
-		if not seen[name] then ms.cache[name] = nil end
+		if not seen[name] then
+			ms.cache[name] = nil
+			removed = true
+		end
 	end
+
+	local corrupt_sig = table.concat(corrupt_parts, "\n")
+	local need_eval = force_eval == true
+		or had_no_dir
+		or any_entry_changed
+		or removed
+		or corrupt_sig ~= (ms.last_corrupt_sig or "")
+		or truncated ~= (ms.last_truncated == true)
+		or ms.last_by_key ~= by_key
+	if not need_eval then return false end
 
 	local eval = M.evaluate(valid_records, corrupt_entries, by_key)
 	ms.items = eval.items
@@ -1371,6 +1428,11 @@ function M.refresh(ms: any, by_key: { [string]: any }): boolean
 	else
 		ms.error = nil
 	end
+	ms.loaded = true
+	ms.dir_exists = true
+	ms.last_corrupt_sig = corrupt_sig
+	ms.last_truncated = truncated
+	ms.last_by_key = by_key
 	if ms.selected and not ms.by_id[ms.selected] then ms.selected = nil end
 	return true
 end

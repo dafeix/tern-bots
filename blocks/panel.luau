@@ -1315,9 +1315,13 @@ local function reload_bots(s: any, periodic: boolean?, catalog: bots.SkillCatalo
 				table.insert(flat_live, e)
 			end
 		end
+		local prev_sum = s.health_summary
 		s.health_diag = bots.diagnose_profiles(flat_live)
+		s.health_diag_prof_sig = prof_sig
+		s.health_diag_live = window_state.clone_entries(flat_live)
 		if not s.tasks or not s.tasks.filters then task_view.init(s) end
 		s.health_summary = task_view.board_summary(s, s.health_diag)
+		changed = changed or not window_state.equal(prev_sum, s.health_summary)
 	end
 	if not periodic then
 		s.hist = nil
@@ -1781,12 +1785,34 @@ local function flat_live_entries(s: any): { any }
 	return out
 end
 
-local function refresh_health_cache(s: any, refresh_tasks: boolean?)
+local function refresh_health_cache(s: any, refresh_tasks: boolean?, periodic: boolean?): boolean
 	if not s.tasks or not s.tasks.filters then task_view.init(s) end
-	if refresh_tasks then tasks.refresh(s) end
-	s.health_diag = bots.diagnose_profiles(flat_live_entries(s))
-	s.health_summary = task_view.board_summary(s, s.health_diag)
+	local tasks_changed = if refresh_tasks then tasks.refresh(s) else false
+	local flat_live = flat_live_entries(s)
+	local cur_prof_sig = s.profiles_sig
+	local prev_diag = s.health_diag
+	local prev_sum = s.health_summary
+	local diag_changed = false
+	if
+		not periodic
+		or not prev_diag
+		or s.health_diag_prof_sig ~= cur_prof_sig
+		or not window_state.equal(s.health_diag_live, flat_live)
+	then
+		local next_diag = bots.diagnose_profiles(flat_live)
+		diag_changed = not window_state.equal(prev_diag, next_diag)
+		s.health_diag = next_diag
+		s.health_diag_prof_sig = cur_prof_sig
+		s.health_diag_live = window_state.clone_entries(flat_live)
+	end
+	local sum_changed = false
+	if not periodic or tasks_changed or diag_changed or not prev_sum then
+		local next_sum = task_view.board_summary(s, s.health_diag)
+		sum_changed = not window_state.equal(prev_sum, next_sum)
+		s.health_summary = next_sum
+	end
 	s.health_due = tern.now() + 15000
+	return tasks_changed or diag_changed or sum_changed
 end
 
 local function evaluate_dispatch_check(d: any)
@@ -5489,11 +5515,16 @@ local panel: BlockDef<any> = {
 					local changed = refresh_window(s, nil)
 					if prof_changed then changed = true end
 					if s.page == "tasks" and not s.tasks.retry_target and not s.tasks.settings then
-						changed = tasks.refresh(s) or changed
-						s.health_summary = task_view.board_summary(s, s.health_diag)
+						local tasks_changed = tasks.refresh(s)
+						if tasks_changed then
+							changed = true
+							s.health_summary = task_view.board_summary(s, s.health_diag)
+						elseif not s.health_summary then
+							s.health_summary = task_view.board_summary(s, s.health_diag)
+							changed = true
+						end
 					elseif tern.now() >= (s.health_due or 0) then
-						refresh_health_cache(s, true)
-						changed = true
+						changed = refresh_health_cache(s, true, true) or changed
 					end
 					if tern.now() >= s.bots_due then changed = reload_bots(s, true) or changed end
 					local has_timed = false
@@ -6996,6 +7027,15 @@ local panel: BlockDef<any> = {
 		elseif act == "health-check-prof" and val and s.dialog and s.dialog.kind == "health-check" then
 			s.dialog.selected_profile = val
 		elseif act == "health-check-refresh" and s.dialog and s.dialog.kind == "health-check" then
+			if s.tasks then
+				if s.tasks.cache then
+					for _, entry in s.tasks.cache do
+						entry.checked_at = nil
+					end
+				end
+				if s.tasks.matters and s.tasks.matters.cache then table.clear(s.tasks.matters.cache) end
+				s.tasks.force_refresh = true
+			end
 			refresh_health_cache(s, true)
 			evaluate_dispatch_check(s.dialog)
 		elseif act == "health-goto-task" and val then
