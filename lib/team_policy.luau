@@ -955,6 +955,26 @@ function policy.can_reuse_pane(live: any, meta: any, req: any): (boolean, string
 	return true, nil
 end
 
+policy.IDLE_GC_SEC = 900
+
+export type PaneStateRecord = { state: string, ts: number }
+
+function policy.record_pane_state(
+	cache: { [number]: PaneStateRecord },
+	pane: number,
+	state: string,
+	now_sec: number,
+	force: boolean?
+): PaneStateRecord
+	local prev = cache[pane]
+	if force == true or not prev or prev.state ~= state then
+		local rec: PaneStateRecord = { state = state, ts = now_sec }
+		cache[pane] = rec
+		return rec
+	end
+	return prev
+end
+
 function policy.can_gc_idle(
 	live: any,
 	meta: any,

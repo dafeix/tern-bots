@@ -151,20 +151,86 @@ assert(
 )
 
 -- idle GC validation
-assert(policy.can_gc_idle(base_live, base_meta, 4600, 3600, 99, nil), "parked idle dispatch past TTL is GC-eligible")
-assert(not policy.can_gc_idle(base_live, base_meta, 4599, 3600, 99, nil), "below TTL is not GC-eligible")
+assert(policy.IDLE_GC_SEC == 900, "default idle GC TTL is 15 minutes (900s)")
+assert(
+	not policy.can_gc_idle(base_live, base_meta, 1000 + 899, policy.IDLE_GC_SEC, 99, nil),
+	"14m59s idle is not GC-eligible"
+)
+assert(policy.can_gc_idle(base_live, base_meta, 1000 + 900, policy.IDLE_GC_SEC, 99, nil), "15m00s idle is GC-eligible")
+assert(policy.can_gc_idle(base_live, base_meta, 4600, 3600, 99, nil), "explicit 3600s TTL still respected")
+assert(not policy.can_gc_idle(base_live, base_meta, 4599, 3600, 99, nil), "below explicit TTL is not GC-eligible")
 assert(
 	policy.can_gc_idle(base_live, base_meta, 1005, 0, 99, "铁柱"),
 	"idle_sec=0 with matching bot filter GC-eligible"
 )
 assert(not policy.can_gc_idle(base_live, base_meta, 1005, 0, 99, "翠花"), "mismatched bot filter skipped")
-assert(not policy.can_gc_idle(base_live, base_meta, 9999, 3600, 42, nil), "focused pane never GC'd")
+assert(not policy.can_gc_idle(base_live, base_meta, 9999, policy.IDLE_GC_SEC, 42, nil), "focused pane never GC'd")
 local manual_meta = table.clone(base_meta)
 manual_meta.dispatch = false
 assert(not policy.can_gc_idle(base_live, manual_meta, 9999, 0, 99, nil), "non-dispatch pane never GC'd")
 local unparked_live = table.clone(base_live)
 unparked_live.parked = false
 assert(not policy.can_gc_idle(unparked_live, base_meta, 9999, 0, 99, nil), "visible unparked pane never GC'd")
+local busy_live = table.clone(base_live)
+busy_live.busy = true
+assert(not policy.can_gc_idle(busy_live, base_meta, 9999, 0, 99, nil), "busy/reserved pane never GC'd")
+local pinned_live_gc = table.clone(base_live)
+pinned_live_gc.pinned = true
+assert(not policy.can_gc_idle(pinned_live_gc, base_meta, 9999, 0, 99, nil), "pinned pane never GC'd")
+assert(not policy.can_gc_idle(working_live, base_meta, 9999, 0, 99, nil), "working pane never GC'd")
+local waiting_live = table.clone(base_live)
+waiting_live.state = "waiting_input"
+assert(not policy.can_gc_idle(waiting_live, base_meta, 9999, 0, 99, nil), "waiting_input pane never GC'd")
+local exited_live = table.clone(base_live)
+exited_live.state = "exited"
+assert(not policy.can_gc_idle(exited_live, base_meta, 9999, 0, 99, nil), "exited pane never GC'd")
+local unowned_live = table.clone(base_live)
+unowned_live.owned = false
+assert(not policy.can_gc_idle(unowned_live, base_meta, 9999, 0, 99, nil), "unowned pane never GC'd")
+local no_ts_live = table.clone(base_live)
+no_ts_live.state_ts = nil
+assert(not policy.can_gc_idle(no_ts_live, base_meta, 9999, policy.IDLE_GC_SEC, 99, nil), "missing state_ts skipped")
+
+-- pane state_ts refresh on delivery and state transitions (prevents GC right after reuse/delivery)
+do
+	local cache: { [number]: { state: string, ts: number } } = {}
+	local rec1 = policy.record_pane_state(cache, 42, "idle", 1000, false)
+	assert(rec1.state == "idle" and rec1.ts == 1000, "initial idle recorded")
+	-- Unchanged poll keeps original idle timestamp.
+	local rec_same = policy.record_pane_state(cache, 42, "idle", 2000, false)
+	assert(rec_same.ts == 1000, "poll with unchanged idle state keeps original ts")
+	-- Forced refresh on reuse/delivery resets state_ts even before adapter flips to working.
+	local rec_deliver = policy.record_pane_state(cache, 42, "idle", 2000, true)
+	assert(rec_deliver.state == "idle" and rec_deliver.ts == 2000, "delivery force-refreshes state_ts")
+	local delivered_live = table.clone(base_live)
+	delivered_live.state_ts = rec_deliver.ts
+	assert(
+		not policy.can_gc_idle(delivered_live, base_meta, 2005, policy.IDLE_GC_SEC, 99, nil),
+		"just-delivered pane is not GC-eligible"
+	)
+	assert(
+		not policy.can_gc_idle(delivered_live, base_meta, 2899, policy.IDLE_GC_SEC, 99, nil),
+		"delivered pane at 14m59s is not GC-eligible"
+	)
+	assert(
+		policy.can_gc_idle(delivered_live, base_meta, 2900, policy.IDLE_GC_SEC, 99, nil),
+		"delivered pane at 15m00s is GC-eligible"
+	)
+	-- Fast working -> idle transition also advances state_ts.
+	local rec_work = policy.record_pane_state(cache, 42, "working", 2100, false)
+	assert(rec_work.state == "working" and rec_work.ts == 2100, "working transition recorded")
+	local rec_idle2 = policy.record_pane_state(cache, 42, "idle", 2101, false)
+	assert(rec_idle2.state == "idle" and rec_idle2.ts == 2101, "idle transition refreshes ts")
+	delivered_live.state_ts = rec_idle2.ts
+	assert(
+		not policy.can_gc_idle(delivered_live, base_meta, 2999, policy.IDLE_GC_SEC, 99, nil),
+		"pane idle 898s after fast turn is not GC-eligible"
+	)
+	assert(
+		policy.can_gc_idle(delivered_live, base_meta, 3001, policy.IDLE_GC_SEC, 99, nil),
+		"pane idle 900s after fast turn is GC-eligible"
+	)
+end
 
 -- explicit close validation
 assert(policy.can_explicit_close(base_live, base_meta, 99, false), "idle dispatch pane can be explicitly closed")

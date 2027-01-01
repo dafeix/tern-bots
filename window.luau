@@ -385,12 +385,7 @@ local function collect_live_bots(
 					and meta.cwd == a.cwd
 					and meta.sid == sids[k]
 				local entry = dispatch_close[a.pane]
-				local st_rec = pane_state_cache[a.pane]
-				local now_ts = os.time()
-				if not st_rec or st_rec.state ~= a.state then
-					st_rec = { state = a.state, ts = now_ts }
-					pane_state_cache[a.pane] = st_rec
-				end
+				local st_rec = policy.record_pane_state(pane_state_cache, a.pane, a.state, os.time(), false)
 				if a.state == "working" then unread_state[a.pane] = nil end
 				local preview = if type(a.last_message) == "string" and a.last_message ~= ""
 					then string.gsub(string.sub(a.last_message, 1, 140), "%s+", " ")
@@ -458,7 +453,7 @@ local function close_dispatch_when_ready(pane: number)
 	end)
 end
 
-local IDLE_GC_SEC = 3600
+local IDLE_GC_SEC = policy.IDLE_GC_SEC
 
 local function dispatch_result_saved(pane: number, saved: boolean)
 	local entry = dispatch_close[pane]
@@ -508,6 +503,13 @@ end
 local function submit(cx: WindowCx, pane: number, text: string)
 	cx.agents:ask(pane, text)
 	reserved[pane] = true
+	policy.record_pane_state(
+		pane_state_cache,
+		pane,
+		if pane_state_cache[pane] then pane_state_cache[pane].state else "idle",
+		os.time(),
+		true
+	)
 end
 
 local function collect_window_nav(
@@ -1253,6 +1255,13 @@ local function reuse_bot(
 		error("向复用分块投递任务失败：" .. tostring(ask_err), 0)
 	end
 	if was_parked then preserve_parked_after_ask(cx, pane) end
+	policy.record_pane_state(
+		pane_state_cache,
+		pane,
+		if live and live.state then live.state else "idle",
+		os.time(),
+		true
+	)
 	dispatch_close[pane] = nil
 	local next_meta = table.clone(meta)
 	next_meta.identity = if launch and launch.identity then launch.identity else bots.new_session_id()
@@ -1686,6 +1695,7 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 				error(tostring(ask_err), 0)
 			end
 			if target.parked or dispatch_parked_intent[target.pane] then preserve_parked_after_ask(cx, target.pane) end
+			policy.record_pane_state(pane_state_cache, target.pane, target.state, os.time(), true)
 			if type(anchor) == "number" and dispatch_parked_intent[anchor] then
 				preserve_parked_after_ask(cx, anchor)
 			end
@@ -3659,6 +3669,9 @@ local function last_message_preview(cx: WindowCx, pane: number, fallback: string
 end
 
 tern.on("agent_state", function(ev: AgentStateEvent, cx: WindowCx)
+	if type(ev.new) == "string" and (pane_state_cache[ev.pane] ~= nil or owner(ev.pane) ~= nil) then
+		policy.record_pane_state(pane_state_cache, ev.pane, ev.new, os.time(), false)
+	end
 	local entry = dispatch_close[ev.pane]
 	local ameta = owner(ev.pane)
 	if
@@ -3685,6 +3698,15 @@ tern.on("agent_finished", function(ev: AgentFinishedEvent, cx: WindowCx)
 	local map = read_live_map()
 	local bot = map[tostring(ev.pane)]
 	if not ic_reserved[ev.pane] and not sync_reserved[ev.pane] then reserved[ev.pane] = nil end
+	if pane_state_cache[ev.pane] ~= nil or owner(ev.pane) ~= nil then
+		policy.record_pane_state(
+			pane_state_cache,
+			ev.pane,
+			if ev.result == "exited" then "exited" else "idle",
+			os.time(),
+			true
+		)
+	end
 	local managed = jobs.event(cx, ev.pane, ev.result)
 	local entry = dispatch_close[ev.pane]
 	if ev.result == "done" and entry then
