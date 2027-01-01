@@ -299,9 +299,66 @@ function profiles.read(root: string): (Store, string?)
 	return st, err
 end
 
-local function write_copy(path: string, text: string)
-	tern.fs.write(path, text)
-	if tern.fs.read(path, MAX_BYTES + 1) ~= text then error("预设写入校验失败：" .. path, 0) end
+local function await_op(start: () -> any, on_done: (err: string?, cx: any?) -> ())
+	local ok, op = pcall(start)
+	if not ok then
+		on_done(tostring(op), nil)
+		return
+	end
+	if op == nil then
+		on_done(nil, nil)
+		return
+	end
+	local next_fn = (op :: any).next
+	if type(next_fn) ~= "function" then
+		on_done("fs 操作未返回有效的 Awaitable", nil)
+		return
+	end
+	local done = false
+	local function finish(err: string?, cx: any?)
+		if done then return end
+		done = true
+		on_done(err, cx)
+	end
+	local sync_called = false
+	local sync_err: string? = nil
+	local sync_cx: any = nil
+	local in_next = true
+	local reg_ok, reg_err = pcall(next_fn, op, function(_res: any?, op_err: any?, cx: any?)
+		local msg = if op_err ~= nil then tostring(op_err) else nil
+		if in_next then
+			sync_called = true
+			sync_err = msg
+			sync_cx = cx
+		else
+			finish(msg, cx)
+		end
+	end)
+	in_next = false
+	if not reg_ok then
+		finish(tostring(reg_err), nil)
+	elseif sync_called then
+		finish(sync_err, sync_cx)
+	end
+end
+
+local function write_copy(path: string, text: string, on_done: (err: string?, cx: any?) -> ())
+	await_op(function() return tern.fs.write(path, text) end, function(werr, cx)
+		if werr ~= nil then
+			on_done(werr, cx)
+			return
+		end
+		local ok, read_back = pcall(tern.fs.read, path, MAX_BYTES + 1)
+		if not ok then
+			on_done(tostring(read_back), cx)
+			return
+		end
+		if read_back ~= text then
+			on_done("预设写入校验失败：" .. path, cx)
+			return
+		end
+		on_done(nil, cx)
+	end)
 end
 
 export type WritePlan = {
@@ -324,18 +381,135 @@ local function encode_store(store: Store): string
 	return text
 end
 
-local function write_store_text(root: string, text: string, recovery: string?)
+local function write_store_text(root: string, text: string, recovery: string?, on_done: (err: string?, cx: any?) -> ())
 	local main_path = root .. "/" .. FILE_NAME
 	local journal_path = root .. "/" .. JOURNAL_NAME
-	if recovery then write_copy(main_path, recovery) end
-	write_copy(journal_path, text)
-	write_copy(main_path, text)
-	pcall(tern.fs.remove, journal_path)
+	local function remove_journal(last_cx: any)
+		await_op(
+			function() return tern.fs.remove(journal_path) end,
+			function(_rerr, rcx) on_done(nil, if rcx ~= nil then rcx else last_cx) end
+		)
+	end
+	local function write_main()
+		write_copy(main_path, text, function(err, cx)
+			if err then
+				on_done(err, cx)
+				return
+			end
+			remove_journal(cx)
+		end)
+	end
+	local function write_journal()
+		write_copy(journal_path, text, function(err, cx)
+			if err then
+				on_done(err, cx)
+				return
+			end
+			write_main()
+		end)
+	end
+	if recovery then
+		write_copy(main_path, recovery, function(err, cx)
+			if err then
+				on_done(err, cx)
+				return
+			end
+			write_journal()
+		end)
+	else
+		write_journal()
+	end
 end
 
-local function write_store(root: string, store: Store, recovery: string?)
-	local text = encode_store(store)
-	write_store_text(root, text, recovery)
+local function write_store(root: string, store: Store, recovery: string?, on_done: (err: string?, cx: any?) -> ())
+	local ok, text = pcall(encode_store, store)
+	if not ok then
+		on_done(tostring(text), nil)
+		return
+	end
+	write_store_text(root, text, recovery, on_done)
+end
+
+type QueueFinish = (after: (() -> ())?) -> ()
+type QueueJob = (finish: QueueFinish) -> ()
+
+local BUSY_SYNC_ERR = "预设写入正在进行中：请传入回调或稍后重试"
+local write_queue: { QueueJob } = {}
+local write_queue_active = false
+
+local function pump_write_queue()
+	if write_queue_active then return end
+	local job = table.remove(write_queue, 1)
+	if not job then return end
+	write_queue_active = true
+	local finished = false
+	local function finish(after: (() -> ())?)
+		if finished then return end
+		finished = true
+		local cb_ok = true
+		local cb_err: any = nil
+		if after then
+			cb_ok, cb_err = pcall(after)
+		end
+		write_queue_active = false
+		pump_write_queue()
+		if not cb_ok then error(cb_err, 0) end
+	end
+	local ok, err = pcall(job, finish)
+	if not ok then
+		finish(nil)
+		error(err, 0)
+	end
+end
+
+local function require_write_queue()
+	if not write_queue_active then error("内部错误：须在 profiles.enqueue 内调用", 0) end
+end
+
+local function run_sync_in_queue(fn: () -> (any, any)): (any, any)
+	if write_queue_active then error(BUSY_SYNC_ERR, 0) end
+	write_queue_active = true
+	local ok, r1, r2 = pcall(fn)
+	write_queue_active = false
+	pump_write_queue()
+	if not ok then error(r1, 0) end
+	return r1, r2
+end
+
+-- Same-VM FIFO single-flight queue for preset writes. Callers must perform
+-- read -> validate -> build -> commit inside `job` and invoke `finish` on every exit path.
+function profiles.is_writing(): boolean return write_queue_active end
+
+function profiles.enqueue(job: QueueJob)
+	table.insert(write_queue, job)
+	pump_write_queue()
+end
+
+local function settle_store(
+	root: string,
+	store: Store,
+	recovery: string?,
+	on_done: ((Store?, string?, any?) -> ())?
+): Store?
+	if on_done then
+		write_store(root, store, recovery, function(err, cx)
+			if err then
+				on_done(nil, err, cx)
+			else
+				on_done(store, nil, cx)
+			end
+		end)
+		return nil
+	end
+	local finished = false
+	local write_err: string? = nil
+	write_store(root, store, recovery, function(err)
+		finished = true
+		write_err = err
+	end)
+	if not finished then error("预设写入未完成：异步文件系统需要传入回调", 0) end
+	if write_err then error(write_err, 0) end
+	return store
 end
 
 local function apply_layer(out: { [string]: any }, layer: RoutePatch?)
@@ -425,38 +599,75 @@ function profiles.soft_readonly_bots(
 	return degraded
 end
 
-function profiles.set_active(root: string, id: string?): Store
+local function set_active_impl(root: string, id: string?, on_done: ((Store?, string?, any?) -> ())?): Store?
 	local st, err, recovery = read_store_raw(root)
-	if err then error("切换预设失败：" .. err, 0) end
+	if err then
+		local msg = "切换预设失败：" .. err
+		if on_done then
+			on_done(nil, msg, nil)
+			return nil
+		end
+		error(msg, 0)
+	end
 	if id ~= nil and id ~= "" then
-		if not st.profiles[id] then error("找不到预设：" .. id, 0) end
+		if not st.profiles[id] then
+			local msg = "找不到预设：" .. id
+			if on_done then
+				on_done(nil, msg, nil)
+				return nil
+			end
+			error(msg, 0)
+		end
 		st.active = id
 	else
 		st.active = nil
 	end
-	write_store(root, st, recovery)
-	return st
+	return settle_store(root, st, recovery, on_done)
 end
 
-function profiles.save_snapshot(
+function profiles.set_active(root: string, id: string?, on_done: ((Store?, string?, any?) -> ())?): Store?
+	if on_done then
+		profiles.enqueue(function(finish)
+			local ok, err = pcall(function()
+				set_active_impl(root, id, function(st, serr, cx)
+					finish(function() on_done(st, serr, cx) end)
+				end)
+			end)
+			if not ok then finish(function() on_done(nil, tostring(err), nil) end) end
+		end)
+		return nil
+	end
+	local st = run_sync_in_queue(function() return set_active_impl(root, id, nil), nil end)
+	return st :: Store
+end
+
+local function save_snapshot_impl(
 	root: string,
 	id: string?,
 	name: string,
 	note: string?,
 	bot_configs: { [string]: { [string]: any } },
-	activate: boolean?
-): (string, Store)
+	activate: boolean?,
+	on_done: ((string?, Store?, string?, any?) -> ())?
+): (string?, Store?)
+	local function fail(msg: string): (string?, Store?)
+		if on_done then
+			on_done(nil, nil, msg, nil)
+			return nil, nil
+		end
+		error(msg, 0)
+	end
 	local clean_name = trim(name)
-	if clean_name == "" or #clean_name > 96 then error("预设名称不能为空且不超过 96 字节", 0) end
+	if clean_name == "" or #clean_name > 96 then return fail("预设名称不能为空且不超过 96 字节") end
 	local st, err, recovery = read_store_raw(root)
-	if err then error("保存预设失败：" .. err, 0) end
+	if err then return fail("保存预设失败：" .. err) end
 	local target_id = if id and trim(id) ~= "" then trim(id) else profiles.slug_from_name(clean_name, st.profiles)
 	if not profiles.is_valid_id(target_id) then
-		error("预设 ID 仅允许字母、数字、_ 或 -（1–32 位）", 0)
+		return fail("预设 ID 仅允许字母、数字、_ 或 -（1–32 位）")
 	end
 	local is_new = st.profiles[target_id] == nil
 	if is_new and #st.order >= MAX_PROFILES then
-		error("预设数量已达上限（" .. tostring(MAX_PROFILES) .. "）", 0)
+		return fail("预设数量已达上限（" .. tostring(MAX_PROFILES) .. "）")
 	end
 	local overrides: { [string]: RoutePatch } = {}
 	for bot_name, cfg in bot_configs do
@@ -468,7 +679,7 @@ function profiles.save_snapshot(
 			end
 			if route.agent == nil then route.agent = "omp" end
 			local parsed, verr = validate_route(route, bot_name)
-			if verr then error("保存预设失败：" .. verr, 0) end
+			if verr then return fail("保存预设失败：" .. verr) end
 			if parsed and route_non_empty(parsed) then overrides[bot_name] = parsed end
 		end
 	end
@@ -482,14 +693,77 @@ function profiles.save_snapshot(
 	}
 	if is_new then table.insert(st.order, target_id) end
 	if activate ~= false then st.active = target_id end
-	write_store(root, st, recovery)
+	if on_done then
+		write_store(root, st, recovery, function(werr, cx)
+			if werr then
+				on_done(nil, nil, werr, cx)
+			else
+				on_done(target_id, st, nil, cx)
+			end
+		end)
+		return nil, nil
+	end
+	settle_store(root, st, recovery, nil)
 	return target_id, st
 end
 
-function profiles.delete(root: string, id: string): Store
+function profiles.save_snapshot_locked(
+	root: string,
+	id: string?,
+	name: string,
+	note: string?,
+	bot_configs: { [string]: { [string]: any } },
+	activate: boolean?,
+	on_done: (string?, Store?, string?, any?) -> ()
+)
+	require_write_queue()
+	save_snapshot_impl(root, id, name, note, bot_configs, activate, on_done)
+end
+
+function profiles.save_snapshot(
+	root: string,
+	id: string?,
+	name: string,
+	note: string?,
+	bot_configs: { [string]: { [string]: any } },
+	activate: boolean?,
+	on_done: ((string?, Store?, string?, any?) -> ())?
+): (string?, Store?)
+	if on_done then
+		profiles.enqueue(function(finish)
+			local ok, err = pcall(function()
+				save_snapshot_impl(root, id, name, note, bot_configs, activate, function(saved_id, st, serr, cx)
+					finish(function() on_done(saved_id, st, serr, cx) end)
+				end)
+			end)
+			if not ok then finish(function() on_done(nil, nil, tostring(err), nil) end) end
+		end)
+		return nil, nil
+	end
+	local saved_id, st = run_sync_in_queue(
+		function() return save_snapshot_impl(root, id, name, note, bot_configs, activate, nil) end
+	)
+	return saved_id :: string?, st :: Store?
+end
+
+local function delete_impl(root: string, id: string, on_done: ((Store?, string?, any?) -> ())?): Store?
 	local st, err, recovery = read_store_raw(root)
-	if err then error("删除预设失败：" .. err, 0) end
-	if not st.profiles[id] then error("找不到预设：" .. id, 0) end
+	if err then
+		local msg = "删除预设失败：" .. err
+		if on_done then
+			on_done(nil, msg, nil)
+			return nil
+		end
+		error(msg, 0)
+	end
+	if not st.profiles[id] then
+		local msg = "找不到预设：" .. id
+		if on_done then
+			on_done(nil, msg, nil)
+			return nil
+		end
+		error(msg, 0)
+	end
 	st.profiles[id] = nil
 	local next_order: { string } = {}
 	for _, existing in st.order do
@@ -497,8 +771,23 @@ function profiles.delete(root: string, id: string): Store
 	end
 	st.order = next_order
 	if st.active == id then st.active = nil end
-	write_store(root, st, recovery)
-	return st
+	return settle_store(root, st, recovery, on_done)
+end
+
+function profiles.delete(root: string, id: string, on_done: ((Store?, string?, any?) -> ())?): Store?
+	if on_done then
+		profiles.enqueue(function(finish)
+			local ok, err = pcall(function()
+				delete_impl(root, id, function(st, derr, cx)
+					finish(function() on_done(st, derr, cx) end)
+				end)
+			end)
+			if not ok then finish(function() on_done(nil, tostring(err), nil) end) end
+		end)
+		return nil
+	end
+	local st = run_sync_in_queue(function() return delete_impl(root, id, nil), nil end)
+	return st :: Store
 end
 
 -- Validates, merges, and encodes a per-bot patch against the active profile without writing to disk.
@@ -534,13 +823,81 @@ function profiles.prepare_patch_bot(root: string, bot_name: string, model_patch:
 	}
 end
 
-function profiles.commit_plan(plan: WritePlan) write_store_text(plan.root, plan.text, plan.recovery) end
+local function commit_plan_impl(plan: WritePlan, on_done: ((string?, any?) -> ())?)
+	if on_done then
+		write_store_text(plan.root, plan.text, plan.recovery, on_done)
+		return
+	end
+	local finished = false
+	local write_err: string? = nil
+	write_store_text(plan.root, plan.text, plan.recovery, function(err)
+		finished = true
+		write_err = err
+	end)
+	if not finished then error("预设写入未完成：异步文件系统需要传入回调", 0) end
+	if write_err then error(write_err, 0) end
+end
 
-function profiles.patch_bot(root: string, bot_name: string, model_patch: { [string]: any }): boolean
-	local plan = profiles.prepare_patch_bot(root, bot_name, model_patch)
-	if not plan then return false end
-	profiles.commit_plan(plan)
-	return true
+function profiles.commit_plan_locked(plan: WritePlan, on_done: (string?, any?) -> ())
+	require_write_queue()
+	commit_plan_impl(plan, on_done)
+end
+
+function profiles.commit_plan(plan: WritePlan, on_done: ((string?, any?) -> ())?)
+	if on_done then
+		profiles.enqueue(function(finish)
+			local ok, err = pcall(function()
+				commit_plan_impl(plan, function(cerr, cx)
+					finish(function() on_done(cerr, cx) end)
+				end)
+			end)
+			if not ok then finish(function() on_done(tostring(err), nil) end) end
+		end)
+		return
+	end
+	run_sync_in_queue(function()
+		commit_plan_impl(plan, nil)
+		return nil, nil
+	end)
+end
+
+function profiles.patch_bot(
+	root: string,
+	bot_name: string,
+	model_patch: { [string]: any },
+	on_done: ((boolean?, string?, any?) -> ())?
+): boolean?
+	if on_done then
+		profiles.enqueue(function(finish)
+			local ok, plan = pcall(profiles.prepare_patch_bot, root, bot_name, model_patch)
+			if not ok then
+				finish(function() on_done(nil, tostring(plan), nil) end)
+				return
+			end
+			if not plan then
+				finish(function() on_done(false, nil, nil) end)
+				return
+			end
+			local ok_c, err_c = pcall(function()
+				commit_plan_impl(plan, function(err, cx)
+					if err then
+						finish(function() on_done(nil, err, cx) end)
+					else
+						finish(function() on_done(true, nil, cx) end)
+					end
+				end)
+			end)
+			if not ok_c then finish(function() on_done(nil, tostring(err_c), nil) end) end
+		end)
+		return nil
+	end
+	local patched = run_sync_in_queue(function()
+		local plan = profiles.prepare_patch_bot(root, bot_name, model_patch)
+		if not plan then return false, nil end
+		commit_plan_impl(plan, nil)
+		return true, nil
+	end)
+	return patched :: boolean
 end
 
 return profiles

@@ -2045,41 +2045,65 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 					error("use 须提供预设 ID，或传入 none 停用预设", 0)
 				end
 				local target_id = if string.lower(request.id) == "none" then nil else request.id
-				local res = bots.use_profile(target_id)
-				sync_live_snapshot(cx)
-				tern.chrome.refresh()
-				respond({
-					ok = true,
-					active = if res.active then res.active.id else nil,
-					active_name = if res.active then res.active.name else nil,
-					soft_readonly = tern.json.array(res.soft_readonly),
-				})
+				bots.use_profile(target_id, function(res, err, next_cx)
+					if err or not res then
+						respond({ error = tostring(err or "切换预设失败") })
+						return
+					end
+					local post_ok, post_err = pcall(function()
+						if next_cx then sync_live_snapshot(next_cx :: WindowCx) end
+						tern.chrome.refresh()
+						respond({
+							ok = true,
+							active = if res.active then res.active.id else nil,
+							active_name = if res.active then res.active.name else nil,
+							soft_readonly = tern.json.array(res.soft_readonly),
+						})
+					end)
+					if not post_ok then respond({ error = tostring(post_err) }) end
+				end)
 				return
 			elseif sub == "save" then
 				local pname = if type(request.name) == "string" then request.name else ""
 				local pid = if type(request.id) == "string" and request.id ~= "" then request.id else nil
 				local pnote = if type(request.note) == "string" and request.note ~= "" then request.note else nil
 				local activate = request.activate ~= false
-				local saved_id, active_p, soft = bots.save_profile(pid, pname, pnote, activate)
-				sync_live_snapshot(cx)
-				tern.chrome.refresh()
-				respond({
-					ok = true,
-					id = saved_id,
-					active = if active_p then active_p.id else nil,
-					active_name = if active_p then active_p.name else nil,
-					soft_readonly = tern.json.array(soft),
-				})
+				bots.save_profile(pid, pname, pnote, activate, function(saved_id, active_p, soft, err, next_cx)
+					if err or not saved_id then
+						respond({ error = tostring(err or "保存预设失败") })
+						return
+					end
+					local post_ok, post_err = pcall(function()
+						if next_cx then sync_live_snapshot(next_cx :: WindowCx) end
+						tern.chrome.refresh()
+						respond({
+							ok = true,
+							id = saved_id,
+							active = if active_p then active_p.id else nil,
+							active_name = if active_p then active_p.name else nil,
+							soft_readonly = tern.json.array(soft or {}),
+						})
+					end)
+					if not post_ok then respond({ error = tostring(post_err) }) end
+				end)
 				return
 			elseif sub == "delete" then
 				if type(request.id) ~= "string" or request.id == "" then error("delete 须提供预设 ID", 0) end
-				bots.delete_profile(request.id)
-				sync_live_snapshot(cx)
-				tern.chrome.refresh()
-				respond({
-					ok = true,
-					deleted = request.id,
-				})
+				bots.delete_profile(request.id, function(_st, err, next_cx)
+					if err then
+						respond({ error = tostring(err) })
+						return
+					end
+					local post_ok, post_err = pcall(function()
+						if next_cx then sync_live_snapshot(next_cx :: WindowCx) end
+						tern.chrome.refresh()
+						respond({
+							ok = true,
+							deleted = request.id,
+						})
+					end)
+					if not post_ok then respond({ error = tostring(post_err) }) end
+				end)
 				return
 			else
 				error("未知 profile 子命令：" .. tostring(sub), 0)

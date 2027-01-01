@@ -5,6 +5,7 @@
 local tern_types = require("./tern_types")
 local profiles = require("./profiles")
 local delivery = require("./delivery")
+local window_state = require("./window-state")
 type Child = tern_types.Child
 type TimerHandle = tern_types.TimerHandle
 type WindowCx = tern_types.WindowCx
@@ -509,8 +510,31 @@ function bots.resolve_profile_matrix(profile_id: string?): { ProfileBotRow }
 	return rows
 end
 
-function bots.use_profile(id: string?): { active: profiles.Summary?, soft_readonly: { string } }
+export type UseProfileResult = { active: profiles.Summary?, soft_readonly: { string } }
+
+function bots.use_profile(id: string?, on_done: ((UseProfileResult?, string?, any?) -> ())?): UseProfileResult?
+	if on_done then
+		profiles.set_active(bots.ROOT, id, function(st, err, cx)
+			if err or not st then
+				on_done(nil, err or "切换预设失败：未返回预设状态", cx)
+				return
+			end
+			local ok_soft, soft = pcall(
+				function() return profiles.soft_readonly_bots(st, st.active, read_all_raw_bots()) end
+			)
+			if not ok_soft then
+				on_done(nil, tostring(soft), cx)
+				return
+			end
+			on_done({
+				active = profiles.active_summary(st),
+				soft_readonly = soft,
+			}, nil, cx)
+		end)
+		return nil
+	end
 	local st = profiles.set_active(bots.ROOT, id)
+	if not st then error("切换预设失败：未返回预设状态", 0) end
 	local soft = profiles.soft_readonly_bots(st, st.active, read_all_raw_bots())
 	return {
 		active = profiles.active_summary(st),
@@ -522,24 +546,70 @@ function bots.save_profile(
 	id: string?,
 	name: string,
 	note: string?,
-	activate: boolean?
-): (string, profiles.Summary?, { string })
-	local st_cur, perr = profiles.read(bots.ROOT)
-	if perr then error("保存预设失败：" .. perr, 0) end
-	local snapshot: { [string]: Config } = {}
-	local raw_bots: { [string]: Config } = {}
-	for _, n in bots.list_names() do
-		local raw, rerr = read_config(bots.dir(n))
-		if rerr then error("保存预设失败：" .. n .. " 的配置损坏：" .. rerr, 0) end
-		raw_bots[n] = raw
-		snapshot[n] = if st_cur.active then profiles.resolve(st_cur, n, raw) else raw
+	activate: boolean?,
+	on_done: ((string?, profiles.Summary?, { string }?, string?, any?) -> ())?
+): (string?, profiles.Summary?, { string }?)
+	local function prepare(): ({ [string]: Config }, { [string]: Config })
+		local st_cur, perr = profiles.read(bots.ROOT)
+		if perr then error("保存预设失败：" .. perr, 0) end
+		local snapshot: { [string]: Config } = {}
+		local raw_bots: { [string]: Config } = {}
+		for _, n in bots.list_names() do
+			local raw, rerr = read_config(bots.dir(n))
+			if rerr then error("保存预设失败：" .. n .. " 的配置损坏：" .. rerr, 0) end
+			raw_bots[n] = raw
+			snapshot[n] = if st_cur.active then profiles.resolve(st_cur, n, raw) else raw
+		end
+		return snapshot, raw_bots
 	end
+	if on_done then
+		profiles.enqueue(function(finish)
+			local ok_prep, snapshot, raw_bots = pcall(prepare)
+			if not ok_prep then
+				finish(function() on_done(nil, nil, nil, tostring(snapshot), nil) end)
+				return
+			end
+			local ok_save, err_save = pcall(function()
+				profiles.save_snapshot_locked(
+					bots.ROOT,
+					id,
+					name,
+					note,
+					snapshot,
+					activate,
+					function(saved_id, next_st, err, cx)
+						if err or not saved_id or not next_st then
+							finish(
+								function()
+									on_done(nil, nil, nil, err or "保存预设失败：未返回预设状态", cx)
+								end
+							)
+							return
+						end
+						local ok_soft, soft = pcall(profiles.soft_readonly_bots, next_st, saved_id, raw_bots)
+						if not ok_soft then
+							finish(function() on_done(nil, nil, nil, tostring(soft), cx) end)
+							return
+						end
+						finish(function() on_done(saved_id, profiles.active_summary(next_st), soft, nil, cx) end)
+					end
+				)
+			end)
+			if not ok_save then finish(function() on_done(nil, nil, nil, tostring(err_save), nil) end) end
+		end)
+		return nil, nil, nil
+	end
+	if profiles.is_writing() then error("预设写入正在进行中：请传入回调或稍后重试", 0) end
+	local snapshot, raw_bots = prepare()
 	local saved_id, next_st = profiles.save_snapshot(bots.ROOT, id, name, note, snapshot, activate)
+	if not saved_id or not next_st then error("保存预设失败：未返回预设状态", 0) end
 	local soft = profiles.soft_readonly_bots(next_st, saved_id, raw_bots)
 	return saved_id, profiles.active_summary(next_st), soft
 end
 
-function bots.delete_profile(id: string): profiles.Store return profiles.delete(bots.ROOT, id) end
+function bots.delete_profile(id: string, on_done: ((profiles.Store?, string?, any?) -> ())?): profiles.Store?
+	return profiles.delete(bots.ROOT, id, on_done)
+end
 
 -- Enforces dispatch boundaries for a bot-originated dispatch:
 --   1. Cannot dispatch to itself or an ancestor bot in the active chain (prevents cycles).
@@ -593,7 +663,56 @@ local function write_config_copy(path: string, text: string)
 	if tern.fs.read(path, MAX_CONFIG_BYTES + 1) ~= text then error("配置写入校验失败：" .. path, 0) end
 end
 
-function bots.write_json(name: string, patch: { [string]: any }): boolean
+export type WriteGuard = {
+	expected_profile_id: (string | boolean)?,
+	original_json: Config,
+	permission_fields: { string }?,
+}
+
+local function check_write_guard(
+	name: string,
+	patch: { [string]: any },
+	has_model: boolean,
+	cur: Config,
+	read_err: string?,
+	st: profiles.Store?,
+	perr: string?,
+	guard: WriteGuard
+)
+	if has_model then
+		if guard.expected_profile_id == nil then
+			error("打开设置时无法确认当前预设，请重新打开设置后再编辑。", 0)
+		end
+		if not st or perr then error("保存配置失败：" .. (perr or "无法读取预设"), 0) end
+		local cur_pid: string | boolean = if st.active then st.active else false
+		if cur_pid ~= guard.expected_profile_id then
+			error("预设或设置已被修改，请重新打开设置后再编辑。", 0)
+		end
+	end
+	if read_err then error("保存配置失败：" .. read_err, 0) end
+	if perr then error("保存配置失败：" .. perr, 0) end
+	local current = if st then overlay_with_store(name, cur, read_err, st, perr) else cur
+	for key in patch do
+		if not window_state.equal(current[key], guard.original_json[key]) then
+			error("预设或设置已被修改，请重新打开设置后再编辑。", 0)
+		end
+	end
+	if guard.permission_fields then
+		for _, key in guard.permission_fields do
+			if not window_state.equal(current[key], guard.original_json[key]) then
+				error("权限配置已被修改，请重新打开设置后再确认。", 0)
+			end
+		end
+	end
+end
+
+local function write_json_impl(
+	name: string,
+	patch: { [string]: any },
+	on_done: ((boolean, string?, any?) -> ())?,
+	in_queue: boolean?,
+	guard: WriteGuard?
+): boolean
 	local model_patch: { [string]: any } = {}
 	local base_patch: { [string]: any } = {}
 	for k, v in patch do
@@ -603,15 +722,25 @@ function bots.write_json(name: string, patch: { [string]: any }): boolean
 			base_patch[k] = v
 		end
 	end
+	local has_model = next(model_patch) ~= nil
+	if not in_queue and not on_done and has_model and profiles.is_writing() then
+		error("预设写入正在进行中：请传入回调或稍后重试", 0)
+	end
 	local dir = bots.dir(name)
 	local main, journal = dir .. "/bot.json", dir .. "/" .. JOURNAL
 	local cur, read_err, recovery = read_config(dir)
 	if read_err then error("保存配置失败：" .. read_err, 0) end
+	local profile_store: profiles.Store? = nil
+	local profile_err: string? = nil
+	if has_model or guard ~= nil then
+		local loaded_st, loaded_err = profiles.read(bots.ROOT)
+		if loaded_err then error("保存配置失败：" .. loaded_err, 0) end
+		profile_store, profile_err = loaded_st, loaded_err
+	end
+	if guard ~= nil then check_write_guard(name, patch, has_model, cur, read_err, profile_store, profile_err, guard) end
 	local profile_plan: profiles.WritePlan? = nil
-	if next(model_patch) ~= nil then
-		local st, perr = profiles.read(bots.ROOT)
-		if perr then error("保存配置失败：" .. perr, 0) end
-		if st.active ~= nil then
+	if has_model then
+		if profile_store and profile_store.active ~= nil then
 			profile_plan = profiles.prepare_patch_bot(bots.ROOT, name, model_patch)
 		else
 			for k, v in model_patch do
@@ -644,15 +773,54 @@ function bots.write_json(name: string, patch: { [string]: any }): boolean
 		pcall(tern.fs.remove, journal)
 	end
 	if profile_plan then
-		local ok_p, perr = pcall(profiles.commit_plan, profile_plan)
+		if on_done then
+			local function handle_commit(perr: string?, cx: any?)
+				if perr then
+					local msg = if bot_text
+						then "部分配置已写入（bot.json 已保存，预设写入失败）：" .. perr
+						else perr
+					on_done(false, msg, cx)
+					return
+				end
+				on_done(true, nil, cx)
+			end
+			if in_queue then
+				profiles.commit_plan_locked(profile_plan, handle_commit)
+			else
+				profiles.commit_plan(profile_plan, handle_commit)
+			end
+			return true
+		end
+		local plan = profile_plan
+		local ok_p, perr = pcall(function() profiles.commit_plan(plan) end)
 		if not ok_p then
 			if bot_text then
 				error("部分配置已写入（bot.json 已保存，预设写入失败）：" .. tostring(perr), 0)
 			end
 			error(tostring(perr), 0)
 		end
+	elseif on_done then
+		on_done(true, nil, nil)
 	end
 	return true
+end
+
+function bots.write_json(name: string, patch: { [string]: any }): boolean
+	return write_json_impl(name, patch, nil, false, nil)
+end
+
+function bots.write_json_async(
+	name: string,
+	patch: { [string]: any },
+	on_done: (boolean, string?, any?) -> (),
+	guard: WriteGuard?
+)
+	profiles.enqueue(function(finish)
+		local ok, err = pcall(write_json_impl, name, patch, function(saved, werr, cx)
+			finish(function() on_done(saved, werr, cx) end)
+		end, true, guard)
+		if not ok then finish(function() on_done(false, tostring(err), nil) end) end
+	end)
 end
 
 function bots.first_line(name: string): string
@@ -1740,7 +1908,7 @@ end
 
 function bots.delete_session(path: string): boolean
 	local ok, res = pcall(tern.fs.remove, path)
-	return ok and res ~= false
+	return ok and (res :: any) ~= false
 end
 
 -- The backup model counts only alongside a distinct primary model.

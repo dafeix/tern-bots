@@ -663,6 +663,7 @@ local function mock_panel()
 		toast = function(_self, _kind, _title, detail) table.insert(toasts, detail) end,
 	}
 	local state: any = {
+		alive = true,
 		cx = cx,
 		page = "team",
 		window = "mock",

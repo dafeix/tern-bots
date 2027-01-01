@@ -17,6 +17,10 @@ export type EditorKey = {
 	ctrl: boolean?,
 }
 
+export type Awaitable<T> = {
+	next: (self: Awaitable<T>, fn: (result: T?, err: string?, cx: WindowCx?) -> ()) -> (),
+}
+
 export type ProcessResult = { status: number, stdout: string, stderr: string }
 export type ProcessOptions = { timeout_ms: number?, stdin: string? }
 type SpawnOptions = { cwd: string?, stdout: ((data: string) -> ())?, exit: (() -> ())? }
@@ -29,9 +33,9 @@ export type Api = {
 		exists: (path: string) -> boolean,
 		list: (path: string) -> { string },
 		read: (path: string, max_bytes: number?) -> string,
-		write: (path: string, text: string) -> (),
+		write: (path: string, text: string) -> Awaitable<nil>?,
 		mkdir: (path: string) -> (),
-		remove: (path: string) -> (),
+		remove: (path: string) -> Awaitable<nil>?,
 	},
 	json: {
 		encode: (value: any) -> string,

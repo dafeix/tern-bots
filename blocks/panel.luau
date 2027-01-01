@@ -1693,7 +1693,7 @@ local function open_settings_dialog(s: any, bot_name: string)
 		thinking = meta.thinking or "",
 		original = meta,
 		original_json = json,
-		original_profile_id = if not profile_err and active_p then active_p.id else false,
+		original_profile_id = if profile_err then nil elseif active_p then active_p.id else false,
 		config_error = config_error,
 		add_dirs = table.clone(meta.add_dirs),
 		new_dir = tf.new(""),
@@ -1714,21 +1714,38 @@ local function open_settings_dialog(s: any, bot_name: string)
 	load_settings_models(s, s.dialog)
 end
 
+local function set_profile_saving(s: any, d: any?, busy: boolean)
+	s.profile_saving = busy
+	if d then d.saving = busy end
+end
+
 -- One-off Agent/model pick for a new session; bot.json stays untouched.
 local function apply_profile_switch(s: any, id: string?, window_arg: string?)
-	local ok, res = pcall(bots.use_profile, id)
-	if not ok then
-		s.cx:toast("error", "切换预设失败", tostring(res))
-		return
+	if s.profile_saving then return end
+	set_profile_saving(s, nil, true)
+	local started, start_err = pcall(bots.use_profile, id, function(res, err)
+		set_profile_saving(s, nil, false)
+		if not s.alive then return end
+		if err or not res then
+			s.cx:toast("error", "切换预设失败", tostring(err))
+			s.cx:render()
+			return
+		end
+		reload_bots(s)
+		dispatch_window(s, { op = "sync_live" }, window_arg)
+		local title = if res.active then "已切换预设 · " .. res.active.name else "已停用预设"
+		local detail = if #res.soft_readonly > 0
+			then table.concat(res.soft_readonly, "、")
+				.. " 在当前 Agent 下为软只读；仅对新会话生效，运行中会话不受影响"
+			else "仅对新会话生效，运行中会话不受影响"
+		s.cx:toast("info", title, detail)
+		s.cx:render()
+	end)
+	if not started then
+		set_profile_saving(s, nil, false)
+		s.cx:toast("error", "切换预设失败", tostring(start_err))
+		s.cx:render()
 	end
-	reload_bots(s)
-	dispatch_window(s, { op = "sync_live" }, window_arg)
-	local title = if res.active then "已切换预设 · " .. res.active.name else "已停用预设"
-	local detail = if #res.soft_readonly > 0
-		then table.concat(res.soft_readonly, "、")
-			.. " 在当前 Agent 下为软只读；仅对新会话生效，运行中会话不受影响"
-		else "仅对新会话生效，运行中会话不受影响"
-	s.cx:toast("info", title, detail)
 end
 
 local function open_profile_save_dialog(s: any)
@@ -2347,26 +2364,53 @@ end
 
 local function submit_profile_save_dialog(s: any)
 	local d = s.dialog
-	if not d or d.kind ~= "profile-save" then return end
+	if not d or d.kind ~= "profile-save" or d.saving or s.profile_saving then return end
 	local name = string.gsub(d.name.text, "^%s*(.-)%s*$", "%1")
 	local note = string.gsub(d.note.text, "^%s*(.-)%s*$", "%1")
 	if name == "" then
 		d.err = "请输入预设名称（如：公司 · 备用、个人 · 省流）"
 		return
 	end
-	local ok, saved_id, active_p, soft = pcall(bots.save_profile, nil, name, if note ~= "" then note else nil, true)
-	if not ok then
-		d.err = tostring(saved_id)
-		return
+	d.err = nil
+	set_profile_saving(s, d, true)
+	local started, start_err = pcall(
+		bots.save_profile,
+		nil,
+		name,
+		if note ~= "" then note else nil,
+		true,
+		function(saved_id, active_p, soft, err)
+			set_profile_saving(s, d, false)
+			if not s.alive then return end
+			if err then
+				if s.dialog == d then
+					d.err = tostring(err)
+				else
+					s.cx:toast("error", "保存预设失败", tostring(err))
+				end
+				s.cx:render()
+				return
+			end
+			reload_bots(s)
+			dispatch_window(s, { op = "sync_live" }, nil)
+			if s.dialog == d then close_dialog(s) end
+			local label = if active_p then active_p.name else name
+			local detail = if soft and #soft > 0
+				then "已保存并启用（" .. table.concat(soft, "、") .. " 为软只读）"
+				else "已保存并启用（ID：" .. tostring(saved_id) .. "）"
+			s.cx:toast("info", "预设已保存 · " .. label, detail)
+			s.cx:render()
+		end
+	)
+	if not started then
+		set_profile_saving(s, d, false)
+		if s.dialog == d then
+			d.err = tostring(start_err)
+		else
+			s.cx:toast("error", "保存预设失败", tostring(start_err))
+		end
+		s.cx:render()
 	end
-	reload_bots(s)
-	dispatch_window(s, { op = "sync_live" }, nil)
-	close_dialog(s)
-	local label = if active_p then active_p.name else name
-	local detail = if soft and #soft > 0
-		then "已保存并启用（" .. table.concat(soft, "、") .. " 为软只读）"
-		else "已保存并启用（ID：" .. tostring(saved_id) .. "）"
-	s.cx:toast("info", "预设已保存 · " .. label, detail)
 end
 
 local function submit_launch_dialog(s: any)
@@ -2496,7 +2540,7 @@ local PERMISSION_FIELDS = { "agent", "readOnly", "mcps", "addDirs", "dispatchAll
 
 local function submit_settings_dialog(s: any)
 	local d = s.dialog
-	if not d or d.kind ~= "settings" or d.config_error then return end
+	if not d or d.kind ~= "settings" or d.config_error or d.saving or s.profile_saving then return end
 	d.err = nil
 	local original, json = d.original, d.original_json
 	local patch: { [string]: any } = {}
@@ -2630,37 +2674,79 @@ local function submit_settings_dialog(s: any)
 			table.insert(changes, "新 Agent 将禁用全部 MCP")
 		end
 	end
-	local function save()
-		local saved = write_document(s, function()
-			if bots.has_model_key(patch) then
-				local cur_p, perr = bots.active_profile()
-				if perr then return false, perr end
-				local cur_pid: any = if cur_p then cur_p.id else false
-				if cur_pid ~= d.original_profile_id then
-					return false, "激活的预设已变化，请重新打开设置后再编辑。"
-				end
+	local function finish_save()
+		if patch.autoTidy ~= nil then dispatch_window(s, { op = "sync_schedule" }, nil) end
+		reload_bots(s)
+		if s.dialog == d then close_dialog(s) end
+		s.cx:toast("info", "已保存配置", d.bot)
+	end
+	local function validate_before_write(): (boolean, string?)
+		if bots.has_model_key(patch) then
+			if d.original_profile_id == nil then
+				return false, "打开设置时无法确认当前预设，请重新打开设置后再编辑。"
 			end
-			local current, err = bots.read_json(d.bot)
-			if err then return false, err end
-			for key in patch do
+			local cur_p, perr = bots.active_profile()
+			if perr then return false, perr end
+			local cur_pid: any = if cur_p then cur_p.id else false
+			if cur_pid ~= d.original_profile_id then
+				return false, "激活的预设已变化，请重新打开设置后再编辑。"
+			end
+		end
+		local current, err = bots.read_json(d.bot)
+		if err then return false, err end
+		for key in patch do
+			if not window_state.equal(current[key], json[key]) then
+				return false, "配置已变化，请重新打开设置后再编辑。"
+			end
+		end
+		if #changes > 0 then
+			for _, key in PERMISSION_FIELDS do
 				if not window_state.equal(current[key], json[key]) then
-					return false, "配置已变化，请重新打开设置后再编辑。"
+					return false, "权限配置已变化，请重新打开设置后再确认。"
 				end
 			end
-			if #changes > 0 then
-				for _, key in PERMISSION_FIELDS do
-					if not window_state.equal(current[key], json[key]) then
-						return false, "权限配置已变化，请重新打开设置后再确认。"
-					end
-				end
+		end
+		return true, nil
+	end
+	local function save()
+		if d.saving or s.profile_saving then return end
+		if bots.has_model_key(patch) then
+			local valid_ok, valid_pass, valid_err = pcall(validate_before_write)
+			if not valid_ok or not valid_pass then
+				s.cx:toast("error", "写入失败", if valid_ok then valid_err else tostring(valid_pass))
+				return
 			end
+			set_profile_saving(s, d, true)
+			local guard: bots.WriteGuard = {
+				expected_profile_id = d.original_profile_id,
+				original_json = json,
+				permission_fields = if #changes > 0 then PERMISSION_FIELDS else nil,
+			}
+			local started, start_err = pcall(bots.write_json_async, d.bot, patch, function(saved, werr)
+				set_profile_saving(s, d, false)
+				if not s.alive then return end
+				if not saved then
+					s.cx:toast("error", "写入失败", tostring(werr))
+					s.cx:render()
+					return
+				end
+				finish_save()
+				s.cx:render()
+			end, guard)
+			if not started then
+				set_profile_saving(s, d, false)
+				s.cx:toast("error", "写入失败", tostring(start_err))
+				s.cx:render()
+			end
+			return
+		end
+		local saved = write_document(s, function()
+			local ok_v, verr = validate_before_write()
+			if not ok_v then return false, verr end
 			return bots.write_json(d.bot, patch)
 		end)
 		if not saved then return end
-		if patch.autoTidy ~= nil then dispatch_window(s, { op = "sync_schedule" }, nil) end
-		reload_bots(s)
-		close_dialog(s)
-		s.cx:toast("info", "已保存配置", d.bot)
+		finish_save()
 	end
 	if #changes > 0 then
 		confirm_action(s, "确认权限变更？", d.bot .. "\n" .. table.concat(changes, "\n"), "确认保存", save)
@@ -4067,7 +4153,11 @@ local function build_layer(s: any): any?
 		local foot = ui.el("div", { key = "foot", class = "tb-foot" }, {
 			ui.el("div", { class = "tb-grow" }),
 			btn("取消", "dlg-close"),
-			btn("保存并启用", "profile-save-go", { variant = "primary", icon = "check" }),
+			btn(
+				"保存并启用",
+				"profile-save-go",
+				{ variant = "primary", icon = "check", disabled = d.saving == true or s.profile_saving == true }
+			),
 		})
 		return ui.col({
 			ui.node("overlay", {
@@ -4865,20 +4955,29 @@ local function build_layer(s: any): any?
 			btn("另存为新预设…", "profile-save-open", { size = "sm", icon = "plus" }),
 		}
 		if sel_def then
+			local busy = s.profile_saving == true
 			table.insert(
 				foot_kids,
-				btn("用当前覆盖更新", "profile-manage-overwrite=" .. sel_def.id, { size = "sm" })
+				btn(
+					"用当前覆盖更新",
+					"profile-manage-overwrite=" .. sel_def.id,
+					{ size = "sm", disabled = busy }
+				)
 			)
 			table.insert(
 				foot_kids,
-				btn("删除", "profile-manage-del=" .. sel_def.id, { size = "sm", variant = "danger" })
+				btn("删除", "profile-manage-del=" .. sel_def.id, { size = "sm", variant = "danger", disabled = busy })
 			)
 		end
 		table.insert(foot_kids, ui.el("div", { class = "tb-grow" }))
 		if sel_def and not sel_def.active then
 			table.insert(
 				foot_kids,
-				btn("启用此预设", "profile-manage-use=" .. sel_def.id, { variant = "primary", icon = "check" })
+				btn(
+					"启用此预设",
+					"profile-manage-use=" .. sel_def.id,
+					{ variant = "primary", icon = "check", disabled = s.profile_saving == true }
+				)
 			)
 		else
 			table.insert(foot_kids, btn("关闭", "dlg-close"))
@@ -5264,7 +5363,11 @@ local function build_layer(s: any): any?
 			btn("取消", "dlg-close"),
 			if d.config_error
 				then btn("重新载入", "reload-settings", { icon = "revert" })
-				else btn("保存", "dlg-save-settings", { variant = "primary", icon = "check" }),
+				else btn("保存", "dlg-save-settings", {
+					variant = "primary",
+					icon = "check",
+					disabled = d.saving == true or s.profile_saving == true,
+				}),
 		})
 		return ui.col({
 			ui.node("overlay", {
@@ -5495,14 +5598,15 @@ local panel: BlockDef<any> = {
 					then " · " .. active_p.note
 					else "") .. "（点击切换或保存新预设）")
 				else "点击切换预设或将当前配置存为预设"
+			local profile_busy = s.profile_saving == true
 			header_left = ui.el("div", { class = "tb-heading" }, {
 				ui.el("button", {
 					key = "profile-btn",
 					class = "tb-profile-btn" .. (if s.profile_error then " err" else "") .. (if s.profile_menu_open
 						then " open"
-						else ""),
+						else "") .. (if profile_busy then " disabled" else ""),
 					title = profile_title,
-					actions = { click = "profile-toggle", menu = pmenu },
+					actions = if profile_busy then nil else { click = "profile-toggle", menu = pmenu },
 				}, {
 					ui.el("span", { class = "tb-title", text = profile_text }),
 					ui.el("span", { class = "tb-profile-caret", text = if s.profile_menu_open then "▴" else "▾" }),
@@ -5520,9 +5624,11 @@ local panel: BlockDef<any> = {
 						pop_kids,
 						ui.el("button", {
 							key = "ppop:" .. p.id,
-							class = "tb-profile-item" .. (if p.active then " on" else ""),
+							class = "tb-profile-item" .. (if p.active then " on" else "") .. (if profile_busy
+								then " disabled"
+								else ""),
 							title = if p.note ~= "" then p.note else p.id,
-							actions = { click = "profile-use=" .. p.id },
+							actions = if profile_busy then nil else { click = "profile-use=" .. p.id },
 						}, {
 							ui.el("div", { class = "tb-profile-item-main" }, {
 								ui.el("span", { class = "tb-profile-item-name", text = p.name }),
@@ -5538,8 +5644,10 @@ local panel: BlockDef<any> = {
 					pop_kids,
 					ui.el("button", {
 						key = "ppop:none",
-						class = "tb-profile-item" .. (if not active_p then " on" else ""),
-						actions = { click = "profile-use-none" },
+						class = "tb-profile-item" .. (if not active_p then " on" else "") .. (if profile_busy
+							then " disabled"
+							else ""),
+						actions = if profile_busy then nil else { click = "profile-use-none" },
 					}, {
 						ui.el("div", { class = "tb-profile-item-main" }, {
 							ui.el("span", { class = "tb-profile-item-name", text = "不使用预设（bot.json）" }),
@@ -6862,9 +6970,11 @@ local panel: BlockDef<any> = {
 			s.profile_menu_open = not s.profile_menu_open
 			if s.profile_menu_open then reload_bots(s) end
 		elseif act == "profile-use" and val then
+			if s.profile_saving then return end
 			s.profile_menu_open = false
 			apply_profile_switch(s, val, ev.window)
 		elseif act == "profile-use-none" then
+			if s.profile_saving then return end
 			s.profile_menu_open = false
 			apply_profile_switch(s, nil, ev.window)
 		elseif act == "profile-save-open" then
@@ -7099,9 +7209,11 @@ local panel: BlockDef<any> = {
 			s.dialog.rows = bots.resolve_profile_matrix(val)
 			s.dialog.err = nil
 		elseif act == "profile-manage-use" and val and s.dialog and s.dialog.kind == "profile-manage" then
+			if s.profile_saving then return end
 			apply_profile_switch(s, val, ev.window)
 			close_dialog(s)
 		elseif act == "profile-manage-overwrite" and val and s.dialog and s.dialog.kind == "profile-manage" then
+			if s.profile_saving then return end
 			local target: bots.ProfileSummary? = nil
 			for _, p in (s.profiles or {}) do
 				if p.id == val then
@@ -7121,26 +7233,41 @@ local panel: BlockDef<any> = {
 						.. "）。",
 					"确认覆盖",
 					function()
-						local ok, err = pcall(
+						if s.profile_saving then return end
+						local d = s.dialog
+						set_profile_saving(s, d, true)
+						local started, start_err = pcall(
 							bots.save_profile,
 							pdef.id,
 							pdef.name,
 							if pdef.note ~= "" then pdef.note else nil,
-							pdef.active
+							pdef.active,
+							function(_, _, _, err)
+								set_profile_saving(s, d, false)
+								if not s.alive then return end
+								if err then
+									s.cx:toast("error", "覆盖预设失败", tostring(err))
+									s.cx:render()
+									return
+								end
+								reload_bots(s)
+								if s.dialog and s.dialog.kind == "profile-manage" then
+									s.dialog.rows = bots.resolve_profile_matrix(pdef.id)
+								end
+								s.cx:toast("info", "已更新预设", pdef.name)
+								s.cx:render()
+							end
 						)
-						if not ok then
-							s.cx:toast("error", "覆盖预设失败", tostring(err))
-							return
+						if not started then
+							set_profile_saving(s, d, false)
+							s.cx:toast("error", "覆盖预设失败", tostring(start_err))
+							s.cx:render()
 						end
-						reload_bots(s)
-						if s.dialog and s.dialog.kind == "profile-manage" then
-							s.dialog.rows = bots.resolve_profile_matrix(pdef.id)
-						end
-						s.cx:toast("info", "已更新预设", pdef.name)
 					end
 				)
 			end
 		elseif act == "profile-manage-del" and val and s.dialog and s.dialog.kind == "profile-manage" then
+			if s.profile_saving then return end
 			local target: bots.ProfileSummary? = nil
 			for _, p in (s.profiles or {}) do
 				if p.id == val then
@@ -7165,24 +7292,37 @@ local panel: BlockDef<any> = {
 						),
 					"确认删除",
 					function()
-						local ok, err = pcall(bots.delete_profile, pdef.id)
-						if not ok then
-							s.cx:toast("error", "删除预设失败", tostring(err))
-							return
+						if s.profile_saving then return end
+						local d = s.dialog
+						set_profile_saving(s, d, true)
+						local started, start_err = pcall(bots.delete_profile, pdef.id, function(_, err)
+							set_profile_saving(s, d, false)
+							if not s.alive then return end
+							if err then
+								s.cx:toast("error", "删除预设失败", tostring(err))
+								s.cx:render()
+								return
+							end
+							reload_bots(s)
+							dispatch_window(s, { op = "sync_live" }, ev.window)
+							if s.dialog and s.dialog.kind == "profile-manage" then
+								local next_sel = if s.active_profile
+									then s.active_profile.id
+									elseif s.profiles and #s.profiles > 0 then s.profiles[1].id
+									else nil
+								s.dialog.selected = next_sel
+								s.dialog.rows = if next_sel
+									then bots.resolve_profile_matrix(next_sel)
+									else bots.resolve_profile_matrix("")
+							end
+							s.cx:toast("info", "已删除预设", pdef.name)
+							s.cx:render()
+						end)
+						if not started then
+							set_profile_saving(s, d, false)
+							s.cx:toast("error", "删除预设失败", tostring(start_err))
+							s.cx:render()
 						end
-						reload_bots(s)
-						dispatch_window(s, { op = "sync_live" }, ev.window)
-						if s.dialog and s.dialog.kind == "profile-manage" then
-							local next_sel = if s.active_profile
-								then s.active_profile.id
-								elseif s.profiles and #s.profiles > 0 then s.profiles[1].id
-								else nil
-							s.dialog.selected = next_sel
-							s.dialog.rows = if next_sel
-								then bots.resolve_profile_matrix(next_sel)
-								else bots.resolve_profile_matrix("")
-						end
-						s.cx:toast("info", "已删除预设", pdef.name)
 					end
 				)
 			end
