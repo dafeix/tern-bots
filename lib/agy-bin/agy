@@ -64,6 +64,14 @@ if [[ ! -f $omp_bin || ! -x $omp_bin ]]; then
   exec node "$here/../agy-bot.mjs" "$real_agy" "$@"
 fi
 
+probe_out=""
+if ! probe_out=$(AGY_BIN=/usr/bin/false "$omp_bin" --acp-proxy --bot-isolated-check </dev/null 2>/dev/null) \
+  || [[ $probe_out != 'AGY_OMP_BOT_ISOLATED=1' ]]; then
+  printf 'tern-bots: agy-omp binary does not contain AGY_OMP_BOT_ISOLATED=1 isolation patch (%s); falling back to direct agy-bot.mjs\n' "$omp_bin" >&2
+  unset AGY_OMP_BOT_ISOLATED
+  exec node "$here/../agy-bot.mjs" "$real_agy" "$@"
+fi
+
 # Strip leading `acp` and duplicate `--process-per-session` flags (agy-acp-omp prepends both).
 shift
 proxy_args=()
@@ -108,27 +116,9 @@ fi
 
 # Always allocate a private 0700 temp dir for agy-acp-omp's XDG_CONFIG_HOME (never touch caller paths).
 # Writing `{}` prevents agy-omp from falling back to legacy ~/.agy-omp-settings.json.
-omp_xdg=""
-if omp_xdg=$(mktemp -d "${TMPDIR:-/tmp}/tern-agy-omp-xdg.XXXXXX" 2>/dev/null) \
-  && mkdir -m 700 "$omp_xdg/agy-omp" 2>/dev/null \
-  && printf '{}\n' > "$omp_xdg/agy-omp/settings.json"; then
-  export XDG_CONFIG_HOME=$omp_xdg
-else
-  if [[ -n $omp_xdg && -d $omp_xdg ]]; then
-    rm -rf -- "$omp_xdg" 2>/dev/null || true
-  fi
-  printf 'tern-bots: failed to initialize isolated temp XDG config for agy-omp; falling back to direct agy-bot.mjs\n' >&2
-  unset TERN_BOT_ORIG_XDG_SET TERN_BOT_ORIG_XDG_CONFIG_HOME AGY_OMP_BOT_ISOLATED
-  exec node "$here/../agy-bot.mjs" "$real_agy" acp "$@"
-fi
-
-export AGY_BIN="$here/agy-upstream"
-export AGY_OMP_BOT_ISOLATED=1
-
-# Run proxy as a child (instead of exec) so the temp XDG dir is removed on exit.
-# `<&0` keeps stdin connected in non-interactive shells, and signal traps forward INT/TERM/HUP,
-# wait for the proxy to exit, clean up, and re-raise the signal to preserve exit semantics.
+# Install cleanup and signal traps before mktemp -d so an early signal cannot leak the temp dir.
 # Trade-off: an uncatchable SIGKILL leaves an empty 0700 dir in $TMPDIR.
+omp_xdg=""
 omp_pid=""
 # shellcheck disable=SC2329
 cleanup() {
@@ -152,6 +142,24 @@ trap 'forward_signal INT' INT
 trap 'forward_signal TERM' TERM
 trap 'forward_signal HUP' HUP
 
+if omp_xdg=$(mktemp -d "${TMPDIR:-/tmp}/tern-agy-omp-xdg.XXXXXX" 2>/dev/null) \
+  && mkdir -m 700 "$omp_xdg/agy-omp" 2>/dev/null \
+  && printf '{}\n' > "$omp_xdg/agy-omp/settings.json"; then
+  export XDG_CONFIG_HOME=$omp_xdg
+else
+  cleanup
+  trap - EXIT INT TERM HUP
+  printf 'tern-bots: failed to initialize isolated temp XDG config for agy-omp; falling back to direct agy-bot.mjs\n' >&2
+  unset TERN_BOT_ORIG_XDG_SET TERN_BOT_ORIG_XDG_CONFIG_HOME AGY_OMP_BOT_ISOLATED
+  exec node "$here/../agy-bot.mjs" "$real_agy" acp "$@"
+fi
+
+export AGY_BIN="$here/agy-upstream"
+export AGY_OMP_BOT_ISOLATED=1
+
+# Run proxy as a child (instead of exec) so the temp XDG dir is removed on exit.
+# `<&0` keeps stdin connected in non-interactive shells, and signal traps above forward INT/TERM/HUP,
+# wait for the proxy to exit, clean up, and re-raise the signal to preserve exit semantics.
 "$omp_bin" --acp-proxy ${proxy_args[@]+"${proxy_args[@]}"} <&0 &
 omp_pid=$!
 rc=0

@@ -76,6 +76,10 @@ appendFileSync(process.env.TEST_LOG, JSON.stringify({
 import { appendFileSync, readFileSync, existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 const xdg = process.env.XDG_CONFIG_HOME ?? null;
+if (process.argv.includes('--bot-isolated-check')) {
+  process.stdout.write('AGY_OMP_BOT_ISOLATED=1\\n');
+  process.exit(0);
+}
 const settingsPath = xdg ? join(xdg, 'agy-omp', 'settings.json') : null;
 appendFileSync(process.env.TEST_LOG, JSON.stringify({
   who: 'fake-omp',
@@ -226,6 +230,10 @@ test('agy wrapper propagates SIGTERM and cleans up temp XDG dir', async t => {
     sleepingOmp,
     `#!/usr/bin/env node
 import { writeFileSync } from 'node:fs';
+if (process.argv.includes('--bot-isolated-check')) {
+  process.stdout.write('AGY_OMP_BOT_ISOLATED=1\\n');
+  process.exit(0);
+}
 writeFileSync(${JSON.stringify(xdgRecordFile)}, process.env.XDG_CONFIG_HOME ?? '');
 writeFileSync(${JSON.stringify(readyFile)}, 'ok');
 process.on('SIGTERM', () => process.exit(0));
@@ -313,6 +321,136 @@ test('agy wrapper honors TERN_BOT_AGY_RAW=1 and warns+falls back when binary is 
     assert.equal(ev.bank, null);
     assert.equal(ev.xdg, fx.origXdg);
   }
+});
+
+test('agy wrapper warns and falls back to direct agy-bot.mjs when proxy lacks AGY_OMP_BOT_ISOLATED=1 capability check', t => {
+  const fx = makeFixtureEnv(t, 'tern-agy-unpatched-');
+
+  const cases = [
+    {
+      name: 'unpatched-silent',
+      body: `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+appendFileSync(process.env.TEST_LOG, JSON.stringify({ who: 'unpatched-silent', argv: process.argv.slice(2), botIsolated: process.env.AGY_OMP_BOT_ISOLATED ?? null }) + '\\n');
+`,
+    },
+    {
+      name: 'non-exact-output',
+      body: `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+if (process.argv.includes('--bot-isolated-check')) {
+  process.stdout.write('AGY_OMP_BOT_ISOLATED=10\\n');
+  process.exit(0);
+}
+appendFileSync(process.env.TEST_LOG, JSON.stringify({ who: 'non-exact-output', argv: process.argv.slice(2) }) + '\\n');
+`,
+    },
+    {
+      name: 'nonzero-exit',
+      body: `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+if (process.argv.includes('--bot-isolated-check')) {
+  process.stdout.write('AGY_OMP_BOT_ISOLATED=1\\n');
+  process.exit(1);
+}
+appendFileSync(process.env.TEST_LOG, JSON.stringify({ who: 'nonzero-exit', argv: process.argv.slice(2) }) + '\\n');
+`,
+    },
+  ];
+
+  for (const c of cases) {
+    const fakeBin = join(fx.dir, `omp-${c.name}`);
+    writeExecutable(fakeBin, c.body);
+    const res = spawnSync(agyWrapper, ['acp', '--agent', `tern-bot-${c.name}`], {
+      env: {
+        ...fx.baseEnv,
+        TERN_BOT_HINDSIGHT_BANK: `feige-${c.name}`,
+        TERN_BOT_AGY_OMP_BIN: fakeBin,
+        AGY_OMP_BOT_ISOLATED: '1',
+      },
+      input: '',
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    assert.equal(res.status, 0, `${c.name}: ${res.stderr}`);
+    assert.match(res.stderr, /AGY_OMP_BOT_ISOLATED=1/, `${c.name}: expected AGY_OMP_BOT_ISOLATED=1 warning, got: ${res.stderr}`);
+    assert.match(res.stderr, /falling back/i, `${c.name}: expected fallback notice, got: ${res.stderr}`);
+  }
+
+  const events = fx.readEvents();
+  const realAgyEvents = events.filter(e => e.who === 'real-agy');
+  const proxyEvents = events.filter(e => e.who !== 'real-agy');
+  assert.equal(realAgyEvents.length, cases.length);
+  for (const ev of realAgyEvents) {
+    assert.equal(ev.botIsolated, null);
+    assert.equal(ev.bank, null);
+    assert.equal(ev.xdg, fx.origXdg);
+  }
+  for (const ev of proxyEvents) {
+    assert(ev.argv.includes('--bot-isolated-check'), `proxy must never be launched without capability probe passing: ${JSON.stringify(ev)}`);
+  }
+});
+
+test('agy-bot passthrough branch (no context, no Hindsight) returns 0 on EOF+SIGTERM and preserves SIGTERM without EOF', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tern-agy-bot-passthrough-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const runCase = async (name, closeStdinFirst) => {
+    const readyFile = join(dir, `${name}.ready`);
+    const eofFile = join(dir, `${name}.eof`);
+    const peer = `
+import { writeFileSync } from 'node:fs';
+process.stdin.resume();
+process.stdin.on('end', () => {
+  writeFileSync(${JSON.stringify(eofFile)}, 'eof');
+  // Intentionally do not exit on EOF; wait for SIGTERM.
+});
+process.on('SIGTERM', () => {
+  process.removeAllListeners('SIGTERM');
+  process.kill(process.pid, 'SIGTERM');
+});
+writeFileSync(${JSON.stringify(readyFile)}, 'ready');
+setInterval(() => {}, 1000);
+`;
+    const child = spawn(
+      process.execPath,
+      [agyBot, process.execPath, '--input-type=module', '-e', peer],
+      {
+        env: { HOME: dir },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
+    );
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+
+    const waitForFile = async filePath => {
+      const deadline = Date.now() + 5000;
+      while (!existsSync(filePath) && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 15));
+      }
+      assert(existsSync(filePath), `timed out waiting for ${filePath} (stderr: ${stderr})`);
+    };
+
+    await waitForFile(readyFile);
+    if (closeStdinFirst) {
+      child.stdin.end();
+      await waitForFile(eofFile);
+    }
+    child.kill('SIGTERM');
+    const outcome = await new Promise(resolve =>
+      child.on('close', (code, signal) => resolve({ code, signal })),
+    );
+    return { ...outcome, stderr, sawEof: existsSync(eofFile) };
+  };
+
+  const openRes = await runCase('open', false);
+  assert.equal(openRes.sawEof, false);
+  assert.notEqual(openRes.code, 0, `SIGTERM without EOF must not exit 0, got ${JSON.stringify(openRes)}`);
+  assert.equal(openRes.signal, 'SIGTERM', `expected SIGTERM without EOF, got ${JSON.stringify(openRes)}`);
+
+  const eofRes = await runCase('eof', true);
+  assert.equal(eofRes.sawEof, true);
+  assert.equal(eofRes.code, 0, `SIGTERM after stdin EOF must exit 0, got ${JSON.stringify(eofRes)}`);
 });
 
 test('agy-upstream restores XDG_CONFIG_HOME (set and unset), scrubs env for usage --json, and routes only acp to agy-bot', t => {

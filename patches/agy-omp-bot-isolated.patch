@@ -1,5 +1,5 @@
 diff --git a/src/acp-proxy.ts b/src/acp-proxy.ts
-index 616c3e9..2070e9d 100644
+index 616c3e9..1de6f33 100644
 --- a/src/acp-proxy.ts
 +++ b/src/acp-proxy.ts
 @@ -64,6 +64,10 @@ export const ORCH_PRESET_CONFIG_ID = "orchestrator_preset";
@@ -107,3 +107,14 @@ index 616c3e9..2070e9d 100644
        const preset = ORCHESTRATOR_PRESETS.find(
          (p) => p.id.toLowerCase() === rest.toLowerCase() || p.label.toLowerCase().includes(rest.toLowerCase()),
        );
+@@ -1551,6 +1575,10 @@ export class AgyAcpProxy {
+ }
+ 
+ export async function runAcpProxy(argv: string[] = process.argv.slice(2)): Promise<void> {
++  if (argv.includes("--bot-isolated-check")) {
++    process.stdout.write("AGY_OMP_BOT_ISOLATED=1\n");
++    return;
++  }
+   if (argv.length > 0 && argv.every((a) => a === "--version" || a === "-v")) {
+     process.stdout.write(`agy-acp-omp ${AGY_OMP_VERSION}\n`);
+     return;
