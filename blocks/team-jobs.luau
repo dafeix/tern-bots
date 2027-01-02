@@ -15,6 +15,11 @@ local BLOCKER_SCAN_BATCH_FILES = 10
 local BLOCKER_SCAN_BATCH_BUDGET_SEC = 0.008
 local NOTIFY_RETRY_DELAYS_MS = { 5000, 10000, 20000, 30000, 30000, 30000, 30000, 30000, 30000, 30000 }
 local MAX_NOTIFY_WAIT_RETRIES = 6
+local STEER_DEFAULT_TTL_SEC = 8
+local STEER_POST_GRACE_SEC = 5
+local steer_clock: (() -> number)? = nil
+
+local function steer_now(): number return if steer_clock then steer_clock() else os.time() end
 
 type NotifyState = {
 	attempts: number,
@@ -1126,6 +1131,7 @@ jobs._reset_notify_states = function()
 end
 jobs._set_track_for_test = function(pane: number, tr: any) tracks[pane] = tr end
 jobs._clear_tracks_for_test = function() table.clear(tracks) end
+jobs._set_steer_clock_for_test = function(fn: (() -> number)?) steer_clock = fn end
 
 -- Schedules receipt persistence independently from terminal task state updates so transient
 -- receipt failures retry cleanly even after tr.pending is cleared.
@@ -1251,8 +1257,85 @@ local function transition(tr: any, patch: any)
 	flush(tr)
 end
 
+local function clear_steer(tr: any)
+	if tr.steer_timer and type(tr.steer_timer.cancel) == "function" then
+		pcall(function() tr.steer_timer:cancel() end)
+	end
+	tr.steer_timer = nil
+	tr.steer_token = nil
+	tr.steer_deadline = nil
+	tr.steer_suppressed_event = nil
+	tr.steer_reentered = nil
+	tr.steer_awaiting_turn = nil
+	tr.steer_post_grace_until = nil
+end
+
+local function is_steer_active(tr: any, now: number): boolean
+	return tr.steer_token ~= nil and tr.steer_deadline ~= nil and now < tr.steer_deadline
+end
+
+local function suppressed_priority(ev: string): number
+	if ev == "failed" then return 3 end
+	if ev == "done" then return 2 end
+	if ev == "idle" then return 1 end
+	return 0
+end
+
+local function record_suppressed_event(tr: any, event: string)
+	local prev = tr.steer_suppressed_event
+	if not prev or suppressed_priority(event) >= suppressed_priority(prev) then tr.steer_suppressed_event = event end
+	tr.steer_reentered = false
+end
+
 local function fail(tr: any, state: string, reason: string)
+	clear_steer(tr)
 	transition(tr, { state = state, done = true, error = reason, can_retry = state == "failed" })
+end
+
+local function settle_steer_abort(tr: any, token: string, cx: any?, reason: string?, force_fail: boolean?): boolean
+	if tr.terminal or tr.steer_token ~= token then return false end
+	local suppressed = tr.steer_suppressed_event
+	local reentered = tr.steer_reentered == true
+	local pane_gone = false
+	if cx and cx.agents ~= nil and tr.pane then
+		local ok_list, agents = pcall(function() return cx.agents:list() end)
+		if ok_list and type(agents) == "table" then
+			local found = false
+			for _, a in agents do
+				if a.pane == tr.pane then
+					found = true
+					if a.state == "exited" or a.state == "closed" then pane_gone = true end
+					break
+				end
+			end
+			if not found then pane_gone = true end
+		end
+	end
+	clear_steer(tr)
+	if pane_gone then
+		fail(tr, "lost", reason or "分块已关闭或退出，执行结果无法确认")
+		return true
+	end
+	if force_fail == true or (suppressed ~= nil and not reentered) then
+		local state = if suppressed == "failed" then "failed" else "lost"
+		local default_msg = if state == "failed"
+			then "纠偏未完成，原 turn 已被中断"
+			else "纠偏保护窗口已取消或超时，原 turn 已中断且未进入新 turn"
+		fail(tr, state, reason or default_msg)
+	end
+	return true
+end
+
+local function expire_steer_if_needed(tr: any, now: number, cx: any?)
+	if tr.steer_token ~= nil and tr.steer_deadline ~= nil and now >= tr.steer_deadline then
+		settle_steer_abort(
+			tr,
+			tr.steer_token,
+			cx,
+			"纠偏保护窗口超时，原 turn 已中断且未确认新 turn",
+			false
+		)
+	end
 end
 
 local function nonempty(text: any): string? return if type(text) == "string" and text:find("%S") then text else nil end
@@ -1505,16 +1588,78 @@ local function finish(cx: any, tr: any, agent: any)
 	if type(tr.host_observed_models) == "table" and #tr.host_observed_models > 0 then
 		patch.host_observed_models = tern.json.array(tr.host_observed_models)
 	end
+	clear_steer(tr)
 	transition(tr, patch)
+end
+
+function jobs.begin_steer(pane: number, token: string, ttl_sec: number?): (boolean, string?)
+	local tr = tracks[pane]
+	if not tr or tr.terminal then return false, "目标分块无活跃的 dispatch 任务" end
+	if type(token) ~= "string" or token == "" then return false, "缺少纠偏 token" end
+	local now = steer_now()
+	expire_steer_if_needed(tr, now, nil)
+	if tr.terminal then return false, "目标任务已结束" end
+	if tr.finished ~= nil then return false, "目标任务已进入收尾阶段，不能发起纠偏保护" end
+	if is_steer_active(tr, now) then return false, "目标分块已有正在进行的纠偏，请勿并发中断" end
+	local ttl = if type(ttl_sec) == "number" and ttl_sec > 0 then ttl_sec else STEER_DEFAULT_TTL_SEC
+	tr.steer_token = token
+	tr.steer_deadline = now + ttl
+	tr.steer_suppressed_event = nil
+	tr.steer_reentered = nil
+	tr.steer_awaiting_turn = nil
+	tr.steer_post_grace_until = nil
+	local delay_ms = math.max(100, math.floor(ttl * 1000))
+	local ok_t, handle = pcall(tern.timer, delay_ms, function(now_cx: any)
+		if tr.terminal or tr.steer_token ~= token then return end
+		settle_steer_abort(
+			tr,
+			token,
+			now_cx,
+			"纠偏保护窗口超时，原 turn 已中断且未确认新 turn",
+			false
+		)
+	end)
+	if ok_t and type(handle) == "table" and type(handle.cancel) == "function" then tr.steer_timer = handle end
+	return true, nil
+end
+
+function jobs.complete_steer(pane: number, token: string): boolean
+	local tr = tracks[pane]
+	if not tr or tr.terminal or tr.steer_token ~= token then return false end
+	clear_steer(tr)
+	tr.finished = nil
+	tr.idle = nil
+	tr.steer_awaiting_turn = true
+	tr.steer_post_grace_until = steer_now() + STEER_POST_GRACE_SEC
+	return true
+end
+
+function jobs.cancel_steer(pane: number, token: string, cx: any?, reason: string?, force_fail: boolean?): boolean
+	local tr = tracks[pane]
+	if not tr or tr.terminal or tr.steer_token ~= token then return false end
+	return settle_steer_abort(tr, token, cx, reason, force_fail)
 end
 
 function jobs.event(cx: any, pane: number, event: string): boolean
 	local tr = tracks[pane]
 	if not tr then return false end
 	if tr.terminal then return true end
+	local now = steer_now()
+	expire_steer_if_needed(tr, now, cx)
+	if tr.terminal then return true end
 	if tr.deadline and os.time() >= tr.deadline then
 		fail(tr, "timeout", "任务超时；未中断，不自动重派")
+	elseif event == "closed" or event == "exited" then
+		fail(tr, "lost", "分块已关闭或退出，执行结果无法确认")
+	elseif is_steer_active(tr, now) then
+		if event == "idle" or event == "done" or event == "failed" then
+			record_suppressed_event(tr, event)
+		elseif event == "working" and tr.steer_suppressed_event ~= nil then
+			tr.steer_reentered = true
+		end
 	elseif event == "done" then
+		tr.steer_awaiting_turn = nil
+		tr.steer_post_grace_until = nil
 		tr.finished = os.time()
 		local current = nil
 		for _, a in cx.agents:list() do
@@ -1525,10 +1670,12 @@ function jobs.event(cx: any, pane: number, event: string): boolean
 		end
 		finish(cx, tr, current)
 	elseif event == "failed" then
+		tr.steer_awaiting_turn = nil
+		tr.steer_post_grace_until = nil
 		fail(tr, "failed", "Agent 报告本轮失败")
-	elseif event == "closed" or event == "exited" then
-		fail(tr, "lost", "分块已关闭或退出，执行结果无法确认")
 	elseif event == "working" or event == "waiting_input" then
+		tr.steer_awaiting_turn = nil
+		tr.steer_post_grace_until = nil
 		for _, a in cx.agents:list() do
 			if a.pane == pane then
 				record_host_snapshot(tr, a, false)
@@ -1570,6 +1717,9 @@ function jobs.reconcile(cx: any)
 	end
 	for pane, tr in tracks do
 		if tr.terminal then continue end
+		local now = steer_now()
+		expire_steer_if_needed(tr, now, cx)
+		if tr.terminal then continue end
 		local a = byPane[pane]
 		if tr.deadline and os.time() >= tr.deadline then
 			fail(tr, "timeout", "等待超时，执行结果未知")
@@ -1582,12 +1732,23 @@ function jobs.reconcile(cx: any)
 			if a.delivery_error then
 				fail(tr, "failed", "Agent 未收到请求")
 			elseif a.state == "idle" then
-				tr.idle = tr.idle or os.time()
-				-- On reload, only a task-specific artifact or Pi receipt proves completion.
-				-- The latest chat message may belong to a manual follow-up.
-				if tr.finished or tr.recovered then finish(cx, tr, a) end
-				if not tr.terminal and os.time() - tr.idle >= 45 then
-					fail(tr, "lost", "未收到本轮完成事件，不能确认结果")
+				if is_steer_active(tr, now) then
+					record_suppressed_event(tr, "idle")
+				elseif
+					not tr.steer_awaiting_turn
+					or (tr.steer_post_grace_until ~= nil and now >= tr.steer_post_grace_until)
+				then
+					if tr.steer_awaiting_turn then
+						tr.steer_awaiting_turn = nil
+						tr.steer_post_grace_until = nil
+					end
+					tr.idle = tr.idle or os.time()
+					-- On reload, only a task-specific artifact or Pi receipt proves completion.
+					-- The latest chat message may belong to a manual follow-up.
+					if tr.finished or tr.recovered then finish(cx, tr, a) end
+					if not tr.terminal and os.time() - tr.idle >= 45 then
+						fail(tr, "lost", "未收到本轮完成事件，不能确认结果")
+					end
 				end
 			else
 				tr.idle = nil

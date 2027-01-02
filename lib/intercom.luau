@@ -183,6 +183,85 @@ function M.pick_target(
 	return pool[1], nil
 end
 
+export type InterruptPlan = {
+	action: "reject" | "direct" | "interrupt",
+	error: string?,
+	state: string?,
+}
+
+function M.plan_say_delivery(
+	is_ask: boolean,
+	want_interrupt: boolean,
+	target_state: string?,
+	target_busy: boolean,
+	is_steering: boolean,
+	target_bot: string,
+	target_pane: number
+): InterruptPlan
+	if is_ask and want_interrupt then
+		return {
+			action = "reject",
+			error = "ask 不支持 --interrupt；实时纠偏请用 say --interrupt",
+			state = target_state,
+		}
+	end
+	if target_state == "waiting_input" then
+		return {
+			action = "reject",
+			error = "目标分块 "
+				.. target_bot
+				.. " (#"
+				.. tostring(target_pane)
+				.. ") 正在等待人工确认，未强行打断",
+			state = "waiting_input",
+		}
+	end
+	if target_busy then
+		return {
+			action = "reject",
+			error = if want_interrupt
+				then "目标分块 "
+					.. target_bot
+					.. " (#"
+					.. tostring(target_pane)
+					.. ") 正处于同步 ask/dispatch 占用中，为避免截断回复已拒绝 --interrupt"
+				else "目标分块 "
+					.. target_bot
+					.. " (#"
+					.. tostring(target_pane)
+					.. ") 正被其他请求占用，请稍后再试",
+			state = "busy",
+		}
+	end
+	local target_running = target_state == "working"
+	if want_interrupt and target_running and is_steering then
+		return {
+			action = "reject",
+			error = "目标分块 "
+				.. target_bot
+				.. " (#"
+				.. tostring(target_pane)
+				.. ") 正在执行实时纠偏，请勿并发中断",
+			state = target_state,
+		}
+	end
+	if is_ask and target_state ~= "idle" then
+		return {
+			action = "reject",
+			error = "目标分块 "
+				.. target_bot
+				.. " (#"
+				.. tostring(target_pane)
+				.. ") 当前非空闲（"
+				.. tostring(target_state)
+				.. "）；ask 仅发送给空闲分块，避免回复串台",
+			state = target_state,
+		}
+	end
+	if not is_ask and want_interrupt and target_running then return { action = "interrupt", state = target_state } end
+	return { action = "direct", state = target_state }
+end
+
 function M.new_store()
 	-- Keyed by "<session>:<pane>" so sessions and same-name panes never overwrite each other.
 	local activity: { [string]: Activity } = {}

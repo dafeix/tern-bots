@@ -14,7 +14,11 @@ local folder_tail = session_state.folder_tail
 local ic_store = intercom.new_store()
 local ic_prune_timer: any = nil
 local ic_reserved: { [number]: { token: string, saw_busy: boolean, timed_out: boolean } } = {}
+local ic_steering: { [number]: string } = {}
 local sync_reserved: { [number]: string } = {}
+local STEER_POLL_MS = 150
+local STEER_WAIT_TIMEOUT_MS = 5000
+local STEER_JOB_TTL_SEC = 8
 local ic_keep_parked: { [number]: number } = {}
 local dispatch_parked_intent: { [number]: boolean } = {}
 
@@ -286,6 +290,7 @@ local function forget_pane(pane: number)
 	if owner(pane) then save_owner(pane, nil) end
 	reserved[pane] = nil
 	ic_reserved[pane] = nil
+	ic_steering[pane] = nil
 	sync_reserved[pane] = nil
 	ic_keep_parked[pane] = nil
 	dispatch_parked_intent[pane] = nil
@@ -1773,6 +1778,13 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 		end
 		if request.op == "say" or request.op == "ask" then
 			local is_ask = request.op == "ask"
+			if request.interrupt ~= nil and type(request.interrupt) ~= "boolean" then
+				error("interrupt 须为布尔值", 0)
+			end
+			local want_interrupt = request.interrupt == true
+			if is_ask and want_interrupt then
+				error("ask 不支持 --interrupt；实时纠偏请用 say --interrupt", 0)
+			end
 			local allow_cross_tab = request.cross_tab == true
 			local anchor = request.anchor
 			if anchor ~= nil and (type(anchor) ~= "number" or not find_pane(cx, anchor)) then
@@ -1810,45 +1822,30 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 			local target, pick_err =
 				intercom.pick_target(candidates, request.target, anchor, anchor_tab, allow_cross_tab, anchor_parent)
 			if not target then error(pick_err or "找不到目标分块", 0) end
-			if target.state == "waiting_input" then
-				respond({
-					error = "目标分块 "
-						.. target.bot
-						.. " (#"
-						.. tostring(target.pane)
-						.. ") 正在等待人工确认，未强行打断",
-					state = "waiting_input",
+			local sync_locked = ic_reserved[target.pane] ~= nil or sync_reserved[target.pane] ~= nil
+			local plan_busy = if want_interrupt then sync_locked else (target.busy == true)
+			local plan = intercom.plan_say_delivery(
+				is_ask,
+				want_interrupt,
+				target.state,
+				plan_busy,
+				ic_steering[target.pane] ~= nil,
+				target.bot,
+				target.pane
+			)
+			if plan.action == "reject" then
+				local payload: { [string]: any } = {
+					error = plan.error,
+					state = plan.state,
 					pane = target.pane,
 					bot = target.bot,
-				})
-				return
-			end
-			if target.busy then
-				respond({
-					error = "目标分块 "
-						.. target.bot
-						.. " (#"
-						.. tostring(target.pane)
-						.. ") 正被其他请求占用，请稍后再试",
-					state = "busy",
-					pane = target.pane,
-					bot = target.bot,
-				})
-				return
-			end
-			if is_ask and target.state ~= "idle" then
-				respond({
-					error = "目标分块 "
-						.. target.bot
-						.. " (#"
-						.. tostring(target.pane)
-						.. ") 当前非空闲（"
-						.. tostring(target.state)
-						.. "）；ask 仅发送给空闲分块，避免回复串台",
-					state = target.state,
-					pane = target.pane,
-					bot = target.bot,
-				})
+				}
+				if want_interrupt and plan.state ~= "waiting_input" then
+					payload.ok = false
+					payload.interrupted = false
+					payload.steered = false
+				end
+				respond(payload)
 				return
 			end
 			if request.thread ~= nil and type(request.thread) ~= "string" then error("thread 须为字符串", 0) end
@@ -1909,6 +1906,274 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 			local wait_ms = math.floor((timeout or 120) * 1000)
 			local ttl = if is_ask then wait_ms else intercom.ACTIVITY_TTL_MS
 			local req_id = ic_store.next_req_id()
+			local function finalize_say_delivery(active_cx: WindowCx, prev_state: string?, did_interrupt: boolean)
+				local info_now = find_pane(active_cx, target.pane)
+				if (info_now and info_now.parked) or target.parked or dispatch_parked_intent[target.pane] then
+					preserve_parked_after_ask(active_cx, target.pane)
+				end
+				policy.record_pane_state(pane_state_cache, target.pane, prev_state or target.state, os.time(), true)
+				if type(anchor) == "number" and dispatch_parked_intent[anchor] then
+					preserve_parked_after_ask(active_cx, anchor)
+				end
+				append_intercom_log({
+					event = if is_ask then "ask" else "say",
+					thread = thread_id,
+					hop = hop,
+					max_hops = intercom.MAX_HOPS,
+					from = from_label,
+					from_pane = anchor,
+					to = target.bot,
+					to_pane = target.pane,
+					parent = parent_pane,
+					session = tsid,
+					tab = target.tab,
+					cc_parent = request.cc_parent == true,
+					interrupted = did_interrupt,
+					text = intercom.preview(request.prompt, 480),
+				})
+				if request.cc_parent == true then
+					notify_parent_pane(
+						active_cx,
+						parent_pane,
+						anchor,
+						target.pane,
+						string.format(
+							"[对讲抄送 · #%s · %d/%d] %s → %s：%s",
+							thread_id,
+							hop,
+							intercom.MAX_HOPS,
+							from_label,
+							target.bot,
+							intercom.preview(request.prompt, 240)
+						),
+						nil
+					)
+				end
+				ic_store.record({
+					req_id = req_id,
+					session = tsid,
+					tab = target.tab,
+					from_bot = from_bot,
+					from_pane = anchor,
+					to_bot = target.bot,
+					to_pane = target.pane,
+					thread_id = thread_id,
+					hop = hop,
+					text = request.prompt,
+					now_ms = tern.now(),
+					ttl_ms = ttl,
+				})
+				sync_live_snapshot(active_cx)
+				schedule_intercom_prune(active_cx)
+			end
+			if plan.action == "interrupt" then
+				local pane = target.pane
+				local steer_token = "steer-" .. bots.new_session_id()
+				local has_job = jobs.has_active(pane)
+				if has_job then
+					local bs_ok, bs_err = jobs.begin_steer(pane, steer_token, STEER_JOB_TTL_SEC)
+					if not bs_ok then
+						respond({
+							ok = false,
+							interrupted = false,
+							steered = false,
+							error = bs_err or "无法注册纠偏保护窗口",
+							state = target.state,
+							pane = pane,
+							bot = target.bot,
+						})
+						return
+					end
+				end
+				ic_steering[pane] = steer_token
+				local injected = false
+				local responded = false
+				local function release_steer_lock()
+					if ic_steering[pane] == steer_token then ic_steering[pane] = nil end
+				end
+				local function safe_respond(value: { [string]: any })
+					if responded then return end
+					responded = true
+					pcall(function()
+						if tern.fs.exists(path) then respond(value) end
+					end)
+				end
+				local function complete_steer_once()
+					release_steer_lock()
+					if has_job then pcall(jobs.complete_steer, pane, steer_token) end
+				end
+				local function abort_steer(
+					active_cx: WindowCx?,
+					did_interrupt: boolean,
+					err_msg: string,
+					fail_state: string?,
+					force_job_fail: boolean
+				)
+					release_steer_lock()
+					if has_job then pcall(jobs.cancel_steer, pane, steer_token, active_cx, err_msg, force_job_fail) end
+					pcall(append_intercom_log, {
+						event = "say",
+						thread = thread_id,
+						hop = hop,
+						max_hops = intercom.MAX_HOPS,
+						from = from_label,
+						from_pane = anchor,
+						to = target.bot,
+						to_pane = pane,
+						parent = parent_pane,
+						session = tsid,
+						tab = target.tab,
+						cc_parent = request.cc_parent == true,
+						interrupted = did_interrupt,
+						error = err_msg,
+						text = intercom.preview(request.prompt, 480),
+					})
+					if active_cx then pcall(sync_live_snapshot, active_cx) end
+					safe_respond({
+						ok = false,
+						interrupted = did_interrupt,
+						steered = false,
+						error = err_msg,
+						state = fail_state,
+						thread = thread_id,
+						hop = hop,
+						max_hops = intercom.MAX_HOPS,
+						from = from_label,
+						to = target.bot,
+						pane = pane,
+						bot = target.bot,
+					})
+				end
+				local int_ok, int_err = pcall(function() cx.agents:interrupt(pane) end)
+				if not int_ok then
+					abort_steer(cx, false, "发送中断 (Ctrl-C) 失败：" .. tostring(int_err), target.state, false)
+					return
+				end
+				local now_ok, now_val = pcall(tern.now)
+				if not now_ok then
+					abort_steer(cx, true, "获取当前时间失败：" .. tostring(now_val), target.state, true)
+					return
+				end
+				local deadline_ms = now_val + STEER_WAIT_TIMEOUT_MS
+				local function poll_after_interrupt()
+					local sched_ok, sched_err = pcall(tern.timer, STEER_POLL_MS, function(now_cx)
+						local step_ok, step_err = pcall(function()
+							if not now_cx then
+								abort_steer(
+									nil,
+									true,
+									"等待目标退出运行态时宿主上下文失效",
+									nil,
+									false
+								)
+								return
+							end
+							local active_cx = now_cx :: WindowCx
+							local info = find_pane(active_cx, pane)
+							local agent: any = nil
+							for _, a in active_cx.agents:list() do
+								if a.pane == pane then
+									agent = a
+									break
+								end
+							end
+							if not info or not agent or agent.state == "exited" or agent.state == "closed" then
+								abort_steer(
+									active_cx,
+									true,
+									"中断后目标分块已关闭或退出，未注入纠偏消息",
+									if agent then agent.state else "closed",
+									true
+								)
+								return
+							end
+							if agent.state == "waiting_input" then
+								abort_steer(
+									active_cx,
+									true,
+									"目标分块已进入等待人工确认状态，未强行注入纠偏消息",
+									"waiting_input",
+									false
+								)
+								return
+							end
+							if ic_reserved[pane] ~= nil or sync_reserved[pane] ~= nil then
+								abort_steer(
+									active_cx,
+									true,
+									"等待期间目标分块被同步 ask/dispatch 占用，为避免截断回复已取消注入",
+									"busy",
+									false
+								)
+								return
+							end
+							if agent.state == "working" then
+								if tern.now() >= deadline_ms then
+									abort_steer(
+										active_cx,
+										true,
+										"等待目标退出运行态超时（5s），未注入纠偏消息",
+										"working",
+										false
+									)
+									return
+								end
+								poll_after_interrupt()
+								return
+							end
+							local ask_ok, ask_err = pcall(function() active_cx.agents:ask(pane, formatted) end)
+							if not ask_ok then
+								abort_steer(
+									active_cx,
+									true,
+									"中断后注入纠偏消息失败：" .. tostring(ask_err),
+									agent.state,
+									true
+								)
+								return
+							end
+							injected = true
+							complete_steer_once()
+							finalize_say_delivery(active_cx, agent.state, true)
+							safe_respond({
+								ok = true,
+								interrupted = true,
+								steered = true,
+								thread = thread_id,
+								hop = hop,
+								max_hops = intercom.MAX_HOPS,
+								from = from_label,
+								to = target.bot,
+								pane = pane,
+							})
+						end)
+						if not step_ok then
+							if injected then
+								complete_steer_once()
+								safe_respond({
+									ok = true,
+									interrupted = true,
+									steered = true,
+									warning = "实时纠偏已注入，但后处理异常：" .. tostring(step_err),
+									thread = thread_id,
+									hop = hop,
+									max_hops = intercom.MAX_HOPS,
+									from = from_label,
+									to = target.bot,
+									pane = pane,
+								})
+							else
+								abort_steer(now_cx, true, "实时纠偏异常：" .. tostring(step_err), nil, true)
+							end
+						end
+					end)
+					if not sched_ok then
+						abort_steer(nil, true, "调度纠偏轮询定时器失败：" .. tostring(sched_err), nil, true)
+					end
+				end
+				poll_after_interrupt()
+				return
+			end
 			if is_ask then
 				reserved[target.pane] = true
 				ic_reserved[target.pane] = { token = req_id, saw_busy = false, timed_out = false }
@@ -1918,62 +2183,9 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 				if is_ask then release_ic_lock(target.pane, req_id) end
 				error(tostring(ask_err), 0)
 			end
-			if target.parked or dispatch_parked_intent[target.pane] then preserve_parked_after_ask(cx, target.pane) end
-			policy.record_pane_state(pane_state_cache, target.pane, target.state, os.time(), true)
-			if type(anchor) == "number" and dispatch_parked_intent[anchor] then
-				preserve_parked_after_ask(cx, anchor)
-			end
-			append_intercom_log({
-				event = if is_ask then "ask" else "say",
-				thread = thread_id,
-				hop = hop,
-				max_hops = intercom.MAX_HOPS,
-				from = from_label,
-				from_pane = anchor,
-				to = target.bot,
-				to_pane = target.pane,
-				parent = parent_pane,
-				session = tsid,
-				tab = target.tab,
-				cc_parent = request.cc_parent == true,
-				text = intercom.preview(request.prompt, 480),
-			})
-			if request.cc_parent == true then
-				notify_parent_pane(
-					cx,
-					parent_pane,
-					anchor,
-					target.pane,
-					string.format(
-						"[对讲抄送 · #%s · %d/%d] %s → %s：%s",
-						thread_id,
-						hop,
-						intercom.MAX_HOPS,
-						from_label,
-						target.bot,
-						intercom.preview(request.prompt, 240)
-					),
-					nil
-				)
-			end
-			ic_store.record({
-				req_id = req_id,
-				session = tsid,
-				tab = target.tab,
-				from_bot = from_bot,
-				from_pane = anchor,
-				to_bot = target.bot,
-				to_pane = target.pane,
-				thread_id = thread_id,
-				hop = hop,
-				text = request.prompt,
-				now_ms = now_ms,
-				ttl_ms = ttl,
-			})
-			sync_live_snapshot(cx)
-			schedule_intercom_prune(cx)
+			finalize_say_delivery(cx, target.state, false)
 			if not is_ask then
-				respond({
+				local reply_payload: { [string]: any } = {
 					ok = true,
 					thread = thread_id,
 					hop = hop,
@@ -1981,7 +2193,12 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 					from = from_label,
 					to = target.bot,
 					pane = target.pane,
-				})
+				}
+				if want_interrupt then
+					reply_payload.interrupted = false
+					reply_payload.steered = false
+				end
+				respond(reply_payload)
 				return
 			end
 			local settled = false

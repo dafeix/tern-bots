@@ -6,7 +6,7 @@ usage() {
 Usage:
   botctl.sh list
   botctl.sh peers [--all]
-  botctl.sh say <bot|pane> <message|-> [--thread ID] [--cross-tab] [--cc-parent]
+  botctl.sh say <bot|pane> <message|-> [--interrupt] [--thread ID] [--cross-tab] [--cc-parent]
   botctl.sh ask <bot|pane> <message|-> [--timeout SEC] [--thread ID] [--cross-tab] [--cc-parent]
   botctl.sh log [--thread ID] [--parent PANE] [--limit N]
   botctl.sh close <pane...> [--force]
@@ -21,7 +21,7 @@ Usage:
 
 peers / say / ask / log / close / gc:
   peers 列出当前标签页与同父派单家族（--all 为当前窗口全部）活着的 Bot 分块；
-  say   异步喊话给对方热会话，不新开也不关分块，不改变停靠状态；
+  say   异步喊话给对方热会话，不新开也不关分块，不改变停靠状态（--interrupt 可中断运行中的当前 turn 并实时纠偏）；
   ask   喊话并等待本轮回复返回（默认 120s，支持 10-600s）；
   log   查看 ~/bots/.intercom/log.jsonl 统一对讲流水（零开销，不唤醒 Bot）；
   close 主动关闭指定 dispatch 分块（保护手动会话；非空闲需 --force）；
@@ -54,6 +54,7 @@ async_flag=false
 all_flag=false
 cross_tab_flag=false
 cc_parent_flag=false
+interrupt_flag=false
 job_id_arg=""
 wait_timeout=600
 compact_mode=""
@@ -130,7 +131,7 @@ for r in rows[-limit:]:
     ev = r.get("event", "?")
     tid = r.get("thread") or "-"
     hop = f"{r.get('hop')}/{r.get('max_hops', 8)}" if r.get("hop") else "-"
-    flag = " [cc]" if r.get("cc_parent") else ""
+    flag = (" [cc]" if r.get("cc_parent") else "") + (" [interrupt]" if r.get("interrupted") else "")
     extra = f" | ERR: {r['error']}" if r.get("error") else ""
     print(f"[{ts}] {ev:<7} #{tid} ({hop}){flag} {r.get('from','?')} → {r.get('to','?')}: {r.get('text','')}{extra}")
 PY
@@ -149,6 +150,12 @@ PY
           cross_tab_flag=true; shift ;;
         --cc-parent)
           cc_parent_flag=true; shift ;;
+        --interrupt)
+          if [[ $op == ask ]]; then
+            printf '{"error":"ask 不支持 --interrupt；实时纠偏请用 say --interrupt"}\n'
+            exit 2
+          fi
+          interrupt_flag=true; shift ;;
         --timeout)
           [[ $op == ask && $# -ge 2 ]] || usage
           ic_timeout=$2; shift 2 ;;
@@ -341,8 +348,9 @@ elif [[ $op == say || $op == ask ]]; then
     --arg pane "${TERN_PANE-}" \
     --argjson cross_tab "$cross_tab_flag" \
     --argjson cc_parent "$cc_parent_flag" \
+    --argjson interrupt "$interrupt_flag" \
     --argjson to "$ic_timeout" \
-    '{op:$op,target:$target,prompt:$prompt,cross_tab:$cross_tab,cc_parent:$cc_parent,thread:(if $thread == "" then null else $thread end),anchor:(if $pane == "" then null else ($pane | tonumber) end),timeout:(if $op == "ask" then $to else null end)} | del(.thread | select(. == null)) | del(.anchor | select(. == null)) | del(.timeout | select(. == null))' \
+    '{op:$op,target:$target,prompt:$prompt,cross_tab:$cross_tab,cc_parent:$cc_parent,interrupt:(if $op == "say" and $interrupt then true else null end),thread:(if $thread == "" then null else $thread end),anchor:(if $pane == "" then null else ($pane | tonumber) end),timeout:(if $op == "ask" then $to else null end)} | del(.interrupt | select(. == null)) | del(.thread | select(. == null)) | del(.anchor | select(. == null)) | del(.timeout | select(. == null))' \
     > "$request_dir/request.json"
 elif [[ $op == close ]]; then
   timeout=30
