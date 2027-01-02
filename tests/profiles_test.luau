@@ -370,4 +370,62 @@ test("invalid profile id, reserved 'none', agent, or model are rejected", functi
 	assert(err_agent ~= nil)
 end)
 
+test("profiles overlay thinking with defaults/overrides/task precedence and reject invalid values", function()
+	mock.files[PROFILES_FILE] = mock.encode({
+		version = 1,
+		active = "think-p",
+		order = { "think-p" },
+		profiles = {
+			["think-p"] = {
+				name = "思考预设",
+				defaults = { agent = "omp", model = "gw/m1", thinking = "low" },
+				overrides = {
+					["铁柱"] = { thinking = "high" },
+				},
+			},
+		},
+	})
+	-- 嘎子 inherits defaults.thinking = "low"
+	local gz_cfg, gerr, gz_raw = bots.read_json_for_profile("嘎子", "think-p")
+	assert(gerr == nil and gz_cfg.thinking == "low")
+	local gz_route = bots.resolve_route(gz_cfg, gz_raw, nil, false, "think-p")
+	assert(gz_route.thinking == "low")
+	local cmd_gz, _, _, _, th_gz =
+		bots.build_command("嘎子", nil, "hi", nil, 1, nil, nil, nil, nil, nil, gz_cfg, gz_route)
+	assert(th_gz == "low" and string.find(cmd_gz, " --thinking 'low'", 1, true) ~= nil)
+
+	-- 铁柱 gets overrides.thinking = "high", overridden by task.thinking = "max"
+	local tz_cfg, terr, tz_raw = bots.read_json_for_profile("铁柱", "think-p")
+	assert(terr == nil and tz_cfg.thinking == "high")
+	local tz_route_def = bots.resolve_route(tz_cfg, tz_raw, nil, false, "think-p")
+	assert(tz_route_def.thinking == "high")
+	local tz_route_task = bots.resolve_route(tz_cfg, tz_raw, { thinking = "max" }, false, "think-p")
+	assert(tz_route_task.thinking == "max")
+	local cmd_tz, _, _, _, th_tz =
+		bots.build_command("铁柱", nil, "hi", nil, 1, nil, nil, nil, nil, nil, tz_cfg, tz_route_task, "max")
+	assert(th_tz == "max" and string.find(cmd_tz, " --thinking 'max'", 1, true) ~= nil)
+
+	-- write_json routes thinking to active profile without mutating bot.json
+	bots.write_json("铁柱", { thinking = "xhigh" })
+	assert(bots.read_json("铁柱").thinking == "xhigh")
+	assert(bots.read_raw_json("铁柱").thinking == nil)
+
+	-- Invalid thinking in profiles.json is rejected
+	for _, bad in { "", "   ", "bogus", 42 } do
+		mock.files[PROFILES_FILE] = mock.encode({
+			version = 1,
+			active = "bad-th",
+			order = { "bad-th" },
+			profiles = {
+				["bad-th"] = {
+					name = "坏思考",
+					defaults = { agent = "omp", thinking = bad },
+				},
+			},
+		})
+		local _, perr = bots.profiles_store()
+		assert(perr ~= nil, "expected profile validation error for thinking=" .. tostring(bad))
+	end
+end)
+
 print(string.format("profiles_test: %d passed", passed))

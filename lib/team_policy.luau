@@ -871,9 +871,19 @@ function policy.can_close(entry: any, live: any, now: number, focused: number?, 
 		and policy.matches(entry, live)
 end
 
+policy.THINKING_CHOICES = { "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto" }
+local THINKING_SET: { [string]: boolean } = {}
+for _, v in policy.THINKING_CHOICES do
+	THINKING_SET[v] = true
+end
+
 function policy.model(value: any): boolean
 	return value == nil
 		or (type(value) == "string" and #value <= 180 and string.match(value, "^[%w][%w_./:@+%-]*$") ~= nil)
+end
+
+function policy.thinking(value: any): boolean
+	return value == nil or (type(value) == "string" and THINKING_SET[value] == true)
 end
 
 function policy.can_reuse_pane(live: any, meta: any, req: any): (boolean, string?)
@@ -951,6 +961,24 @@ function policy.can_reuse_pane(live: any, meta: any, req: any): (boolean, string
 				.. "），与当前生效模型（"
 				.. tostring(req.expected_model)
 				.. "）不一致，请省略 pane 新开"
+	end
+	if req.agent == "omp" then
+		local active_thinking = live.launched_thinking or meta.launched_thinking
+		local cur_thinking = if type(active_thinking) == "string" and active_thinking ~= ""
+			then active_thinking
+			else nil
+		local req_thinking = if type(req.thinking) == "string" and req.thinking ~= ""
+			then req.thinking
+			elseif type(req.expected_thinking) == "string" and req.expected_thinking ~= "" then req.expected_thinking
+			else nil
+		if cur_thinking ~= req_thinking then
+			return false,
+				"目标分块 thinking（"
+					.. tostring(cur_thinking or "默认")
+					.. "）与本次生效 thinking（"
+					.. tostring(req_thinking or "默认")
+					.. "）不一致，请省略 pane 新开"
+		end
 	end
 	return true, nil
 end

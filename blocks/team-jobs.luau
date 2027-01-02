@@ -1435,6 +1435,7 @@ function jobs.launch(
 	local launch_configs: { any } = {}
 	for i, task in request.tasks do
 		if not policy.model(task.model) or not policy.model(task.fallback_model) then error("模型名称无效") end
+		if not policy.thinking(task.thinking) then error("thinking 无效") end
 		local req_profile = task.route_profile or request.route_profile
 		if req_profile ~= nil and type(req_profile) ~= "string" then error("route_profile 须为字符串") end
 		local config, err, raw_config, eff_profile_id = bots.read_json_for_profile(task.bot, req_profile)
@@ -1498,6 +1499,8 @@ function jobs.launch(
 			cwd = task.cwd or bots.dir(task.bot),
 			model = route.model,
 			explicit_model = task.model,
+			thinking = route.thinking,
+			explicit_thinking = task.thinking,
 			reuse_pane = task.pane,
 			reused = false,
 			agent = agent,
@@ -1595,6 +1598,7 @@ function jobs.launch(
 			if
 				problem
 				or re_route.agent ~= t.agent
+				or re_route.thinking ~= t.thinking
 				or re_route.read_only_enforcement ~= t.read_only_enforcement
 				or policy.chain_signature(re_route.auto_chain)
 					~= policy.chain_signature(if lc and lc.route then lc.route.auto_chain else nil)

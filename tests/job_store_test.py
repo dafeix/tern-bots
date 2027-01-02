@@ -2016,6 +2016,19 @@ cp "$2" "${2%/*}/result.json"
         for bad in ("\x1b", "\x07", "\x08", "\x0b", "\x0c", "\r", "\x1f", "\x7f"):
             self.assertNotIn(bad, msg)
 
+    def test_thinking_validation_and_persistence(self):
+        job = self.job("th-valid")
+        job["tasks"][0]["thinking"] = "high"
+        created = self.expect(self.helper("create", job))
+        self.assertEqual(created["tasks"][0]["thinking"], "high")
+        view = self.expect(self.cli("status", "th-valid"))
+        self.assertEqual(view["tasks"][0]["thinking"], "high")
+
+        for idx, bad in enumerate(("", "   ", "unsupported", " high ", 123, True)):
+            bad_job = self.job(f"th-bad-{idx}")
+            bad_job["tasks"][0]["thinking"] = bad
+            self.expect(self.helper("create", bad_job), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

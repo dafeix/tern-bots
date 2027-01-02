@@ -24,6 +24,7 @@ from pathlib import Path
 ACTIVE = {"queued", "working", "waiting_input"}
 TERMINAL = {"failed", "timeout", "lost", "succeeded"}
 TASK_TYPES = {"chat", "implement", "review", "verify"}
+THINKING_CHOICES = {"off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"}
 ENFORCEMENTS = {"tool_restricted", "soft_only", "none"}
 VERDICTS = {
     "review_blocked",
@@ -1003,6 +1004,9 @@ class Store:
             require(nonempty(task.get("cwd")) and os.path.isabs(task["cwd"]), "cwd 须为绝对路径")
             for key in ("model", "fallback_model", "version", "profile_id", "reuse_fallback_reason"):
                 require(task.get(key) is None or nonempty(task[key]), f"{key} 须为非空字符串")
+            for key in ("thinking", "explicit_thinking"):
+                if task.get(key) is not None:
+                    require(isinstance(task[key], str) and task[key] in THINKING_CHOICES, f"{key} 无效")
             if "reused" in task:
                 require(type(task["reused"]) is bool, "reused 须为布尔值")
             if task.get("reusable_pane_hint") is not None:
@@ -1389,6 +1393,9 @@ class Store:
                 target = "lost"
             if "reused" in patch:
                 require(type(patch["reused"]) is bool, "reused 须为布尔值")
+            for key in ("thinking", "explicit_thinking"):
+                if patch.get(key) is not None:
+                    require(isinstance(patch[key], str) and patch[key] in THINKING_CHOICES, f"{key} 无效")
             if patch.get("reuse_fallback_reason") is not None:
                 require(nonempty(patch["reuse_fallback_reason"]), "reuse_fallback_reason 须为非空字符串")
             if patch.get("reusable_pane_hint") is not None:
@@ -1629,7 +1636,7 @@ class Store:
         tasks = []
         for index, task in enumerate(job["tasks"], 1):
             state = task_state(job, task)
-            visible = select(task, ("bot", "agent", "model", "fallback_model", "actual_model", "cwd", "pane",
+            visible = select(task, ("bot", "agent", "model", "fallback_model", "actual_model", "thinking", "cwd", "pane",
                                     "created_at", "updated_at", "started_at", "finished_at", "keep_pane",
                                     "read_only", "readOnly", "read_only_intent", "read_only_enforcement",
                                     "require_hard_readonly", "requires_runtime_test", "task_type", "version",

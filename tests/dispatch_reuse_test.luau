@@ -598,6 +598,8 @@ local ok_e2e, err_e2e = pcall(function()
 				profile_id = lc.profile_id,
 				expected_model = lc.route.model,
 				model = t.explicit_model,
+				expected_thinking = lc.route.thinking,
+				thinking = t.explicit_thinking or t.thinking,
 				auto_fallback_enabled = lc.route.auto_fallback_enabled,
 				auto_chain = lc.route.auto_chain,
 				effective_mcp_policy = lc.route.effective_mcp_policy,
@@ -1070,6 +1072,101 @@ local ok_e2e, err_e2e = pcall(function()
 			and string.find(st_scrub.tasks[1].reuse_fallback_reason or "", "super-secret-xyz", 1, true) == nil,
 		"token must be scrubbed from reuse_fallback_reason"
 	)
+
+	-- 3g-th. thinking validation, persistence, and hot-reuse mismatch protection.
+	assert(policy.thinking(nil) == true)
+	assert(policy.thinking("high") == true)
+	for _, bad_th in { "", "   ", "bogus", " high ", 99 :: any, true :: any } do
+		assert(policy.thinking(bad_th) == false, "policy.thinking must reject " .. tostring(bad_th))
+		local ok_bad = pcall(
+			function()
+				launch_sync({
+					job_id = "bad-th-test",
+					window = "win-1",
+					tasks = {
+						{ bot = "铁柱", cwd = repo_dir, prompt = "test", thinking = bad_th },
+					},
+				})
+			end
+		)
+		assert(not ok_bad, "jobs.launch must reject invalid thinking=" .. tostring(bad_th))
+	end
+
+	-- Matching thinking allows reuse; mismatch (low vs high, nil vs high, high vs nil) rejects reuse.
+	local c_th_low = make_cand({
+		live = { pane = 20, launched_thinking = "low" },
+		meta = { launched_thinking = "low" },
+	})
+	local req_th_high = table.clone(base_req)
+	req_th_high.expected_thinking = "high"
+	req_th_high.thinking = "high"
+	local ok_th_mis, why_th_mis = policy.can_reuse_pane(c_th_low.live, c_th_low.meta, req_th_high)
+	assert(not ok_th_mis and string.find(why_th_mis or "", "thinking", 1, true) ~= nil, "low vs high must reject")
+
+	local req_th_low = table.clone(base_req)
+	req_th_low.expected_thinking = "low"
+	local ok_th_same = policy.can_reuse_pane(c_th_low.live, c_th_low.meta, req_th_low)
+	assert(ok_th_same == true, "matching thinking must allow reuse")
+
+	local c_th_nil = make_cand({ live = { pane = 21 } })
+	local ok_nil_vs_high = policy.can_reuse_pane(c_th_nil.live, c_th_nil.meta, req_th_high)
+	assert(not ok_nil_vs_high, "nil vs high thinking must reject")
+
+	local req_th_nil = table.clone(base_req)
+	local ok_low_vs_nil = policy.can_reuse_pane(c_th_low.live, c_th_low.meta, req_th_nil)
+	assert(not ok_low_vs_nil, "low vs nil thinking must reject")
+
+	-- E2E: rework_of with thinking="high" must NOT reuse linked pane launched with thinking="low", and persists thinking.
+	live_cands = {
+		make_cand({
+			live = {
+				pane = 201,
+				cwd = repo_dir,
+				state = "idle",
+				state_ts = 1500,
+				launched_model = "gw/impl-model",
+				launched_thinking = "low",
+			},
+			meta = {
+				bot = "铁柱",
+				dispatch = true,
+				profile_id = "__none__",
+				launched_model = "gw/impl-model",
+				launched_thinking = "low",
+				effective_mcp_policy = "inherit",
+				auto_fallback_enabled = false,
+				auto_chain = {},
+				task_type = "implement",
+				job_id = "impl-v1",
+				policy = { agent = "omp", readOnly = false, model = "gw/impl-model" },
+			},
+		}),
+	}
+	local before_th_calls = #start_calls
+	local th_res = launch_sync({
+		job_id = "rework-th-high",
+		window = "win-1",
+		tasks = {
+			{
+				bot = "铁柱",
+				cwd = repo_dir,
+				prompt = "fix with high thinking",
+				task_type = "implement",
+				version = "v2",
+				thinking = "high",
+				rework_of = { job_id = "rev-v1", index = 1, version = "v1" },
+			},
+		},
+	})
+	assert(th_res and th_res.job_id == "rework-th-high", "rework-th-high should launch")
+	assert(
+		#start_calls == before_th_calls + 1 and start_calls[#start_calls].reused == false,
+		"must fall back to new pane"
+	)
+	local st_th = status_of("rework-th-high")
+	assert(st_th.tasks[1].thinking == "high", "persisted task must retain thinking=high")
+	assert(st_th.tasks[1].reused == false)
+	assert(string.find(st_th.tasks[1].reuse_fallback_reason or "", "thinking", 1, true) ~= nil)
 end)
 
 fs.removeDir(tmp_root)

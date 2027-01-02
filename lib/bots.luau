@@ -7,6 +7,7 @@ local profiles = require("./profiles")
 local delivery = require("./delivery")
 local window_state = require("./window-state")
 local memory_select = require("./memory_select")
+local policy = require("./team_policy")
 type Child = tern_types.Child
 type TimerHandle = tern_types.TimerHandle
 type WindowCx = tern_types.WindowCx
@@ -83,7 +84,7 @@ export type BotMeta = {
 	config_error: string?,
 }
 
-bots.THINKING_CHOICES = { "", "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto" }
+bots.THINKING_CHOICES = table.move(policy.THINKING_CHOICES, 1, #policy.THINKING_CHOICES, 2, { "" }) :: { string }
 bots.SKILL_MODES = { "inherit", "allowlist", "denylist" }
 bots.SKILL_MODE_LABELS = { inherit = "继承全局", allowlist = "专属白名单", denylist = "全局排除" }
 -- OMP rejects the entire launch if `find` is requested without a native judge model.
@@ -1291,6 +1292,7 @@ export type ResolvedRoute = {
 	profile_id: string?,
 	agent: string,
 	model: string?,
+	thinking: string?,
 	fallback_agent: string,
 	fallback_model: string?,
 	manual_backup_model: string?,
@@ -1378,11 +1380,21 @@ function bots.resolve_route(
 			end
 		end
 	end
-	local ro_status = require("./team_policy").readonly_status(agent, ro_intent, false, eff_tools, mcp_pol)
+	local task_thinking = if task_override
+			and type(task_override.thinking) == "string"
+			and policy.thinking(task_override.thinking)
+		then task_override.thinking
+		else nil
+	local cfg_thinking = if type(json.thinking) == "string" and policy.thinking(json.thinking)
+		then json.thinking
+		else nil
+	local thinking: string? = if agent == "omp" then (task_thinking or cfg_thinking) else nil
+	local ro_status = policy.readonly_status(agent, ro_intent, false, eff_tools, mcp_pol)
 	return {
 		profile_id = profile_id,
 		agent = agent,
 		model = model,
+		thinking = thinking,
 		fallback_agent = if task_fb then agent else cfg_fb_agent,
 		fallback_model = fallback_model,
 		manual_backup_model = task_fb or bots.fallback_model(json),
@@ -2059,8 +2071,9 @@ function bots.build_command(
 	use_backup: boolean?,
 	agent_override: string?,
 	config_override: Config?,
-	route_override: ResolvedRoute?
-): (string, string?, string, string?)
+	route_override: ResolvedRoute?,
+	thinking_override: string?
+): (string, string?, string, string?, string?)
 	local json: Config, config_err: string?
 	if config_override ~= nil then
 		json, config_err = config_override, config_errors[config_override]
@@ -2078,6 +2091,9 @@ function bots.build_command(
 	local policy_err = bots.agent_policy_error(json, agent)
 	if policy_err then error((if sid then "无法恢复历史会话：" else "无法启动：") .. policy_err, 0) end
 	if model_override ~= nil and not string.find(model_override, "%S") then error("单次模型不能为空", 0) end
+	if thinking_override ~= nil and not policy.thinking(thinking_override) then
+		error("单次 thinking 无效：" .. tostring(thinking_override), 0)
+	end
 	local settings_match = agent == configured_agent
 	local caps = bots.capabilities(agent)
 	local read_only = bots.capabilities(configured_agent).read_only and json.readOnly == true
@@ -2289,14 +2305,21 @@ function bots.build_command(
 			cmd ..= " --model " .. bots.shq(model)
 		end
 	end
-	local thinking = json.thinking
-	if
-		agent == "omp"
-		and settings_match
-		and type(thinking) == "string"
-		and thinking ~= ""
-		and table.find(bots.THINKING_CHOICES, thinking)
-	then
+	local thinking: string? = nil
+	if agent == "omp" then
+		if thinking_override ~= nil then
+			thinking = thinking_override
+		elseif route_override ~= nil and route_override.agent == "omp" then
+			if type(route_override.thinking) == "string" and policy.thinking(route_override.thinking) then
+				thinking = route_override.thinking
+			elseif type(json.thinking) == "string" and policy.thinking(json.thinking) then
+				thinking = json.thinking
+			end
+		elseif settings_match and type(json.thinking) == "string" and policy.thinking(json.thinking) then
+			thinking = json.thinking
+		end
+	end
+	if thinking ~= nil then
 		cmd ..= " --thinking " .. bots.shq(thinking)
 	end
 	if caps.add_dirs and bots.capabilities(configured_agent).add_dirs and type(json.addDirs) == "table" then
@@ -2309,7 +2332,7 @@ function bots.build_command(
 	if agent == "omp" and prompt and prompt ~= "" then
 		cmd ..= " -- " .. bots.shq(prompt)
 	end
-	return cmd, tracked_sid, agent, model
+	return cmd, tracked_sid, agent, model, thinking
 end
 
 return bots

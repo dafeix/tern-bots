@@ -414,6 +414,7 @@ local function collect_live_bots(
 					)) and (not entry.deadline or tern.now() < entry.deadline),
 					model = a.model,
 					launched_model = meta and meta.launched_model,
+					launched_thinking = meta and meta.launched_thinking,
 					agent = meta and meta.policy and meta.policy.agent,
 					profile_id = meta and meta.profile_id,
 					read_only_enforcement = meta and meta.read_only_enforcement,
@@ -931,7 +932,7 @@ local function start_bot(
 	end
 	if err then error(err) end
 	local route_override = if launch then launch.route else nil
-	local cmd, sid, agent, launched_model = bots.build_command(
+	local cmd, sid, agent, launched_model, launched_thinking = bots.build_command(
 		name,
 		session_id,
 		prompt,
@@ -943,7 +944,8 @@ local function start_bot(
 		launch and launch.use_backup,
 		launch and launch.agent,
 		if launch and (launch.config_override or launch.route_profile) then config else nil,
-		route_override
+		route_override,
+		launch and (launch.explicit_thinking or launch.thinking)
 	)
 	local pane: number? = nil
 	local anchor = split_anchor or anchor_pane(cx)
@@ -985,6 +987,7 @@ local function start_bot(
 		resumed = session_id ~= nil,
 		job_id = launch and launch.job_id,
 		launched_model = launched_model,
+		launched_thinking = launched_thinking,
 		profile_id = eff_profile_id,
 		read_only_enforcement = eff_route.read_only_enforcement,
 		effective_mcp_policy = eff_route.effective_mcp_policy,
@@ -1235,6 +1238,8 @@ local function reuse_bot(
 		profile_id = eff_profile_id,
 		expected_model = eff_route.model,
 		model = launch and launch.explicit_model,
+		expected_thinking = eff_route.thinking,
+		thinking = launch and launch.explicit_thinking,
 		auto_fallback_enabled = eff_route.auto_fallback_enabled,
 		auto_chain = eff_route.auto_chain,
 		effective_mcp_policy = eff_route.effective_mcp_policy,
@@ -1370,6 +1375,8 @@ local function select_reuse_for_task(
 		profile_id = eff_profile_id,
 		expected_model = route.model,
 		model = explicit_model,
+		expected_thinking = route.thinking,
+		thinking = task.explicit_thinking or task.thinking,
 		auto_fallback_enabled = route.auto_fallback_enabled,
 		auto_chain = route.auto_chain,
 		effective_mcp_policy = route.effective_mcp_policy,
@@ -1462,6 +1469,8 @@ jobs.init({
 			identity = t.identity,
 			model = t.model,
 			explicit_model = t.explicit_model,
+			thinking = t.thinking,
+			explicit_thinking = t.explicit_thinking,
 			job_id = tr.id,
 			route_profile = t.route_profile,
 			profile_id = t.profile_id,
@@ -2085,6 +2094,13 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 				if type(task.prompt) ~= "string" or not string.find(task.prompt, "%S") then
 					error("任务 prompt 不能为空：" .. task.bot, 0)
 				end
+				if not policy.thinking(task.thinking) then
+					error(
+						"thinking 无效，仅允许 off/minimal/low/medium/high/xhigh/max/auto："
+							.. tostring(task.thinking),
+						0
+					)
+				end
 				if
 					task.cwd ~= nil
 					and (
@@ -2123,6 +2139,8 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 						profile_id = eff_pid,
 						expected_model = route.model,
 						model = task.model,
+						expected_thinking = route.thinking,
+						thinking = task.thinking,
 						auto_fallback_enabled = route.auto_fallback_enabled,
 						auto_chain = route.auto_chain,
 						effective_mcp_policy = route.effective_mcp_policy,
@@ -2296,6 +2314,13 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 			if type(task.prompt) ~= "string" or not string.find(task.prompt, "%S") then
 				error("任务 prompt 不能为空：" .. task.bot, 0)
 			end
+			if not policy.thinking(task.thinking) then
+				error(
+					"thinking 无效，仅允许 off/minimal/low/medium/high/xhigh/max/auto："
+						.. tostring(task.thinking),
+					0
+				)
+			end
 			if task.keep_pane ~= nil and type(task.keep_pane) ~= "boolean" then
 				error("任务 keep_pane 须为布尔值：" .. task.bot, 0)
 			end
@@ -2447,6 +2472,7 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 									{
 										explicit_model = task.model,
 										model = task.model,
+										explicit_thinking = task.thinking,
 										route_profile = req_profile,
 										require_hard_readonly = task.require_hard_readonly,
 										route = route,
@@ -2473,6 +2499,7 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 								true,
 								{
 									model = task.model,
+									explicit_thinking = task.thinking,
 									route_profile = req_profile,
 									profile_id = eff_pid,
 									config_override = cfg,
@@ -2487,6 +2514,7 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 						pane, agent =
 							start_bot(lcx, task.bot, make_sync_prompt(false), task.cwd, nil, anchor, file, nil, true, {
 								model = task.model,
+								explicit_thinking = task.thinking,
 								route_profile = req_profile,
 								profile_id = eff_pid,
 								config_override = cfg,

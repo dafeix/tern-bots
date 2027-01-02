@@ -29,6 +29,7 @@ profiles.MODEL_KEYS = {
 	"fallbackAgent",
 	"fallbackModel",
 	"fallbackAuto",
+	"thinking",
 }
 
 local MODEL_KEY_SET: { [string]: boolean } = {}
@@ -42,6 +43,7 @@ export type RoutePatch = {
 	fallbackAgent: string?,
 	fallbackModel: string?,
 	fallbackAuto: boolean?,
+	thinking: string?,
 }
 
 export type ProfileDef = {
@@ -103,7 +105,12 @@ local function trim(s: string): string return (string.gsub(string.gsub(s, "^%s+"
 
 local function route_non_empty(r: RoutePatch?): boolean
 	if not r then return false end
-	return r.agent ~= nil or r.model ~= nil or r.fallbackAgent ~= nil or r.fallbackModel ~= nil or r.fallbackAuto ~= nil
+	return r.agent ~= nil
+		or r.model ~= nil
+		or r.fallbackAgent ~= nil
+		or r.fallbackModel ~= nil
+		or r.fallbackAuto ~= nil
+		or r.thinking ~= nil
 end
 
 local function validate_route(route: any, label: string): (RoutePatch?, string?)
@@ -137,6 +144,12 @@ local function validate_route(route: any, label: string): (RoutePatch?, string?)
 	if route.fallbackAuto ~= nil then
 		if type(route.fallbackAuto) ~= "boolean" then return nil, label .. ".fallbackAuto 须为布尔值" end
 		out.fallbackAuto = route.fallbackAuto
+	end
+	if route.thinking ~= nil then
+		if type(route.thinking) ~= "string" or not policy.thinking(route.thinking) then
+			return nil, label .. ".thinking 无效：" .. tostring(route.thinking)
+		end
+		out.thinking = route.thinking
 	end
 	return out, nil
 end
@@ -525,6 +538,7 @@ local function apply_layer(out: { [string]: any }, layer: RoutePatch?)
 	if layer.fallbackAgent ~= nil then out.fallbackAgent = layer.fallbackAgent end
 	if layer.fallbackModel ~= nil then out.fallbackModel = layer.fallbackModel end
 	if layer.fallbackAuto ~= nil then out.fallbackAuto = layer.fallbackAuto end
+	if layer.thinking ~= nil then out.thinking = layer.thinking end
 end
 
 -- Applies a profile (or active profile when profile_id is omitted) on top of raw bot.json.

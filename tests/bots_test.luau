@@ -201,6 +201,67 @@ test("OMP ignores unrecognized thinking", function()
 	excludes(command, " --thinking ")
 end)
 
+test("thinking override, route_override relaxation, precedence, and invalid rejection", function()
+	-- bot.json is claude with thinking="high", route_override targets omp -> thinking applies.
+	settings("claude", "claude-model", "high")
+	local route_omp_no_th: bots.ResolvedRoute = {
+		profile_id = "p1",
+		agent = "omp",
+		model = "omp/model",
+		fallback_agent = "omp",
+		fallback_model = nil,
+		manual_backup_model = nil,
+		auto_fallback_enabled = false,
+		auto_chain = {},
+		read_only_intent = false,
+		effective_tools = nil,
+		effective_mcp_policy = "inherit",
+		read_only_enforcement = "none",
+		enforcement_note = "",
+	}
+	local cmd_fb, _, ag_fb, _, th_fb =
+		bots.build_command("test", nil, PROMPT, nil, 42, nil, nil, nil, nil, nil, nil, route_omp_no_th)
+	assert(ag_fb == "omp" and th_fb == "high")
+	contains(cmd_fb, " --thinking 'high'")
+
+	-- route_override.thinking overrides bot.json.thinking.
+	local route_omp_med = table.clone(route_omp_no_th)
+	route_omp_med.thinking = "medium"
+	local cmd_rt, _, _, _, th_rt =
+		bots.build_command("test", nil, PROMPT, nil, 42, nil, nil, nil, nil, nil, nil, route_omp_med)
+	assert(th_rt == "medium")
+	contains(cmd_rt, " --thinking 'medium'")
+
+	-- explicit thinking_override overrides route_override.thinking and bot.json.thinking.
+	local cmd_ov, _, _, _, th_ov =
+		bots.build_command("test", nil, PROMPT, nil, 42, nil, nil, nil, nil, nil, nil, route_omp_med, "xhigh")
+	assert(th_ov == "xhigh")
+	contains(cmd_ov, " --thinking 'xhigh'")
+
+	-- route_override targeting claude must NOT leak into an omp resume.
+	local route_claude = table.clone(route_omp_med)
+	route_claude.agent = "claude"
+	local cmd_res, _, ag_res, _, th_res =
+		bots.build_command("test", SID, nil, nil, 42, "omp", nil, nil, nil, nil, nil, route_claude)
+	assert(ag_res == "omp" and th_res == nil)
+	excludes(cmd_res, " --thinking ")
+
+	-- Non-omp target never emits --thinking even when thinking_override is valid.
+	local cmd_cl, _, ag_cl, _, th_cl =
+		bots.build_command("test", nil, PROMPT, nil, 42, nil, nil, nil, nil, nil, nil, nil, "high")
+	assert(ag_cl == "claude" and th_cl == nil)
+	excludes(cmd_cl, " --thinking ")
+
+	-- Invalid thinking_override fails explicitly.
+	for _, bad in { "", "   ", "unsupported", " high ", 123 :: any } do
+		local ok, err = pcall(bots.build_command, "test", nil, PROMPT, nil, 42, nil, nil, nil, nil, nil, nil, nil, bad)
+		assert(
+			not ok and string.find(tostring(err), "thinking", 1, true) ~= nil,
+			"expected rejection for " .. tostring(bad)
+		)
+	end
+end)
+
 test("list_sessions isolates Tern ids, merges OMP/Pi newest-first and reports total before limit", function()
 	local base = HOME .. "/sessions"
 	local old_omp = "2025-01-01T09-00-00_omp-old.jsonl"
