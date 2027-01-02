@@ -422,6 +422,10 @@ assert(
 	"cold review keeps receipt wording"
 )
 assert(
+	string.find(cold_ro, "末行单独 ``` 闭合", 1, true) ~= nil,
+	"cold review requires closing fence on its own last line"
+)
+assert(
 	string.find(reuse_ro, "【交付回执契约·复用】终态回复末尾须附单个", 1, true) ~= nil,
 	"reused review keeps 须 and 终态回复末尾"
 )
@@ -433,6 +437,7 @@ for _, required_token in
 		"终态回复末尾",
 		"须附单个",
 		"tern-delivery",
+		"末行单独 ``` 闭合",
 		"不含密钥",
 		'"job_id":"rev-1"',
 		'"index":1',

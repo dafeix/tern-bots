@@ -1395,9 +1395,9 @@ function policy.format_dispatch_prompt(base_prompt: string, opts: PromptOptions)
 			.. idx_s
 			.. '"}],"next_owner":"..."}'
 		if reused then
-			out ..= "\n\n【交付回执契约·复用】终态回复末尾须附单个 ```tern-delivery JSON（不含密钥）：" .. ref_note .. open_blockers_note .. "\n" .. json_schema
+			out ..= "\n\n【交付回执契约·复用】终态回复末尾须附单个 ```tern-delivery 代码块（末行单独 ``` 闭合，不含密钥）：" .. ref_note .. open_blockers_note .. "\n" .. json_schema
 		else
-			out ..= "\n\n【交付回执契约】终态回复末尾须附单个 ```tern-delivery JSON（不含密钥/凭据）：" .. ref_note .. open_blockers_note .. "\n- 格式：" .. json_schema
+			out ..= "\n\n【交付回执契约】终态回复末尾须附单个 ```tern-delivery 代码块（末行单独 ``` 闭合，不含密钥/凭据）：" .. ref_note .. open_blockers_note .. "\n- 格式：" .. json_schema
 		end
 	end
 	return out

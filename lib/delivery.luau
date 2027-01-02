@@ -762,7 +762,40 @@ mc_status == "unverified"
 	}
 end
 
+local function is_fence_line_start(text: string, open_start: number): boolean
+	if open_start <= 1 then return true end
+	local prefix = string.sub(text, 1, open_start - 1)
+	local line_prefix = string.match(prefix, "([^\n]*)$") or ""
+	return string.match(line_prefix, "^[ \t]*$") ~= nil
+end
+
+-- Matches only a strictly closed ```tern-delivery block whose closing fence occupies its own line.
+local function match_strict_closed_block(reply_text: string): string?
+	local open_start, open_end = string.find(reply_text, "```tern%-delivery[ \t]*\r?\n")
+	if not open_start or not open_end then return nil end
+	local close_start = string.find(reply_text, "\n```[ \t]*\r?\n", open_end + 1)
+	local close_eof = string.find(reply_text, "\n```[ \t]*$", open_end + 1)
+	if close_eof and (not close_start or close_eof < close_start) then close_start = close_eof end
+	if not close_start then return nil end
+	return string.sub(reply_text, open_end + 1, close_start - 1)
+end
+
+-- Restricted EOF fallback for a single unclosed ```tern-delivery JSON object at the very end of the reply.
+-- Never swallows trailing prose, multiple fences, or non-object/truncated payloads.
+local function extract_unclosed_eof_block(reply_text: string): string?
+	local open_start, open_end = string.find(reply_text, "```tern%-delivery[ \t]*\r?\n")
+	if not open_start or not open_end then return nil end
+	if not is_fence_line_start(reply_text, open_start) then return nil end
+	local tail = string.sub(reply_text, open_end + 1)
+	if string.find(tail, "\n[ \t]*```") then return nil end
+	local trimmed = string.match(tail, "^%s*(.-)%s*$")
+	if not trimmed or trimmed == "" then return nil end
+	if string.sub(trimmed, 1, 1) ~= "{" or string.sub(trimmed, -1) ~= "}" then return nil end
+	return trimmed
+end
+
 -- Strict machine-readable receipt extractor from the current turn's fenced ```tern-delivery JSON block.
+-- Prefers a strictly closed fence; falls back only to a single complete JSON object at EOF.
 -- Never guesses delivery status from natural language prose.
 function delivery.extract_receipt_envelope(
 	reply_text: string?,
@@ -772,10 +805,18 @@ function delivery.extract_receipt_envelope(
 	decode_fn: (string) -> any
 ): (any?, string?)
 	if type(reply_text) ~= "string" or reply_text == "" then return nil, nil end
-	local block = string.match(reply_text, "```tern%-delivery%s*\n(.-)\n```")
+	local block = match_strict_closed_block(reply_text)
+	local from_eof_fallback = false
+	if not block then
+		block = extract_unclosed_eof_block(reply_text)
+		from_eof_fallback = block ~= nil
+	end
 	if not block then return nil, nil end
 	local ok, data = pcall(decode_fn, block)
-	if not ok or type(data) ~= "table" then return nil, "tern-delivery 回执不是有效 JSON 对象" end
+	if not ok or type(data) ~= "table" then
+		if from_eof_fallback then return nil, nil end
+		return nil, "tern-delivery 回执不是有效 JSON 对象"
+	end
 	if data.schema ~= "tern-delivery/v1" then return nil, "tern-delivery schema 版本无效" end
 	if data.job_id ~= job_id or tonumber(data.index) ~= index then
 		return nil, "tern-delivery 回执任务编号与当前任务不匹配"
