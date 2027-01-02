@@ -186,9 +186,96 @@ local function format_open_blockers_note(t: any, current_id: string?): string
 	return table.concat(lines, "\n")
 end
 
+local function append_unique_pane(list: { number }, seen_map: { [number]: boolean }, pane: any)
+	if type(pane) == "number" and pane > 0 and math.floor(pane) == pane and not seen_map[pane] then
+		seen_map[pane] = true
+		table.insert(list, pane)
+	end
+end
+
+-- Resolves linked original task panes for rework_of / verify_of while isolating review_of/verify from implementer panes.
+local function resolve_linked_panes(
+	t: any
+): ({ number }, { [number]: boolean }, { [string]: boolean }, { [number]: string })
+	local preferred: { number } = {}
+	local seen_pref: { [number]: boolean } = {}
+	local excluded: { [number]: boolean } = {}
+	local linked_jobs: { [string]: boolean } = {}
+	local preferred_job_by_pane: { [number]: string } = {}
+	if type(t) ~= "table" then return preferred, excluded, linked_jobs, preferred_job_by_pane end
+
+	local is_review = policy.is_review_isolation(t)
+	if type(t.rework_of) == "table" and type(t.rework_of.job_id) == "string" then
+		local rwk_jid = t.rework_of.job_id
+		local _, src_task = jobs.lookup(rwk_jid, tonumber(t.rework_of.index) or 1)
+		if type(src_task) == "table" then
+			if src_task.bot == t.bot then
+				if type(src_task.pane) == "number" then
+					append_unique_pane(preferred, seen_pref, src_task.pane)
+					if preferred_job_by_pane[src_task.pane] == nil then
+						preferred_job_by_pane[src_task.pane] = rwk_jid
+					end
+				end
+				linked_jobs[rwk_jid] = true
+			elseif type(src_task.pane) == "number" then
+				excluded[src_task.pane] = true
+			end
+			if type(src_task.review_of) == "table" and type(src_task.review_of.job_id) == "string" then
+				local impl_jid = src_task.review_of.job_id
+				local _, impl_task = jobs.lookup(impl_jid, tonumber(src_task.review_of.index) or 1)
+				if type(impl_task) == "table" then
+					if impl_task.bot == t.bot then
+						if type(impl_task.pane) == "number" then
+							append_unique_pane(preferred, seen_pref, impl_task.pane)
+							if preferred_job_by_pane[impl_task.pane] == nil then
+								preferred_job_by_pane[impl_task.pane] = impl_jid
+							end
+						end
+						linked_jobs[impl_jid] = true
+					elseif type(impl_task.pane) == "number" then
+						excluded[impl_task.pane] = true
+					end
+				end
+			end
+		end
+	end
+	if type(t.verify_of) == "table" and type(t.verify_of.job_id) == "string" then
+		local ver_jid = t.verify_of.job_id
+		local _, rev_task = jobs.lookup(ver_jid, tonumber(t.verify_of.index) or 1)
+		if type(rev_task) == "table" then
+			if rev_task.bot == t.bot then
+				if type(rev_task.pane) == "number" then
+					append_unique_pane(preferred, seen_pref, rev_task.pane)
+					if preferred_job_by_pane[rev_task.pane] == nil then
+						preferred_job_by_pane[rev_task.pane] = ver_jid
+					end
+				end
+				linked_jobs[ver_jid] = true
+			elseif type(rev_task.pane) == "number" then
+				excluded[rev_task.pane] = true
+			end
+			-- Always exclude the implementer pane referenced by rev_task.review_of (even if same bot or t.review_of omitted).
+			if type(rev_task.review_of) == "table" and type(rev_task.review_of.job_id) == "string" then
+				local _, impl_task = jobs.lookup(rev_task.review_of.job_id, tonumber(rev_task.review_of.index) or 1)
+				if type(impl_task) == "table" and type(impl_task.pane) == "number" then
+					excluded[impl_task.pane] = true
+				end
+			end
+		end
+	end
+	if type(t.review_of) == "table" and type(t.review_of.job_id) == "string" then
+		local _, impl_task = jobs.lookup(t.review_of.job_id, tonumber(t.review_of.index) or 1)
+		if type(impl_task) == "table" and type(impl_task.pane) == "number" then
+			if is_review or t.task_type == "verify" or t.verify_of ~= nil then excluded[impl_task.pane] = true end
+		end
+	end
+	return preferred, excluded, linked_jobs, preferred_job_by_pane
+end
+
 jobs._sanitize_blocker_summary = sanitize_blocker_summary
 jobs._collect_open_blockers_for_review = collect_open_blockers_for_review
 jobs._format_open_blockers_note = format_open_blockers_note
+jobs._resolve_linked_panes = resolve_linked_panes
 
 local function store(op: string, payload: any, cb: (any, any, string?) -> ())
 	local ok, run_err = pcall(function()
@@ -960,6 +1047,7 @@ function jobs.launch(
 			model = route.model,
 			explicit_model = task.model,
 			reuse_pane = task.pane,
+			reused = false,
 			agent = agent,
 			keep_pane = task.keep_pane == true,
 			read_only = pf.read_only_intent and pf.read_only_enforcement == "tool_restricted",
@@ -1014,6 +1102,10 @@ function jobs.launch(
 				end
 			end
 		end
+		local batch_reserved: { [number]: boolean } = {}
+		for _, task_rec in job.tasks do
+			if type(task_rec.reuse_pane) == "number" then batch_reserved[task_rec.reuse_pane] = true end
+		end
 		for i, t in job.tasks do
 			local tr: any = {
 				id = id,
@@ -1034,6 +1126,8 @@ function jobs.launch(
 				verify_of = t.verify_of,
 				requires_runtime_test = t.requires_runtime_test == true,
 				auto_fallback_enabled = t.auto_fallback_enabled == true,
+				reused = false,
+				reuse_fallback_reason = nil,
 				model_chain = {},
 				host_observed_models = {},
 				host_init_model = nil,
@@ -1063,56 +1157,117 @@ function jobs.launch(
 				then
 					error("配置异常、权限或自动回退路线已变更")
 				end
-				-- Explicit forbid-write direct-reply contract for all read-only intent dispatches.
-				local prompt = request.tasks[i].prompt
-					.. (
-						if t.read_only_intent
-							then "\n\n【只读派单契约】禁止创建、修改、删除任何文件或执行写入操作；直接回复完整结论，无需写文件。"
-							else "\n\n【异步派单】完整交付写入 `"
-								.. t.output_file
-								.. "`，最后回复摘要和文件路径。"
+				local explicit_pane = t.reuse_pane
+				local auto_reuse = false
+				local selected_pane: number? = explicit_pane
+				local fallback_reason: string? = nil
+				local reuse_hints: { any } = {}
+				local preferred_panes, excluded_panes, linked_jobs, preferred_job_by_pane = resolve_linked_panes(t)
+				if explicit_pane == nil and type(ctx.select_reuse) == "function" then
+					local sel = ctx.select_reuse(
+						active,
+						t,
+						lc,
+						preferred_panes,
+						batch_reserved,
+						excluded_panes,
+						linked_jobs,
+						preferred_job_by_pane
 					)
-				if t.task_type == "review" or t.task_type == "verify" then
-					local check_type = if t.task_type == "verify" then "runtime_test" else "static_review"
-					local ref_note = if type(t.review_of) == "table" and t.review_of.job_id
-						then "\n- 关联实现：" .. tostring(t.review_of.job_id) .. " #" .. tostring(
-							t.review_of.index or 1
-						) .. (if t.review_of.version then " · 版本 " .. tostring(t.review_of.version) else "")
-						else ""
-					if t.task_type == "verify" and type(t.verify_of) == "table" and t.verify_of.job_id then
-						ref_note ..= "\n- 关联独立复审：" .. tostring(t.verify_of.job_id) .. " #" .. tostring(
-							t.verify_of.index or 1
-						) .. (if t.verify_of.version then " · 版本 " .. tostring(t.verify_of.version) else "") .. (if t.verify_of.attempt
-							then " · attempt " .. tostring(t.verify_of.attempt)
-							else "")
+					if type(sel) == "table" then
+						reuse_hints = if type(sel.hints) == "table" then sel.hints else {}
+						if sel.eligible and type(sel.pane) == "number" then
+							selected_pane = sel.pane
+							auto_reuse = true
+							batch_reserved[sel.pane] = true
+						elseif type(sel.reason) == "string" and sel.reason ~= "" then
+							fallback_reason = sel.reason
+						end
 					end
-					local open_blockers_note = if t.task_type == "review" then format_open_blockers_note(t, id) else ""
-					local ver_line = if t.version then tostring(t.version) else "<version>"
-					prompt ..= "\n\n【交付回执契约】本轮终态回复末尾须附单个 ```tern-delivery JSON 代码块（不含密钥/凭据）：" .. "\n- job_id: " .. id .. "，index: " .. tostring(
-						i
-					) .. "，version: " .. ver_line .. "，check_type: " .. check_type .. ref_note .. open_blockers_note .. '\n- 格式：{"schema":"tern-delivery/v1","job_id":"' .. id .. '","index":' .. tostring(
-						i
-					) .. ',"version":"' .. ver_line .. '","status":"review_blocked|passed|pending_verification|pending_confirm|unverified|undetermined","check_type":"' .. check_type .. (if t.task_type
-							== "verify"
-						then '","runtime_test_done":true,"runtime_test_result":"passed|failed|inconclusive'
-						else '"') .. ',"blockers":[{"id":"b1","severity":"high|medium|low","status":"open|resolved","summary":"...","file":"..."}],"evidence":[{"label":"...","ref":"' .. id .. "#" .. tostring(
-						i
-					) .. '"}],"next_owner":"..."}'
+				elseif explicit_pane == nil and policy.is_review_isolation(t) then
+					fallback_reason = "独立审查首轮不自动复用（保持干净独立上下文）"
 				end
-				local sid = ctx.start(active, t, prompt, request.anchor, tr, lc)
+				tr.reuse_fallback_reason = fallback_reason
+				t.reuse_fallback_reason = fallback_reason
+
+				local open_blockers_note = if t.task_type == "review" then format_open_blockers_note(t, id) else ""
+				local function make_prompt(is_reused: boolean): string
+					return policy.format_dispatch_prompt(request.tasks[i].prompt, {
+						reused = is_reused,
+						read_only_intent = t.read_only_intent,
+						output_file = t.output_file,
+						job_id = id,
+						index = i,
+						task_type = t.task_type,
+						version = t.version,
+						review_of = t.review_of,
+						verify_of = t.verify_of,
+						open_blockers_note = open_blockers_note,
+					})
+				end
+
+				local did_reuse = false
+				local sid
+				if selected_pane ~= nil then
+					local t_try = table.clone(t)
+					t_try.reuse_pane = selected_pane
+					local ok_reuse, res_sid = pcall(
+						function() return ctx.start(active, t_try, make_prompt(true), request.anchor, tr, lc) end
+					)
+					if ok_reuse then
+						did_reuse = true
+						sid = res_sid
+					elseif auto_reuse and not tr.attempted then
+						batch_reserved[selected_pane] = nil
+						tr.pane = nil
+						fallback_reason = tostring(res_sid)
+						t.reuse_pane = nil
+						sid = ctx.start(active, t, make_prompt(false), request.anchor, tr, lc)
+						did_reuse = false
+					else
+						error(res_sid, 0)
+					end
+				else
+					sid = ctx.start(active, t, make_prompt(false), request.anchor, tr, lc)
+				end
+				tr.reused = did_reuse
+				tr.reuse_fallback_reason = fallback_reason
+				t.reused = did_reuse
+				t.reuse_fallback_reason = fallback_reason
 				t.pane = tr.pane
 				tracks[tr.pane] = tr
-				transition(tr, { state = "working", done = false, sid = sid, started_at = os.time() })
+				local start_patch: any = {
+					state = "working",
+					done = false,
+					sid = sid,
+					started_at = os.time(),
+					reused = did_reuse,
+				}
+				if fallback_reason then start_patch.reuse_fallback_reason = fallback_reason end
+				if did_reuse and selected_pane ~= nil then start_patch.reuse_pane = selected_pane end
+				if #reuse_hints > 0 then
+					t.reusable_pane_hint = reuse_hints[1].pane
+					t.reuse_candidates = tern.json.array(reuse_hints)
+					start_patch.reusable_pane_hint = reuse_hints[1].pane
+					start_patch.reuse_candidates = tern.json.array(reuse_hints)
+				end
+				transition(tr, start_patch)
 			end)
 			if not ok then
 				if tr.attempted then
 					t.pane = tr.pane
 					fail(tr, "lost", "可能已启动，请核对原分块，勿重派：" .. tostring(why))
 				else
-					transition(
-						tr,
-						{ state = "failed", done = true, error = tostring(why), not_started = true, can_retry = true }
-					)
+					local fail_patch: any = {
+						state = "failed",
+						done = true,
+						error = tostring(why),
+						not_started = true,
+						can_retry = true,
+						reused = tr.reused == true,
+					}
+					if tr.reuse_fallback_reason then fail_patch.reuse_fallback_reason = tr.reuse_fallback_reason end
+					transition(tr, fail_patch)
 				end
 			end
 		end

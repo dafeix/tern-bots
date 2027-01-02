@@ -1,0 +1,1073 @@
+--!strict
+-- Tests for P1 hot-session auto-reuse, review isolation, prompt compaction, and observability.
+-- selene: allow(global_usage)
+local fs = require("@lune/fs")
+local process = require("@lune/process")
+local serde = require("@lune/serde")
+local policy = require("../lib/team_policy")
+
+-- ============================================================================
+-- 1. Pure unit tests: policy.is_review_isolation & policy.select_reuse_candidate
+-- ============================================================================
+
+assert(policy.is_review_isolation({ task_type = "review" }) == true, "review task_type is isolated")
+assert(
+	policy.is_review_isolation({ review_of = { job_id = "j1", index = 1 } }) == true,
+	"review_of without verify_of is isolated"
+)
+assert(policy.is_review_isolation({ independent_review = true }) == true, "independent_review flag is isolated")
+assert(policy.is_review_isolation({
+	task_type = "review",
+	rework_of = { job_id = "j0", index = 1 },
+}) == true, "review task_type stays isolated even if rework_of is set")
+assert(policy.is_review_isolation({
+	task_type = "verify",
+	review_of = { job_id = "j1", index = 1 },
+	verify_of = { job_id = "r1", index = 1, attempt = 1 },
+}) == false, "verify task with both review_of and verify_of is NOT treated as first-round review")
+assert(policy.is_review_isolation({
+	task_type = "implement",
+	rework_of = { job_id = "r1", index = 1 },
+}) == false, "rework implement task is NOT isolated")
+assert(policy.is_review_isolation({ task_type = "chat" }) == false, "plain chat is NOT isolated")
+
+local function make_cand(overrides: any?): policy.ReuseCandidate
+	local live: any = {
+		pane = 10,
+		bot = "铁柱",
+		cwd = "/repo",
+		state = "idle",
+		state_ts = 1000,
+		owned = true,
+		parked = true,
+		pinned = false,
+		busy = false,
+		launched_model = "model-a",
+	}
+	local meta: any = {
+		bot = "铁柱",
+		dispatch = true,
+		profile_id = "prof-1",
+		launched_model = "model-a",
+		effective_mcp_policy = "disabled",
+		auto_fallback_enabled = false,
+		auto_chain = {},
+		task_type = "implement",
+		job_id = "job-prev",
+		policy = { agent = "omp", readOnly = false, model = "model-a" },
+	}
+	local cand: policy.ReuseCandidate = {
+		live = live,
+		meta = meta,
+		reserved = false,
+		policy_match = true,
+	}
+	if overrides then
+		if overrides.live then
+			for k, v in overrides.live do
+				live[k] = v
+			end
+		end
+		if overrides.meta then
+			for k, v in overrides.meta do
+				meta[k] = v
+			end
+		end
+		if overrides.reserved ~= nil then cand.reserved = overrides.reserved end
+		if overrides.policy_match ~= nil then cand.policy_match = overrides.policy_match end
+		if overrides.policy_reason ~= nil then cand.policy_reason = overrides.policy_reason end
+	end
+	return cand
+end
+
+local base_req: any = {
+	bot = "铁柱",
+	cwd = "/repo",
+	agent = "omp",
+	readOnly = false,
+	profile_id = "prof-1",
+	expected_model = "model-a",
+	auto_fallback_enabled = false,
+	auto_chain = {},
+	effective_mcp_policy = "disabled",
+}
+
+local rework_task: any = {
+	bot = "铁柱",
+	task_type = "implement",
+	rework_of = { job_id = "rev-1", index = 1, version = "v1" },
+}
+
+-- 1a. Preferred linked pane is selected when eligible.
+local c_old = make_cand({ live = { pane = 10, state_ts = 2000 } })
+local c_linked = make_cand({ live = { pane = 20, state_ts = 1000 } })
+local sel_linked = policy.select_reuse_candidate(rework_task, base_req, { c_old, c_linked }, { 20 }, nil, nil)
+assert(sel_linked.eligible == true, "rework_of is auto-reuse eligible")
+assert(sel_linked.pane == 20, "preferred linked pane wins over newer pool pane")
+assert(sel_linked.source == "linked_task", "source is linked_task")
+assert(sel_linked.reason == nil, "no fallback reason on reuse hit")
+assert(#sel_linked.hints == 2 and sel_linked.hints[1].pane == 10, "hints sorted by newest state_ts")
+
+-- 1b. Linked pane busy -> falls back to matching idle pool pane (same bot+cwd+profile+policy).
+local c_busy = make_cand({ live = { pane = 20, state = "working" } })
+local sel_pool = policy.select_reuse_candidate(rework_task, base_req, { c_old, c_busy }, { 20 }, nil, nil)
+assert(sel_pool.eligible == true and sel_pool.pane == 10 and sel_pool.source == "matching_pool")
+
+-- 1c. Linked pane closed (not in candidates) and no pool -> safe fallback with explicit reason.
+local sel_closed = policy.select_reuse_candidate(rework_task, base_req, {}, { 99 }, nil, nil)
+assert(sel_closed.eligible == true and sel_closed.pane == nil)
+assert(
+	type(sel_closed.reason) == "string" and string.find(sel_closed.reason, "已关闭或失联", 1, true) ~= nil,
+	"closed linked pane reports clear fallback reason"
+)
+
+-- 1d. Busy / reserved / policy changed / model changed / profile changed / readOnly / non-dispatch / pi all reject.
+do
+	local c_w = make_cand({ live = { pane = 20, state = "working" } })
+	local s = policy.select_reuse_candidate(rework_task, base_req, { c_w }, { 20 }, nil, nil)
+	assert(s.pane == nil and string.find(s.reason or "", "working", 1, true) ~= nil, "working pane falls back")
+
+	local c_r = make_cand({ live = { pane = 20 }, reserved = true })
+	s = policy.select_reuse_candidate(rework_task, base_req, { c_r }, { 20 }, nil, nil)
+	assert(s.pane == nil and string.find(s.reason or "", "占用", 1, true) ~= nil, "reserved pane falls back")
+
+	local c_pol = make_cand({ live = { pane = 20 }, policy_match = false })
+	s = policy.select_reuse_candidate(rework_task, base_req, { c_pol }, { 20 }, nil, nil)
+	assert(s.pane == nil and string.find(s.reason or "", "策略", 1, true) ~= nil, "policy change falls back")
+
+	local c_mod = make_cand({ live = { pane = 20, launched_model = "model-b" }, meta = { launched_model = "model-b" } })
+	s = policy.select_reuse_candidate(rework_task, base_req, { c_mod }, { 20 }, nil, nil)
+	assert(s.pane == nil and string.find(s.reason or "", "模型", 1, true) ~= nil, "model change falls back")
+
+	local c_prof = make_cand({ live = { pane = 20 }, meta = { profile_id = "prof-other" } })
+	s = policy.select_reuse_candidate(rework_task, base_req, { c_prof }, { 20 }, nil, nil)
+	assert(s.pane == nil and string.find(s.reason or "", "预设", 1, true) ~= nil, "profile change falls back")
+
+	-- Nil profile_id vs non-nil meta.profile_id must ALSO reject on auto-reuse.
+	local req_no_prof = table.clone(base_req)
+	req_no_prof.profile_id = nil
+	s = policy.select_reuse_candidate(
+		rework_task,
+		req_no_prof,
+		{ make_cand({ live = { pane = 20 } }) },
+		{ 20 },
+		nil,
+		nil
+	)
+	assert(s.pane == nil and string.find(s.reason or "", "预设", 1, true) ~= nil, "nil vs non-nil profile falls back")
+
+	local c_ro =
+		make_cand({ live = { pane = 20 }, meta = { policy = { agent = "omp", readOnly = true, model = "model-a" } } })
+	s = policy.select_reuse_candidate(rework_task, base_req, { c_ro }, { 20 }, nil, nil)
+	assert(s.pane == nil and string.find(s.reason or "", "只读", 1, true) ~= nil, "readOnly change falls back")
+
+	local c_nd = make_cand({ live = { pane = 20 }, meta = { dispatch = false } })
+	s = policy.select_reuse_candidate(rework_task, base_req, { c_nd }, { 20 }, nil, nil)
+	assert(s.pane == nil and string.find(s.reason or "", "dispatch", 1, true) ~= nil, "non-dispatch falls back")
+
+	local req_pi = table.clone(base_req)
+	req_pi.agent = "pi"
+	local c_pi =
+		make_cand({ live = { pane = 20 }, meta = { policy = { agent = "pi", readOnly = false, model = "model-a" } } })
+	s = policy.select_reuse_candidate(rework_task, req_pi, { c_pi }, { 20 }, nil, nil)
+	assert(s.pane == nil and string.find(s.reason or "", "Pi", 1, true) ~= nil, "pi agent falls back")
+
+	local c_mcp = make_cand({ live = { pane = 20 }, meta = { effective_mcp_policy = "allowlist" } })
+	s = policy.select_reuse_candidate(rework_task, base_req, { c_mcp }, { 20 }, nil, nil)
+	assert(s.pane == nil and string.find(s.reason or "", "MCP", 1, true) ~= nil, "mcp policy change falls back")
+
+	local c_chain = make_cand({ live = { pane = 20 }, meta = { auto_chain = { "backup-1" } } })
+	s = policy.select_reuse_candidate(rework_task, base_req, { c_chain }, { 20 }, nil, nil)
+	assert(s.pane == nil and string.find(s.reason or "", "备用链", 1, true) ~= nil, "auto_chain change falls back")
+
+	local c_fb = make_cand({ live = { pane = 20 }, meta = { auto_fallback_enabled = true } })
+	s = policy.select_reuse_candidate(rework_task, base_req, { c_fb }, { 20 }, nil, nil)
+	assert(
+		s.pane == nil and string.find(s.reason or "", "自动回退", 1, true) ~= nil,
+		"auto_fallback_enabled change falls back"
+	)
+
+	local c_batch = make_cand({ live = { pane = 20 } })
+	s = policy.select_reuse_candidate(rework_task, base_req, { c_batch }, { 20 }, { [20] = true }, nil)
+	assert(s.pane == nil and string.find(s.reason or "", "同批", 1, true) ~= nil, "batch reserved pane falls back")
+end
+
+-- 1e. review_of first round NEVER auto-reuses, only returns read-only hints (excluding implementer pane).
+local review_task: any = {
+	bot = "翠花",
+	task_type = "review",
+	review_of = { job_id = "impl-1", index = 1, version = "v1" },
+}
+local rev_req: any = {
+	bot = "翠花",
+	cwd = "/repo",
+	agent = "omp",
+	readOnly = true,
+	profile_id = "prof-1",
+	expected_model = "model-rev",
+	auto_fallback_enabled = false,
+	auto_chain = {},
+	effective_mcp_policy = "disabled",
+}
+local c_rev = make_cand({
+	live = { pane = 30, bot = "翠花", launched_model = "model-rev" },
+	meta = {
+		bot = "翠花",
+		launched_model = "model-rev",
+		policy = { agent = "omp", readOnly = true, model = "model-rev" },
+	},
+})
+local c_impl = make_cand({ live = { pane = 31, bot = "铁柱" }, meta = { bot = "铁柱" } })
+local sel_rev = policy.select_reuse_candidate(review_task, rev_req, { c_rev, c_impl }, { 30 }, nil, { [31] = true })
+assert(sel_rev.eligible == false, "review_of first round is NOT auto-reuse eligible")
+assert(sel_rev.pane == nil, "review_of first round NEVER selects a pane automatically")
+assert(sel_rev.source == "review_isolated", "source marks review_isolated")
+assert(
+	type(sel_rev.reason) == "string" and string.find(sel_rev.reason, "独立审查首轮", 1, true) ~= nil,
+	"review isolation reason is recorded"
+)
+assert(#sel_rev.hints == 1 and sel_rev.hints[1].pane == 30, "read-only hint exposes matching reviewer pane only")
+
+-- 1f. Plain implement/chat without rework_of/verify_of does NOT auto-reuse.
+local plain_task: any = { bot = "铁柱", task_type = "implement" }
+local sel_plain = policy.select_reuse_candidate(plain_task, base_req, { c_old }, nil, nil, nil)
+assert(sel_plain.eligible == false and sel_plain.pane == nil and sel_plain.reason == nil)
+
+-- 1g. Explicit pane skips auto-reuse selection.
+local explicit_task: any = {
+	bot = "铁柱",
+	task_type = "implement",
+	rework_of = { job_id = "rev-1", index = 1, version = "v1" },
+	pane = 10,
+}
+local sel_exp = policy.select_reuse_candidate(explicit_task, base_req, { c_old }, { 10 }, nil, nil)
+assert(sel_exp.eligible == false and sel_exp.pane == nil)
+
+-- 1h. M2: Phase 2 pool filtering by lineage / task_type, and Phase 1 job_id mismatch guard.
+do
+	-- Verify task MUST NOT fall back to implement, review, chat, or unknown task_type panes.
+	local ver_task: any = {
+		bot = "验证员",
+		task_type = "verify",
+		review_of = { job_id = "impl-v1", index = 1, version = "v1" },
+		verify_of = { job_id = "rev-v1", index = 1, version = "v1", attempt = 1 },
+	}
+	local ver_req: any = {
+		bot = "验证员",
+		cwd = "/repo",
+		agent = "omp",
+		readOnly = true,
+		profile_id = "prof-1",
+		expected_model = "model-a",
+		auto_fallback_enabled = false,
+		auto_chain = {},
+		effective_mcp_policy = "disabled",
+	}
+	local c_impl_same_bot = make_cand({
+		live = { pane = 50, bot = "验证员" },
+		meta = {
+			bot = "验证员",
+			job_id = "unrelated-impl",
+			task_type = "implement",
+			policy = { agent = "omp", readOnly = true, model = "model-a" },
+		},
+	})
+	local s_ver_impl = policy.select_reuse_candidate(
+		ver_task,
+		ver_req,
+		{ c_impl_same_bot },
+		nil,
+		nil,
+		nil,
+		{ ["rev-v1"] = true },
+		nil
+	)
+	assert(s_ver_impl.pane == nil, "verify must never fall back to implement pane")
+	assert(
+		type(s_ver_impl.reason) == "string" and string.find(s_ver_impl.reason, "实现任务分块", 1, true) ~= nil,
+		"verify fallback reason explains implement rejection"
+	)
+
+	-- Rework task MUST NOT fall back to unrelated review/chat/unknown task_type panes.
+	local c_rev_pool = make_cand({
+		live = { pane = 51 },
+		meta = { job_id = "unrelated-rev", task_type = "review" },
+	})
+	local s_rwk_rev = policy.select_reuse_candidate(
+		rework_task,
+		base_req,
+		{ c_rev_pool },
+		nil,
+		nil,
+		nil,
+		{ ["impl-v1"] = true },
+		nil
+	)
+	assert(s_rwk_rev.pane == nil, "rework must never fall back to review pane")
+	assert(
+		type(s_rwk_rev.reason) == "string" and string.find(s_rwk_rev.reason, "同类型分块", 1, true) ~= nil,
+		"rework fallback reason explains task_type rejection"
+	)
+
+	local c_untyped_pool = make_cand({
+		live = { pane = 52 },
+		meta = { job_id = "unrelated-legacy" },
+	})
+	c_untyped_pool.meta.task_type = nil
+	local s_rwk_untyped = policy.select_reuse_candidate(
+		rework_task,
+		base_req,
+		{ c_untyped_pool },
+		nil,
+		nil,
+		nil,
+		{ ["impl-v1"] = true },
+		nil
+	)
+	assert(s_rwk_untyped.pane == nil, "rework must not fall back to unrelated untyped pane")
+	assert(type(s_rwk_untyped.reason) == "string", "rework untyped fallback records reason")
+
+	-- Phase 2 prefers lineage job_id over newer non-lineage same-task_type pane.
+	local c_lineage = make_cand({
+		live = { pane = 60, state_ts = 1000 },
+		meta = { job_id = "impl-v1", task_type = "implement" },
+	})
+	local c_other_impl = make_cand({
+		live = { pane = 61, state_ts = 9999 },
+		meta = { job_id = "other-impl", task_type = "implement" },
+	})
+	local s_pref_lin = policy.select_reuse_candidate(
+		rework_task,
+		base_req,
+		{ c_lineage, c_other_impl },
+		nil,
+		nil,
+		nil,
+		{ ["impl-v1"] = true },
+		nil
+	)
+	assert(s_pref_lin.pane == 60, "Phase 2 prefers linked lineage job over newer unrelated implement pane")
+
+	-- Phase 1 rejects preferred pane when meta.job_id is present and mismatches expected job_id (recycled pane ID),
+	-- and Phase 2 MUST NOT re-pick that same rejected pane even if task_type matches!
+	local c_recycled = make_cand({
+		live = { pane = 20 },
+		meta = { job_id = "recycled-other-job", task_type = "implement" },
+	})
+	local s_mismatch = policy.select_reuse_candidate(
+		rework_task,
+		base_req,
+		{ c_recycled },
+		{ 20 },
+		nil,
+		nil,
+		{ ["impl-v1"] = true },
+		{ [20] = "impl-v1" }
+	)
+	assert(s_mismatch.pane == nil, "Phase 1 must reject recycled pane with mismatched meta.job_id")
+	assert(
+		type(s_mismatch.reason) == "string" and string.find(s_mismatch.reason, "不符", 1, true) ~= nil,
+		"Phase 1 mismatch reason recorded"
+	)
+end
+
+-- ============================================================================
+-- 2. Pure unit tests: policy.format_dispatch_prompt (cold vs reused)
+-- ============================================================================
+
+local body = "实现缓存命中优化，仅改 lib/cache.luau，版本 v2.1。"
+local cold_impl = policy.format_dispatch_prompt(body, {
+	reused = false,
+	read_only_intent = false,
+	output_file = "/tmp/job-1-1-铁柱.md",
+})
+local reuse_impl = policy.format_dispatch_prompt(body, {
+	reused = true,
+	read_only_intent = false,
+	output_file = "/tmp/job-1-1-铁柱.md",
+})
+assert(#reuse_impl < #cold_impl, "reused async writable prompt must be strictly shorter than cold start")
+assert(string.find(reuse_impl, body, 1, true) ~= nil, "task body & version/scope preserved")
+assert(string.find(reuse_impl, "/tmp/job-1-1-铁柱.md", 1, true) ~= nil, "output_file preserved")
+assert(string.find(reuse_impl, "异步派单", 1, true) ~= nil, "async marker preserved")
+assert(string.find(reuse_impl, "摘要", 1, true) ~= nil, "completion marker preserved")
+
+local cold_ro = policy.format_dispatch_prompt("审查版本 v2.1。", {
+	reused = false,
+	read_only_intent = true,
+	job_id = "rev-1",
+	index = 1,
+	task_type = "review",
+	version = "v2.1",
+	review_of = { job_id = "impl-1", index = 1, version = "v2.1" },
+	open_blockers_note = "\n- 既有开放阻塞：\n  - b1（high）：空值检查缺失",
+})
+local reuse_ro = policy.format_dispatch_prompt("审查版本 v2.1。", {
+	reused = true,
+	read_only_intent = true,
+	job_id = "rev-1",
+	index = 1,
+	task_type = "review",
+	version = "v2.1",
+	review_of = { job_id = "impl-1", index = 1, version = "v2.1" },
+	open_blockers_note = "\n- 既有开放阻塞：\n  - b1（high）：空值检查缺失",
+})
+local EXACT_RO_CONTRACT =
+	"【只读派单契约】禁止创建、修改、删除任何文件或执行写入操作；直接回复完整结论，无需写文件。"
+assert(#reuse_ro < #cold_ro, "reused review prompt compacts non-safety boilerplate")
+assert(string.find(cold_ro, EXACT_RO_CONTRACT, 1, true) ~= nil, "cold review keeps exact readonly contract")
+assert(string.find(reuse_ro, EXACT_RO_CONTRACT, 1, true) ~= nil, "reused review keeps exact readonly contract")
+assert(
+	string.find(cold_ro, "【交付回执契约】终态回复末尾须附单个", 1, true) ~= nil,
+	"cold review keeps receipt wording"
+)
+assert(
+	string.find(reuse_ro, "【交付回执契约·复用】终态回复末尾须附单个", 1, true) ~= nil,
+	"reused review keeps 须 and 终态回复末尾"
+)
+assert(string.find(cold_ro, "\n- job_id:", 1, true) == nil, "cold review drops redundant job_id bullet")
+for _, required_token in
+	{
+		"审查版本 v2.1。",
+		EXACT_RO_CONTRACT,
+		"终态回复末尾",
+		"须附单个",
+		"tern-delivery",
+		"不含密钥",
+		'"job_id":"rev-1"',
+		'"index":1',
+		'"version":"v2.1"',
+		"impl-1 #1",
+		"b1（high）：空值检查缺失",
+	}
+do
+	assert(
+		string.find(reuse_ro, required_token, 1, true) ~= nil,
+		"reused review prompt must retain safety token: " .. required_token
+	)
+end
+
+local cold_ver = policy.format_dispatch_prompt("实测验证版本 v2.1。", {
+	reused = false,
+	read_only_intent = true,
+	job_id = "ver-1",
+	index = 1,
+	task_type = "verify",
+	version = "v2.1",
+	review_of = { job_id = "impl-1", index = 1, version = "v2.1" },
+	verify_of = { job_id = "rev-1", index = 1, version = "v2.1", attempt = 2 },
+})
+local reuse_ver = policy.format_dispatch_prompt("实测验证版本 v2.1。", {
+	reused = true,
+	read_only_intent = true,
+	job_id = "ver-1",
+	index = 1,
+	task_type = "verify",
+	version = "v2.1",
+	review_of = { job_id = "impl-1", index = 1, version = "v2.1" },
+	verify_of = { job_id = "rev-1", index = 1, version = "v2.1", attempt = 2 },
+})
+assert(#reuse_ver < #cold_ver, "reused verify prompt must be strictly shorter than cold start")
+assert(string.find(reuse_ver, EXACT_RO_CONTRACT, 1, true) ~= nil, "reused verify keeps exact readonly contract")
+assert(string.find(reuse_ver, "终态回复末尾须附单个", 1, true) ~= nil, "reused verify keeps receipt wording")
+assert(string.find(reuse_ver, "runtime_test_result", 1, true) ~= nil, "verify schema retained")
+assert(string.find(reuse_ver, "attempt 2", 1, true) ~= nil, "verify attempt ref retained")
+
+local cold_sync =
+	policy.format_dispatch_prompt("问个问题", { reused = false, read_only_intent = true, sync = true })
+local reuse_sync =
+	policy.format_dispatch_prompt("问个问题", { reused = true, read_only_intent = true, sync = true })
+assert(reuse_sync == cold_sync, "sync read-only contract must be identical for reused and cold")
+assert(string.find(reuse_sync, EXACT_RO_CONTRACT, 1, true) ~= nil, "sync reused keeps exact readonly contract")
+
+-- ============================================================================
+-- 3. End-to-end integration: team-jobs.luau + real job_store.py persistence
+-- ============================================================================
+
+local tmp_root = "/tmp/tern-bots-reuse-test-" .. tostring(os.time()) .. "-" .. tostring(math.random(100000, 999999))
+local bots_dir = tmp_root .. "/bots"
+local jobs_dir = bots_dir .. "/.jobs"
+local repo_dir = tmp_root .. "/repo"
+fs.writeDir(tmp_root)
+fs.writeDir(bots_dir)
+fs.writeDir(jobs_dir)
+fs.writeDir(repo_dir)
+fs.writeDir(bots_dir .. "/铁柱")
+fs.writeDir(bots_dir .. "/翠花")
+fs.writeDir(bots_dir .. "/验证员")
+
+fs.writeFile(
+	bots_dir .. "/铁柱/bot.json",
+	serde.encode("json", { agent = "omp", model = "gw/impl-model", readOnly = false, mcps = {} })
+)
+fs.writeFile(
+	bots_dir .. "/翠花/bot.json",
+	serde.encode("json", { agent = "omp", model = "gw/rev-model", readOnly = true, mcps = {} })
+)
+fs.writeFile(
+	bots_dir .. "/验证员/bot.json",
+	serde.encode("json", { agent = "omp", model = "gw/ver-model", readOnly = true, mcps = {} })
+)
+
+local ok_e2e, err_e2e = pcall(function()
+	local fake_cx = {
+		window_key = function() return "win-1" end,
+		toast = function() end,
+		agents = {
+			list = function() return {} end,
+			transcript = function() return {} end,
+		},
+	}
+
+	local mock_tern: any = {
+		plugin = { dir = process.cwd },
+		getenv = function(name: string)
+			if name == "HOME" then return tmp_root end
+			return nil
+		end,
+		json = {
+			encode = function(v) return serde.encode("json", v) end,
+			decode = function(s) return serde.decode("json", s) end,
+			array = function(t) return t or {} end,
+		},
+		fs = {
+			read = function(p) return fs.readFile(p) end,
+			list = function(p) return fs.readDir(p) end,
+			exists = function(p) return fs.isFile(p) or fs.isDir(p) end,
+		},
+		process = {
+			run = function(cmd, opts)
+				local args = {}
+				for i = 2, #cmd do
+					table.insert(args, cmd[i])
+				end
+				local res = process.exec(cmd[1], args, {
+					env = { HOME = tmp_root },
+					stdio = if opts and opts.stdin then { stdin = opts.stdin } else nil,
+				})
+				return {
+					next = function(_self, cb)
+						cb({ status = res.code, stdout = res.stdout, stderr = res.stderr }, nil, fake_cx)
+					end,
+				}
+			end,
+		},
+		timer = function()
+			return { cancel = function() end }
+		end,
+		now = function() return os.time() * 1000 end,
+		kv = { get = function() return nil end, set = function() return true end },
+	}
+	-- selene: allow(incorrect_standard_library_use)
+	tern = mock_tern
+
+	local jobs = require("../blocks/team-jobs")
+
+	local live_cands: { policy.ReuseCandidate } = {}
+	local pane_seq = 100
+	local start_calls: { { pane: number, reused: boolean, prompt: string, bot: string } } = {}
+	local fail_next_reuse_before_attempt: string? = nil
+
+	jobs.init({
+		session = function() return 1 end,
+		sync = function() end,
+		anchor = function() return true end,
+		matches = function() return true end,
+		saved = function() end,
+		select_reuse = function(
+			_cx,
+			t,
+			lc,
+			preferred_panes,
+			batch_reserved,
+			excluded_panes,
+			linked_jobs,
+			preferred_job_by_pane
+		)
+			return policy.select_reuse_candidate(t, {
+				bot = t.bot,
+				cwd = t.cwd,
+				agent = lc.route.agent,
+				readOnly = lc.config.readOnly == true,
+				require_hard_readonly = t.require_hard_readonly == true,
+				profile_id = lc.profile_id,
+				expected_model = lc.route.model,
+				model = t.explicit_model,
+				auto_fallback_enabled = lc.route.auto_fallback_enabled,
+				auto_chain = lc.route.auto_chain,
+				effective_mcp_policy = lc.route.effective_mcp_policy,
+			}, live_cands, preferred_panes, batch_reserved, excluded_panes, linked_jobs, preferred_job_by_pane)
+		end,
+		start = function(_cx, t, prompt, _anchor, tr, _lc)
+			if t.reuse_pane ~= nil then
+				if fail_next_reuse_before_attempt then
+					local msg = fail_next_reuse_before_attempt
+					fail_next_reuse_before_attempt = nil
+					error(msg, 0)
+				end
+				tr.attempted = true
+				tr.pane = t.reuse_pane
+				table.insert(start_calls, { pane = t.reuse_pane, reused = true, prompt = prompt, bot = t.bot })
+				return "sid-reuse-" .. tostring(t.reuse_pane)
+			end
+			pane_seq += 1
+			tr.attempted = true
+			tr.pane = pane_seq
+			table.insert(start_calls, { pane = pane_seq, reused = false, prompt = prompt, bot = t.bot })
+			return "sid-new-" .. tostring(pane_seq)
+		end,
+	})
+
+	local function launch_sync(req: any): any
+		local got = nil
+		jobs.launch(fake_cx, req, "本机用户", "tok-" .. req.job_id, function() return true end, function(res)
+			got = res
+			return true
+		end)
+		return got
+	end
+
+	local function status_of(jid: string): any
+		local res = process.exec("python3", { "-I", process.cwd .. "/lib/job_store.py", "status", jid }, {
+			env = { HOME = tmp_root },
+		})
+		assert(res.code == 0, "status failed: " .. res.stderr)
+		return serde.decode("json", res.stdout)
+	end
+
+	local function seed_job(jid: string, data: any)
+		fs.writeFile(jobs_dir .. "/" .. jid .. ".json", serde.encode("json", data))
+	end
+
+	-- Seed impl v1 (pane 201) -> blocked review v1 (pane 301)
+	seed_job("impl-v1", {
+		job_id = "impl-v1",
+		token = "tok-impl-v1",
+		window = "win-1",
+		session = 1,
+		created_at = 1000,
+		updated_at = 1000,
+		done = true,
+		tasks = {
+			{
+				bot = "铁柱",
+				agent = "omp",
+				cwd = repo_dir,
+				model = "gw/impl-model",
+				actual_model = "gw/impl-model",
+				model_chain = { "gw/impl-model" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				task_type = "implement",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				pane = 201,
+				updated_at = 1000,
+			},
+		},
+	})
+	seed_job("rev-v1", {
+		job_id = "rev-v1",
+		token = "tok-rev-v1",
+		window = "win-1",
+		session = 1,
+		created_at = 1010,
+		updated_at = 1010,
+		done = true,
+		tasks = {
+			{
+				bot = "翠花",
+				agent = "omp",
+				cwd = repo_dir,
+				model = "gw/rev-model",
+				actual_model = "gw/rev-model",
+				model_chain = { "gw/rev-model" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				task_type = "review",
+				version = "v1",
+				read_only_intent = true,
+				read_only_enforcement = "tool_restricted",
+				review_of = { job_id = "impl-v1", index = 1, version = "v1" },
+				state = "succeeded",
+				done = true,
+				pane = 301,
+				delivery_rev = 1,
+				delivery_status = "review_blocked",
+				delivery = {
+					status = "review_blocked",
+					check_type = "static_review",
+					version = "v1",
+					source = { kind = "bot", name = "翠花", role = "review", job_id = "rev-v1", index = 1 },
+					blockers = { { id = "b1", severity = "high", status = "open", summary = "边界条件缺失" } },
+					evidence = {},
+					requires_runtime_test = true,
+					runtime_test_done = false,
+					recorded_at = 1010,
+					revision = 1,
+				},
+				updated_at = 1010,
+			},
+		},
+	})
+
+	-- Put impl pane 201 (idle) and reviewer pane 301 (idle) into live_cands.
+	live_cands = {
+		{
+			live = {
+				pane = 201,
+				bot = "铁柱",
+				cwd = repo_dir,
+				state = "idle",
+				state_ts = 1020,
+				owned = true,
+				parked = true,
+				pinned = false,
+				busy = false,
+				launched_model = "gw/impl-model",
+			},
+			meta = {
+				bot = "铁柱",
+				dispatch = true,
+				profile_id = "__none__",
+				launched_model = "gw/impl-model",
+				effective_mcp_policy = "inherit",
+				auto_fallback_enabled = false,
+				auto_chain = {},
+				task_type = "implement",
+				job_id = "impl-v1",
+				policy = { agent = "omp", readOnly = false, mcps = {}, model = "gw/impl-model" },
+			},
+			reserved = false,
+			policy_match = true,
+		},
+		{
+			live = {
+				pane = 301,
+				bot = "翠花",
+				cwd = repo_dir,
+				state = "idle",
+				state_ts = 1025,
+				owned = true,
+				parked = true,
+				pinned = false,
+				busy = false,
+				launched_model = "gw/rev-model",
+			},
+			meta = {
+				bot = "翠花",
+				dispatch = true,
+				profile_id = "__none__",
+				launched_model = "gw/rev-model",
+				effective_mcp_policy = "disabled",
+				auto_fallback_enabled = false,
+				auto_chain = {},
+				task_type = "review",
+				job_id = "rev-v1",
+				policy = { agent = "omp", readOnly = true, mcps = {}, model = "gw/rev-model" },
+			},
+			reserved = false,
+			policy_match = true,
+		},
+	}
+
+	-- 3a. rework_of hits safe auto-reuse on impl pane 201, compacts prompt, persists reused=true.
+	local rwk1 = launch_sync({
+		job_id = "rwk-hit",
+		tasks = {
+			{
+				bot = "铁柱",
+				cwd = repo_dir,
+				prompt = "返修 b1（版本 v2）",
+				task_type = "implement",
+				version = "v2",
+				rework_of = { job_id = "rev-v1", index = 1, version = "v1" },
+			},
+		},
+	})
+	assert(
+		rwk1 and rwk1.results and rwk1.results[1].reused == true,
+		"rework_of should auto-reuse pane 201: "
+			.. serde.encode("json", if rwk1 and rwk1.results then rwk1.results[1] else rwk1)
+	)
+	assert(rwk1.results[1].pane == 201, "rework_of should bind linked impl pane 201")
+	assert(rwk1.results[1].reuse_fallback_reason == nil, "no fallback reason when reused")
+	local st_rwk1 = status_of("rwk-hit")
+	assert(st_rwk1.tasks[1].reused == true and st_rwk1.tasks[1].reuse_pane == 201, "status exports reused=true")
+	assert(
+		string.find(start_calls[#start_calls].prompt, "【异步派单·复用】", 1, true) ~= nil,
+		"reused rework uses compact prompt"
+	)
+
+	-- 3b. rework_of falls back cleanly when linked pane is busy.
+	live_cands[1].live.state = "working"
+	local rwk_busy = launch_sync({
+		job_id = "rwk-busy",
+		tasks = {
+			{
+				bot = "铁柱",
+				cwd = repo_dir,
+				prompt = "返修 b1（版本 v2）",
+				task_type = "implement",
+				version = "v2",
+				rework_of = { job_id = "rev-v1", index = 1, version = "v1" },
+			},
+		},
+	})
+	assert(rwk_busy.results[1].reused == false, "busy pane must fall back to fresh pane")
+	assert(rwk_busy.results[1].pane ~= 201, "fallback must allocate new pane")
+	assert(
+		type(rwk_busy.results[1].reuse_fallback_reason) == "string"
+			and string.find(rwk_busy.results[1].reuse_fallback_reason, "working", 1, true) ~= nil,
+		"fallback reason records working state"
+	)
+	local st_busy = status_of("rwk-busy")
+	assert(st_busy.tasks[1].reused == false, "status records reused=false on fallback")
+	assert(type(st_busy.tasks[1].reuse_fallback_reason) == "string", "status records reuse_fallback_reason on fallback")
+	assert(
+		string.find(start_calls[#start_calls].prompt, "【异步派单】", 1, true) ~= nil,
+		"fallback uses cold-start prompt"
+	)
+
+	-- 3c. Race-condition fallback: auto-reuse throws BEFORE tr.attempted -> safely opens fresh pane with cold prompt!
+	live_cands[1].live.state = "idle"
+	fail_next_reuse_before_attempt = "分块刚刚被关闭"
+	local rwk_race = launch_sync({
+		job_id = "rwk-race",
+		tasks = {
+			{
+				bot = "铁柱",
+				cwd = repo_dir,
+				prompt = "返修竞态（版本 v2）",
+				task_type = "implement",
+				version = "v2",
+				rework_of = { job_id = "rev-v1", index = 1, version = "v1" },
+			},
+		},
+	})
+	assert(rwk_race.results[1].reused == false, "race fallback sets reused=false")
+	assert(rwk_race.results[1].pane ~= 201, "race fallback opens fresh pane")
+	assert(
+		string.find(rwk_race.results[1].reuse_fallback_reason or "", "分块刚刚被关闭", 1, true) ~= nil,
+		"race fallback preserves error reason"
+	)
+
+	-- 3d. review_of first round MUST NOT auto-reuse even when reviewer pane 301 is idle!
+	local rev_iso = launch_sync({
+		job_id = "rev-iso",
+		tasks = {
+			{
+				bot = "翠花",
+				cwd = repo_dir,
+				prompt = "首轮独立审查 v1",
+				task_type = "review",
+				version = "v1",
+				review_of = { job_id = "impl-v1", index = 1, version = "v1" },
+			},
+		},
+	})
+	assert(rev_iso.results[1].reused == false, "review_of first round must NOT auto-reuse")
+	assert(rev_iso.results[1].pane ~= 301 and rev_iso.results[1].pane ~= 201, "review gets fresh pane")
+	assert(
+		string.find(rev_iso.results[1].reuse_fallback_reason or "", "独立审查首轮", 1, true) ~= nil,
+		"review records isolation reason"
+	)
+	assert(rev_iso.results[1].reusable_pane_hint == 301, "review exposes read-only reusable_pane_hint")
+	local st_rev = status_of("rev-iso")
+	assert(st_rev.tasks[1].reused == false, "status records review reused=false")
+	assert(st_rev.tasks[1].reusable_pane_hint == 301, "status exposes reusable_pane_hint")
+	assert(
+		type(st_rev.tasks[1].reuse_candidates) == "table" and st_rev.tasks[1].reuse_candidates[1].pane == 301,
+		"status exposes sanitized reuse_candidates"
+	)
+
+	-- 3e. verify_of auto-reuses verifier pane (never implementer pane 201).
+	-- Write rev-pass as raw JSON so empty blockers stays a JSON array (Lune encodes {} as object).
+	fs.writeFile(
+		jobs_dir .. "/rev-pass.json",
+		string.gsub(
+			serde.encode("json", {
+				job_id = "rev-pass",
+				token = "tok-rev-pass",
+				window = "win-1",
+				session = 1,
+				created_at = 1050,
+				updated_at = 1050,
+				done = true,
+				tasks = {
+					{
+						bot = "翠花",
+						agent = "omp",
+						cwd = repo_dir,
+						model = "gw/rev-model",
+						actual_model = "gw/rev-model",
+						model_chain = { "gw/rev-model" },
+						model_evidence_source = "runner_chain",
+						model_evidence_complete = true,
+						task_type = "review",
+						version = "v1",
+						read_only_intent = true,
+						read_only_enforcement = "tool_restricted",
+						review_of = { job_id = "impl-v1", index = 1, version = "v1" },
+						state = "succeeded",
+						done = true,
+						pane = 301,
+						delivery_rev = 1,
+						delivery_status = "pending_verification",
+						delivery = {
+							status = "pending_verification",
+							check_type = "static_review",
+							version = "v1",
+							source = { kind = "bot", name = "翠花", role = "review", job_id = "rev-pass", index = 1 },
+							blockers = {},
+							evidence = { { label = "ok", ref = "rev-pass#1" } },
+							requires_runtime_test = true,
+							runtime_test_done = false,
+							recorded_at = 1050,
+							revision = 1,
+						},
+						updated_at = 1050,
+					},
+				},
+			}),
+			'"blockers":{}',
+			'"blockers":[]'
+		)
+	)
+	table.insert(live_cands, {
+		live = {
+			pane = 401,
+			bot = "验证员",
+			cwd = repo_dir,
+			state = "idle",
+			state_ts = 1060,
+			owned = true,
+			parked = true,
+			pinned = false,
+			busy = false,
+			launched_model = "gw/ver-model",
+		},
+		meta = {
+			bot = "验证员",
+			dispatch = true,
+			profile_id = "__none__",
+			launched_model = "gw/ver-model",
+			effective_mcp_policy = "disabled",
+			auto_fallback_enabled = false,
+			auto_chain = {},
+			task_type = "verify",
+			job_id = "ver-prev",
+			policy = { agent = "omp", readOnly = true, mcps = {}, model = "gw/ver-model" },
+		},
+		reserved = false,
+		policy_match = true,
+	})
+	local ver_res = launch_sync({
+		job_id = "ver-hit",
+		tasks = {
+			{
+				bot = "验证员",
+				cwd = repo_dir,
+				prompt = "运行实测验收 v1",
+				task_type = "verify",
+				version = "v1",
+				review_of = { job_id = "impl-v1", index = 1, version = "v1" },
+				verify_of = { job_id = "rev-pass", index = 1, version = "v1", attempt = 1 },
+			},
+		},
+	})
+	assert(
+		ver_res and ver_res.results and ver_res.results[1].reused == true,
+		"verify_of should auto-reuse matching idle verifier pane: " .. serde.encode("json", ver_res)
+	)
+	assert(ver_res.results[1].pane == 401, "verify_of picks verifier pane 401, never impl 201 or rev 301")
+	assert(
+		string.find(start_calls[#start_calls].prompt, EXACT_RO_CONTRACT, 1, true) ~= nil
+			and string.find(
+					start_calls[#start_calls].prompt,
+					"【交付回执契约·复用】终态回复末尾须附单个",
+					1,
+					true
+				)
+				~= nil,
+		"reused verify keeps exact readonly contract and compacted receipt boilerplate"
+	)
+
+	-- 3g. M2: resolve_linked_panes excludes implementer pane via verify_of -> rev_task.review_of even with same bot and omitted review_of.
+	local pref_v, excl_v, lin_v, pref_jid_v = jobs._resolve_linked_panes({
+		bot = "铁柱",
+		task_type = "verify",
+		verify_of = { job_id = "rev-pass", index = 1, version = "v1", attempt = 1 },
+	})
+	assert(excl_v[201] == true, "verify_of must exclude impl pane 201 via rev_task.review_of even for same bot")
+	assert(excl_v[301] == true, "verify_of must exclude different-bot reviewer pane 301")
+	assert(#pref_v == 0 and next(lin_v) == nil and next(pref_jid_v) == nil, "no preferred pane for unrelated bot")
+
+	local pref_r, excl_r, lin_r, pref_jid_r = jobs._resolve_linked_panes({
+		bot = "铁柱",
+		task_type = "implement",
+		rework_of = { job_id = "rev-v1", index = 1, version = "v1" },
+	})
+	assert(pref_r[1] == 201 and pref_jid_r[201] == "impl-v1", "rework_of binds expected job_id for pane 201")
+	assert(lin_r["impl-v1"] == true and excl_r[301] == true, "rework_of populates linked_jobs and excludes reviewer")
+
+	-- 3f. job_store rejects invalid reused type and scrubs secret in reuse_fallback_reason.
+	local bad_create = process.exec("python3", { "-I", process.cwd .. "/lib/job_store.py", "create" }, {
+		env = { HOME = tmp_root },
+		stdio = {
+			stdin = serde.encode("json", {
+				job_id = "bad-reused",
+				token = "secret-tok-12345",
+				window = "win-1",
+				created_at = 2000,
+				tasks = {
+					{
+						bot = "铁柱",
+						agent = "omp",
+						cwd = repo_dir,
+						state = "queued",
+						done = false,
+						reused = "yes",
+					},
+				},
+			}),
+		},
+	})
+	assert(bad_create.code ~= 0, "job_store must reject non-boolean reused")
+
+	local scrub_create = process.exec("python3", { "-I", process.cwd .. "/lib/job_store.py", "create" }, {
+		env = { HOME = tmp_root },
+		stdio = {
+			stdin = serde.encode("json", {
+				job_id = "scrub-reason",
+				token = "super-secret-xyz",
+				window = "win-1",
+				created_at = 2000,
+				tasks = {
+					{
+						bot = "铁柱",
+						agent = "omp",
+						cwd = repo_dir,
+						state = "queued",
+						done = false,
+						reused = false,
+						reuse_fallback_reason = "failed with token super-secret-xyz",
+					},
+				},
+			}),
+		},
+	})
+	assert(scrub_create.code == 0, "scrub create should succeed: " .. scrub_create.stderr)
+	local st_scrub = status_of("scrub-reason")
+	assert(
+		st_scrub.tasks[1].reused == false
+			and string.find(st_scrub.tasks[1].reuse_fallback_reason or "", "super-secret-xyz", 1, true) == nil,
+		"token must be scrubbed from reuse_fallback_reason"
+	)
+end)
+
+fs.removeDir(tmp_root)
+if not ok_e2e then error(err_e2e) end
+
+print("dispatch_reuse_test passed")

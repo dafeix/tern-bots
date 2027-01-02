@@ -955,6 +955,454 @@ function policy.can_reuse_pane(live: any, meta: any, req: any): (boolean, string
 	return true, nil
 end
 
+export type ReuseCandidate = {
+	live: any,
+	meta: any,
+	reserved: boolean?,
+	policy_match: boolean?,
+	policy_reason: string?,
+}
+
+export type ReuseHint = {
+	pane: number,
+	bot: string?,
+	cwd: string?,
+	state: string?,
+	state_ts: number?,
+	profile_id: string?,
+	model: string?,
+	task_type: string?,
+	job_id: string?,
+}
+
+export type ReuseSelection = {
+	eligible: boolean,
+	pane: number?,
+	candidate: ReuseCandidate?,
+	source: string?, -- "linked_task" | "matching_pool" | "review_isolated" | nil
+	reason: string?,
+	hints: { ReuseHint },
+}
+
+export type PromptOptions = {
+	reused: boolean?,
+	read_only_intent: boolean?,
+	output_file: string?,
+	job_id: string?,
+	index: number?,
+	task_type: string?,
+	version: string?,
+	review_of: any?,
+	verify_of: any?,
+	open_blockers_note: string?,
+	sync: boolean?,
+}
+
+function policy.is_review_isolation(task: any): boolean
+	if type(task) ~= "table" then return false end
+	if task.task_type == "review" then return true end
+	if task.task_type == "verify" or task.verify_of ~= nil then return false end
+	return task.review_of ~= nil or task.independent_review == true
+end
+
+local function check_candidate_reusable(c: ReuseCandidate, req: any): (boolean, string?)
+	local cand_req = table.clone(req)
+	cand_req.reserved = req.reserved == true or c.reserved == true
+	local ok, why = policy.can_reuse_pane(c.live, c.meta, cand_req)
+	if not ok then return false, why end
+	-- Auto-reuse strictly requires matching profile_id in both directions (including nil vs non-nil).
+	local req_pid = if type(req.profile_id) == "string" and req.profile_id ~= "" then req.profile_id else nil
+	local meta_pid = if type(c.meta.profile_id) == "string" and c.meta.profile_id ~= "" then c.meta.profile_id else nil
+	if req_pid ~= meta_pid then
+		return false,
+			"目标分块沿用旧预设路线（"
+				.. tostring(meta_pid or "无预设")
+				.. "），与本次预设（"
+				.. tostring(req_pid or "无预设")
+				.. "）不一致，请省略 pane 新开"
+	end
+	if c.policy_match == false then
+		return false,
+			c.policy_reason
+				or "目标分块配置策略已变更（MCP/技能/目录/默认模型不同），请省略 pane 新开"
+	end
+	return true, nil
+end
+
+local function make_reuse_hint(c: ReuseCandidate): ReuseHint
+	local live = c.live
+	local meta = c.meta
+	local model = live.launched_model
+		or meta.launched_model
+		or live.model
+		or (if type(meta.policy) == "table" then meta.policy.model else nil)
+	return {
+		pane = live.pane,
+		bot = live.bot,
+		cwd = live.cwd,
+		state = live.state,
+		state_ts = if type(live.state_ts) == "number" then live.state_ts else nil,
+		profile_id = if type(meta.profile_id) == "string" then meta.profile_id else nil,
+		model = if type(model) == "string" then model else nil,
+		task_type = if type(meta.task_type) == "string" then meta.task_type else nil,
+		job_id = if type(meta.job_id) == "string" then meta.job_id else nil,
+	}
+end
+
+local function is_pool_candidate_allowed(
+	task: any,
+	meta: any,
+	linked_job_ids: { [string]: boolean }?
+): (boolean, string?)
+	if type(task) ~= "table" or type(meta) ~= "table" then return false, "任务或分块元数据缺失" end
+	local req_type = if type(task.task_type) == "string" and task.task_type ~= "" then task.task_type else nil
+	local meta_type = if type(meta.task_type) == "string" and meta.task_type ~= "" then meta.task_type else nil
+	local meta_jid = if type(meta.job_id) == "string" and meta.job_id ~= "" then meta.job_id else nil
+	local is_verify = req_type == "verify" or task.verify_of ~= nil
+	local is_rework = not is_verify and task.rework_of ~= nil
+
+	-- Never fall back a verify task to any implementer pane.
+	if is_verify and meta_type == "implement" then return false, "实测验收禁止兜底复用实现任务分块" end
+	-- Never fall back a rework task to a non-matching task type (e.g. review/verify/chat).
+	if is_rework and meta_type ~= nil and meta_type ~= (req_type or "implement") then
+		return false, "返修任务仅允许复用同类型分块（当前分块类型：" .. meta_type .. "）"
+	end
+	local in_lineage = meta_jid ~= nil and linked_job_ids ~= nil and linked_job_ids[meta_jid] == true
+	if in_lineage then return true, nil end
+	if is_verify then
+		local eff_req_type = req_type or "verify"
+		if meta_type == eff_req_type then return true, nil end
+		return false,
+			"兜底池分块不属于关联链且非 " .. eff_req_type .. " 类型（" .. tostring(
+				meta_type or "未知"
+			) .. "）"
+	end
+	if is_rework then
+		local eff_req_type = req_type or "implement"
+		if meta_type == eff_req_type then return true, nil end
+		return false,
+			"兜底池分块不属于关联链且非同类型 " .. eff_req_type .. "（" .. tostring(
+				meta_type or "未知"
+			) .. "）"
+	end
+	return true, nil
+end
+
+-- Selects a safe hot-reuse pane for rework_of / verify_of when pane is omitted.
+-- Never auto-reuses for independent review_of first rounds (only returns read-only hints).
+-- Never weakens policy.can_reuse_pane; falls back cleanly with an explicit reason.
+function policy.select_reuse_candidate(
+	task: any,
+	req: any,
+	candidates: { ReuseCandidate },
+	preferred_panes: { number }?,
+	batch_reserved: { [number]: boolean }?,
+	excluded_panes: { [number]: boolean }?,
+	linked_job_ids: { [string]: boolean }?,
+	preferred_job_by_pane: { [number]: string }?
+): ReuseSelection
+	local by_pane: { [number]: ReuseCandidate } = {}
+	local valid_cands: { ReuseCandidate } = {}
+	for _, c in candidates do
+		if type(c) == "table" and type(c.live) == "table" and type(c.live.pane) == "number" then
+			local p = c.live.pane
+			by_pane[p] = c
+			if
+				not (batch_reserved and batch_reserved[p])
+				and not (excluded_panes and excluded_panes[p])
+				and c.meta ~= nil
+			then
+				local ok = check_candidate_reusable(c, req)
+				if ok then table.insert(valid_cands, c) end
+			end
+		end
+	end
+	table.sort(valid_cands, function(a, b)
+		local ats = if type(a.live.state_ts) == "number" then a.live.state_ts else 0
+		local bts = if type(b.live.state_ts) == "number" then b.live.state_ts else 0
+		if ats ~= bts then return ats > bts end
+		return (a.live.pane :: number) < (b.live.pane :: number)
+	end)
+	local hints: { ReuseHint } = {}
+	for _, c in valid_cands do
+		table.insert(hints, make_reuse_hint(c))
+	end
+
+	if type(task) == "table" and task.pane ~= nil then
+		return {
+			eligible = false,
+			pane = nil,
+			candidate = nil,
+			source = nil,
+			reason = nil,
+			hints = hints,
+		}
+	end
+	if policy.is_review_isolation(task) then
+		return {
+			eligible = false,
+			pane = nil,
+			candidate = nil,
+			source = "review_isolated",
+			reason = "独立审查首轮不自动复用（保持干净独立上下文）",
+			hints = hints,
+		}
+	end
+	if type(task) ~= "table" or (task.rework_of == nil and task.verify_of == nil) then
+		return {
+			eligible = false,
+			pane = nil,
+			candidate = nil,
+			source = nil,
+			reason = nil,
+			hints = hints,
+		}
+	end
+
+	-- Phase 1: prefer panes associated with linked original tasks in priority order.
+	local first_pref_reason: string? = nil
+	local seen_pref: { [number]: boolean } = {}
+	local rejected_pref: { [number]: boolean } = {}
+	if type(preferred_panes) == "table" then
+		for _, p in preferred_panes do
+			if type(p) ~= "number" or seen_pref[p] then continue end
+			seen_pref[p] = true
+			if excluded_panes and excluded_panes[p] then
+				rejected_pref[p] = true
+				first_pref_reason = first_pref_reason
+					or ("原关联分块 #" .. tostring(p) .. " 属于隔离对象，已跳过复用")
+			elseif batch_reserved and batch_reserved[p] then
+				rejected_pref[p] = true
+				first_pref_reason = first_pref_reason
+					or ("原关联分块 #" .. tostring(p) .. " 已被同批其他任务占用")
+			else
+				local c = by_pane[p]
+				if not c then
+					rejected_pref[p] = true
+					first_pref_reason = first_pref_reason
+						or ("原关联分块 #" .. tostring(p) .. " 已关闭或失联")
+				else
+					local expected_jid = if type(preferred_job_by_pane) == "table"
+						then preferred_job_by_pane[p]
+						else nil
+					local actual_jid = if type(c.meta) == "table" and type(c.meta.job_id) == "string"
+						then c.meta.job_id
+						else nil
+					if
+						expected_jid
+						and expected_jid ~= ""
+						and actual_jid
+						and actual_jid ~= ""
+						and actual_jid ~= expected_jid
+					then
+						rejected_pref[p] = true
+						first_pref_reason = first_pref_reason
+							or (
+								"原关联分块 #"
+								.. tostring(p)
+								.. " 所属任务（"
+								.. actual_jid
+								.. "）与期望关联任务（"
+								.. expected_jid
+								.. "）不符，已拒绝复用"
+							)
+					else
+						local ok, why = check_candidate_reusable(c, req)
+						if ok then
+							return {
+								eligible = true,
+								pane = p,
+								candidate = c,
+								source = "linked_task",
+								reason = nil,
+								hints = hints,
+							}
+						end
+						rejected_pref[p] = true
+						first_pref_reason = first_pref_reason
+							or ("原关联分块 #" .. tostring(p) .. " 不可复用：" .. tostring(why))
+					end
+				end
+			end
+		end
+	end
+
+	-- Phase 2: fall back only to matching (bot, cwd, profile, policy) panes that are in the task lineage
+	-- OR share the same task_type (never falling back verify to implement or rework to review/unrelated).
+	local pool_cands: { ReuseCandidate } = {}
+	local first_pool_reject: string? = nil
+	for _, c in valid_cands do
+		local p = c.live.pane
+		if rejected_pref[p] then continue end
+		local pool_ok, pool_why = is_pool_candidate_allowed(task, c.meta, linked_job_ids)
+		if pool_ok then
+			table.insert(pool_cands, c)
+		else
+			first_pool_reject = first_pool_reject
+				or ("同策略分块 #" .. tostring(p) .. " 不可复用：" .. tostring(pool_why))
+		end
+	end
+	if #pool_cands > 0 then
+		table.sort(pool_cands, function(a, b)
+			local aj = if type(a.meta) == "table" and type(a.meta.job_id) == "string" then a.meta.job_id else nil
+			local bj = if type(b.meta) == "table" and type(b.meta.job_id) == "string" then b.meta.job_id else nil
+			local al = aj ~= nil and linked_job_ids ~= nil and linked_job_ids[aj] == true
+			local bl = bj ~= nil and linked_job_ids ~= nil and linked_job_ids[bj] == true
+			if al ~= bl then return al end
+			local ats = if type(a.live.state_ts) == "number" then a.live.state_ts else 0
+			local bts = if type(b.live.state_ts) == "number" then b.live.state_ts else 0
+			if ats ~= bts then return ats > bts end
+			return (a.live.pane :: number) < (b.live.pane :: number)
+		end)
+		local picked = pool_cands[1]
+		return {
+			eligible = true,
+			pane = picked.live.pane,
+			candidate = picked,
+			source = "matching_pool",
+			reason = nil,
+			hints = hints,
+		}
+	end
+
+	-- Phase 3: safe fallback to fresh pane with explicit reason.
+	if first_pref_reason then
+		return {
+			eligible = true,
+			pane = nil,
+			candidate = nil,
+			source = nil,
+			reason = first_pref_reason,
+			hints = hints,
+		}
+	end
+	if first_pool_reject then
+		return {
+			eligible = true,
+			pane = nil,
+			candidate = nil,
+			source = nil,
+			reason = first_pool_reject,
+			hints = hints,
+		}
+	end
+	for _, c in candidates do
+		local c_live: any = if type(c) == "table" then c.live else nil
+		local c_meta: any = if type(c) == "table" then c.meta else nil
+		if
+			type(c_live) == "table"
+			and type(c_meta) == "table"
+			and c_meta.dispatch == true
+			and c_live.bot == req.bot
+			and c_live.cwd == req.cwd
+		then
+			local p = c_live.pane
+			if batch_reserved and batch_reserved[p] then
+				return {
+					eligible = true,
+					pane = nil,
+					candidate = nil,
+					source = nil,
+					reason = "同策略分块 #" .. tostring(p) .. " 已被同批其他任务占用",
+					hints = hints,
+				}
+			end
+			if excluded_panes and excluded_panes[p] then continue end
+			local ok, why = check_candidate_reusable(c, req)
+			if not ok then
+				return {
+					eligible = true,
+					pane = nil,
+					candidate = nil,
+					source = nil,
+					reason = "同策略分块 #" .. tostring(p) .. " 不可复用：" .. tostring(why),
+					hints = hints,
+				}
+			end
+		end
+	end
+	return {
+		eligible = true,
+		pane = nil,
+		candidate = nil,
+		source = nil,
+		reason = "未找到匹配 (bot, cwd, profile, policy) 的可复用空闲分块",
+		hints = hints,
+	}
+end
+
+-- Formats the dispatch prompt wrapper cleanly for both cold-start and hot-reused sessions.
+-- When reused=true, compacts repetitive boilerplate while strictly preserving all safety
+-- boundaries (read-only intent, no-artifact / output_file constraint, completion marker,
+-- delivery receipt schema/refs/open blockers, and the verbatim task body).
+function policy.format_dispatch_prompt(base_prompt: string, opts: PromptOptions): string
+	local reused = opts.reused == true
+	local out = base_prompt
+	local readonly_contract =
+		"\n\n【只读派单契约】禁止创建、修改、删除任何文件或执行写入操作；直接回复完整结论，无需写文件。"
+	if opts.sync == true then
+		if opts.read_only_intent == true then
+			out ..= readonly_contract
+		end
+		return out
+	end
+
+	if opts.read_only_intent == true then
+		out ..= readonly_contract
+	else
+		local target = tostring(opts.output_file or "")
+		out ..= if reused
+			then "\n\n【异步派单·复用】完整交付写入 `" .. target .. "`，回复摘要与路径。"
+			else "\n\n【异步派单】完整交付写入 `" .. target .. "`，最后回复摘要和文件路径。"
+	end
+
+	if opts.task_type == "review" or opts.task_type == "verify" then
+		local id = tostring(opts.job_id or "")
+		local idx_s = tostring(opts.index or 1)
+		local check_type = if opts.task_type == "verify" then "runtime_test" else "static_review"
+		local review_of: any = opts.review_of
+		local ref_note = if type(review_of) == "table" and review_of.job_id
+			then "\n- 关联实现："
+				.. tostring(review_of.job_id)
+				.. " #"
+				.. tostring(review_of.index or 1)
+				.. (if review_of.version then " · 版本 " .. tostring(review_of.version) else "")
+			else ""
+		local verify_of: any = opts.verify_of
+		if opts.task_type == "verify" and type(verify_of) == "table" and verify_of.job_id then
+			ref_note ..= "\n- 关联独立复审：" .. tostring(verify_of.job_id) .. " #" .. tostring(
+				verify_of.index or 1
+			) .. (if verify_of.version then " · 版本 " .. tostring(verify_of.version) else "") .. (if verify_of.attempt
+				then " · attempt " .. tostring(verify_of.attempt)
+				else "")
+		end
+		local open_blockers_note = if type(opts.open_blockers_note) == "string" then opts.open_blockers_note else ""
+		local ver_line = if type(opts.version) == "string" and opts.version ~= "" then opts.version else "<version>"
+		local json_schema = '{"schema":"tern-delivery/v1","job_id":"'
+			.. id
+			.. '","index":'
+			.. idx_s
+			.. ',"version":"'
+			.. ver_line
+			.. '","status":"review_blocked|passed|pending_verification|pending_confirm|unverified|undetermined","check_type":"'
+			.. check_type
+			.. (if opts.task_type == "verify"
+				then '","runtime_test_done":true,"runtime_test_result":"passed|failed|inconclusive'
+				else '"')
+			.. ',"blockers":[{"id":"b1","severity":"high|medium|low","status":"open|resolved","summary":"...","file":"..."}],"evidence":[{"label":"...","ref":"'
+			.. id
+			.. "#"
+			.. idx_s
+			.. '"}],"next_owner":"..."}'
+		if reused then
+			out ..= "\n\n【交付回执契约·复用】终态回复末尾须附单个 ```tern-delivery JSON（不含密钥）：" .. ref_note .. open_blockers_note .. "\n" .. json_schema
+		else
+			out ..= "\n\n【交付回执契约】终态回复末尾须附单个 ```tern-delivery JSON（不含密钥/凭据）：" .. ref_note .. open_blockers_note .. "\n- 格式：" .. json_schema
+		end
+	end
+	return out
+end
+
 policy.IDLE_GC_SEC = 900
 
 export type PaneStateRecord = { state: string, ts: number }
