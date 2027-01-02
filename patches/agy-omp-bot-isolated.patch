@@ -1,0 +1,120 @@
+diff --git a/src/acp-proxy.ts b/src/acp-proxy.ts
+index 616c3e9..1de6f33 100644
+--- a/src/acp-proxy.ts
++++ b/src/acp-proxy.ts
+@@ -64,6 +64,10 @@ export const ORCH_PRESET_CONFIG_ID = "orchestrator_preset";
+ export const ORCH_PLANNER_CONFIG_ID = "orchestrator_planner";
+ export const ORCH_EXECUTOR_CONFIG_ID = "orchestrator_executor";
+ 
++function isBotIsolated(): boolean {
++  return process.env.AGY_OMP_BOT_ISOLATED === "1";
++}
++
+ export interface SessionTrack {
+   clientSessionId: string;
+   upstreamSessionId: string;
+@@ -588,6 +592,7 @@ export class AgyAcpProxy {
+   }
+ 
+   private async applySavedModelToTrack(track: SessionTrack): Promise<void> {
++    if (isBotIsolated()) return;
+     const savedModel = readAgyCliSettings().model;
+     const plan = computeModelRestorePlan(
+       typeof savedModel === "string" ? savedModel : undefined,
+@@ -643,7 +648,7 @@ export class AgyAcpProxy {
+     // Auto-apply saved default model from `~/.gemini/antigravity-cli/settings.json` (e.g. "Orchestrator (Neon)")
+     await this.applySavedModelToTrack(track);
+ 
+-    const savedMode = readSavedMode();
++    const savedMode = isBotIsolated() ? null : readSavedMode();
+     if (savedMode) {
+       await this.applyModeToTrack(track, savedMode, false).catch(() => {});
+     }
+@@ -694,7 +699,7 @@ export class AgyAcpProxy {
+     track.hasTurns = true;
+ 
+     await this.applySavedModelToTrack(track);
+-    const savedMode = readSavedMode();
++    const savedMode = isBotIsolated() ? null : readSavedMode();
+     if (savedMode) {
+       await this.applyModeToTrack(track, savedMode, false).catch(() => {});
+     }
+@@ -881,7 +886,7 @@ export class AgyAcpProxy {
+     if (target.toLowerCase() !== "plan") {
+       track.lastNonYoloModeValue = target;
+     }
+-    if (persist) {
++    if (persist && !isBotIsolated()) {
+       saveDefaultMode(target);
+     }
+     return "applied";
+@@ -913,6 +918,17 @@ export class AgyAcpProxy {
+         configId === ORCH_EXECUTOR_CONFIG_ID ||
+         configId === ORCH_PRESET_CONFIG_ID)
+     ) {
++      if (isBotIsolated()) {
++        this.sendToClient({
++          jsonrpc: "2.0",
++          id: clientId,
++          error: {
++            code: -32602,
++            message: "Orchestrator global defaults cannot be modified in bot-isolated mode (AGY_OMP_BOT_ISOLATED=1).",
++          },
++        });
++        return;
++      }
+       const orch = readOrchestratorConfig();
+       let switchModelId: string | undefined;
+ 
+@@ -1088,6 +1104,7 @@ export class AgyAcpProxy {
+   }
+ 
+   private persistActiveModelName(track: SessionTrack): void {
++    if (isBotIsolated()) return;
+     const mOpt = track.rawConfigOptions.find(isModelConfigOption);
+     const eOpt = track.rawConfigOptions.find((o) => o.category === "thought_level");
+     if (!mOpt) return;
+@@ -1234,9 +1251,10 @@ export class AgyAcpProxy {
+     if (cmd === "yolo") {
+       const sub = arg.trim().toLowerCase();
+       if (sub === "status") {
++        const savedDefault = isBotIsolated() ? "none" : (readSavedMode() ?? "none");
+         return track.yoloMode
+-          ? `**YOLO mode is ON** — full permission, locked for this session (backing mode: \`${track.currentModeValue}\`, saved default: \`${readSavedMode() ?? "none"}\`).`
+-          : `**YOLO mode is OFF** (active mode: \`${track.currentModeValue}\`, saved default: \`${readSavedMode() ?? "none"}\`).`;
++          ? `**YOLO mode is ON** — full permission, locked for this session (backing mode: \`${track.currentModeValue}\`, saved default: \`${savedDefault}\`).`
++          : `**YOLO mode is OFF** (active mode: \`${track.currentModeValue}\`, saved default: \`${savedDefault}\`).`;
+       }
+ 
+       let enable: boolean;
+@@ -1336,6 +1354,9 @@ export class AgyAcpProxy {
+     }
+ 
+     if (sub === "planner" || sub === "plan" || sub === "worker" || sub === "executor" || sub === "exec") {
++      if (isBotIsolated()) {
++        return "Bot-isolated mode (`AGY_OMP_BOT_ISOLATED=1`): modifying global Orchestrator defaults in `~/.gemini/antigravity-cli/settings.json` is disabled.";
++      }
+       const isPlanner = sub === "planner" || sub === "plan";
+       const resolved = resolveCandidateModelName(rest, track.legacyModels);
+       if (!resolved) {
+@@ -1362,6 +1383,9 @@ export class AgyAcpProxy {
+     }
+ 
+     if (sub === "preset") {
++      if (isBotIsolated()) {
++        return "Bot-isolated mode (`AGY_OMP_BOT_ISOLATED=1`): applying Orchestrator presets that write `~/.gemini/antigravity-cli/settings.json` is disabled.";
++      }
+       const preset = ORCHESTRATOR_PRESETS.find(
+         (p) => p.id.toLowerCase() === rest.toLowerCase() || p.label.toLowerCase().includes(rest.toLowerCase()),
+       );
+@@ -1551,6 +1575,10 @@ export class AgyAcpProxy {
+ }
+ 
+ export async function runAcpProxy(argv: string[] = process.argv.slice(2)): Promise<void> {
++  if (argv.length === 1 && argv[0] === "--bot-isolated-check") {
++    process.stdout.write("AGY_OMP_BOT_ISOLATED=1\n");
++    return;
++  }
+   if (argv.length > 0 && argv.every((a) => a === "--version" || a === "-v")) {
+     process.stdout.write(`agy-acp-omp ${AGY_OMP_VERSION}\n`);
+     return;

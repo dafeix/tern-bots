@@ -1,11 +1,188 @@
 #!/bin/bash
 # Only shadow agy for Tern's built-in ACP launch, never for the agent's tools.
 set -eu
-here=$(dirname "$0")
-case ":$PATH:" in
-  *":$here:"*) PATH=":$PATH:"; PATH=${PATH/":$here:"/:}; export PATH=${PATH:1:${#PATH}-2} ;;
-esac
-if [[ ${1-} == acp && -n ${TERN_BOT_HINDSIGHT_BANK-} ]]; then
-  exec node "$here/../agy-bot.mjs" agy "$@"
+
+raw_here=$(dirname -- "$0")
+here=$(cd -- "$raw_here" && pwd -P)
+
+strip_dir_from_path() {
+  local raw_dir=$1 real_dir=$2 old_path=${3-} out="" part check_dir first=1 resolved=""
+  if [[ -z $old_path ]]; then
+    printf '%s' ""
+    return 0
+  fi
+  local IFS=:
+  local -a parts=()
+  read -r -a parts <<< "${old_path}:"
+  for part in ${parts[@]+"${parts[@]}"}; do
+    # In POSIX PATH, an empty segment refers to the current working directory.
+    if [[ -z $part ]]; then
+      check_dir=.
+    else
+      check_dir=$part
+    fi
+    if [[ $check_dir == "$raw_dir" || $check_dir == "$real_dir" || ${check_dir%/} == "$raw_dir" || ${check_dir%/} == "$real_dir" ]]; then
+      continue
+    fi
+    if [[ -d $check_dir ]]; then
+      resolved=$(cd -- "$check_dir" 2>/dev/null && pwd -P || true)
+      if [[ $resolved == "$real_dir" ]]; then
+        continue
+      fi
+    fi
+    if (( first )); then
+      out=$part
+      first=0
+    else
+      out="$out:$part"
+    fi
+  done
+  printf '%s' "$out"
+}
+
+PATH=$(strip_dir_from_path "$raw_here" "$here" "${PATH-}")
+export PATH
+
+if ! real_agy=$(command -v agy); then
+  printf 'tern-bots: agy not found in PATH\n' >&2
+  exit 127
 fi
-exec agy "$@"
+
+if [[ ${1-} != acp || -z ${TERN_BOT_HINDSIGHT_BANK-} ]]; then
+  exec "$real_agy" "$@"
+fi
+
+if [[ ${TERN_BOT_AGY_RAW-} == 1 ]]; then
+  unset AGY_OMP_BOT_ISOLATED
+  exec node "$here/../agy-bot.mjs" "$real_agy" "$@"
+fi
+
+omp_bin=${TERN_BOT_AGY_OMP_BIN:-"$HOME/.local/share/tern-bots/agy-omp/dist/agy-omp-darwin-arm64"}
+if [[ ! -f $omp_bin || ! -x $omp_bin ]]; then
+  printf 'tern-bots: agy-omp binary not found or not executable: %s; falling back to direct agy-bot.mjs\n' "$omp_bin" >&2
+  unset AGY_OMP_BOT_ISOLATED
+  exec node "$here/../agy-bot.mjs" "$real_agy" "$@"
+fi
+
+probe_rc=0
+node -e '
+const { spawnSync } = require("node:child_process");
+const rawTimeout = Number(process.env.TERN_BOT_AGY_PROBE_TIMEOUT_MS);
+const timeout = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 5000;
+const r = spawnSync(process.argv[1], ["--acp-proxy", "--bot-isolated-check"], {
+  env: { ...process.env, AGY_BIN: "/usr/bin/false" },
+  stdio: ["ignore", "pipe", "ignore"],
+  encoding: "utf8",
+  timeout,
+  killSignal: "SIGKILL",
+});
+if (r.error && r.error.code === "ETIMEDOUT") process.exit(124);
+process.exit(
+  r.status === 0 && (r.stdout === "AGY_OMP_BOT_ISOLATED=1\n" || r.stdout === "AGY_OMP_BOT_ISOLATED=1")
+    ? 0
+    : 1,
+);
+' -- "$omp_bin" || probe_rc=$?
+if (( probe_rc == 124 )); then
+  printf 'tern-bots: agy-omp isolation probe timed out (%s); falling back to direct agy-bot.mjs\n' "$omp_bin" >&2
+  unset AGY_OMP_BOT_ISOLATED
+  exec node "$here/../agy-bot.mjs" "$real_agy" "$@"
+elif (( probe_rc != 0 )); then
+  printf 'tern-bots: agy-omp binary does not contain AGY_OMP_BOT_ISOLATED=1 isolation patch (%s); falling back to direct agy-bot.mjs\n' "$omp_bin" >&2
+  unset AGY_OMP_BOT_ISOLATED
+  exec node "$here/../agy-bot.mjs" "$real_agy" "$@"
+fi
+
+# Strip leading `acp` and duplicate `--process-per-session` flags (agy-acp-omp prepends both).
+shift
+proxy_args=()
+expect_value=0
+after_dd=0
+for arg in "$@"; do
+  if (( after_dd )); then
+    proxy_args+=("$arg")
+    continue
+  fi
+  if (( expect_value )); then
+    proxy_args+=("$arg")
+    expect_value=0
+    continue
+  fi
+  case "$arg" in
+    --)
+      proxy_args+=("$arg")
+      after_dd=1
+      ;;
+    --process-per-session)
+      continue
+      ;;
+    -i|--prompt|--agent|--model|--conversation|--add-dir|--mode|--cwd|--resume|-r)
+      proxy_args+=("$arg")
+      expect_value=1
+      ;;
+    *)
+      proxy_args+=("$arg")
+      ;;
+  esac
+done
+
+# Preserve caller's XDG_CONFIG_HOME so agy-upstream can restore it for agy-bot.mjs and real agy.
+if [[ ${XDG_CONFIG_HOME+x} == x ]]; then
+  export TERN_BOT_ORIG_XDG_SET=1
+  export TERN_BOT_ORIG_XDG_CONFIG_HOME=$XDG_CONFIG_HOME
+else
+  export TERN_BOT_ORIG_XDG_SET=0
+  unset TERN_BOT_ORIG_XDG_CONFIG_HOME
+fi
+
+# Always allocate a private 0700 temp dir for agy-acp-omp's XDG_CONFIG_HOME (never touch caller paths).
+# Writing `{}` prevents agy-omp from falling back to legacy ~/.agy-omp-settings.json.
+# Install cleanup and signal traps before mktemp -d so an early signal cannot leak the temp dir.
+# Trade-off: an uncatchable SIGKILL leaves an empty 0700 dir in $TMPDIR.
+omp_xdg=""
+omp_pid=""
+# shellcheck disable=SC2329
+cleanup() {
+  if [[ -n $omp_xdg && -d $omp_xdg ]]; then
+    rm -rf -- "$omp_xdg" 2>/dev/null || true
+  fi
+}
+# shellcheck disable=SC2329
+forward_signal() {
+  local sig=$1
+  if [[ -n $omp_pid ]]; then
+    kill -"$sig" "$omp_pid" 2>/dev/null || true
+    wait "$omp_pid" 2>/dev/null || true
+  fi
+  cleanup
+  trap - "$sig" EXIT
+  kill -"$sig" "$$"
+}
+trap cleanup EXIT
+trap 'forward_signal INT' INT
+trap 'forward_signal TERM' TERM
+trap 'forward_signal HUP' HUP
+
+if omp_xdg=$(mktemp -d "${TMPDIR:-/tmp}/tern-agy-omp-xdg.XXXXXX" 2>/dev/null) \
+  && mkdir -m 700 "$omp_xdg/agy-omp" 2>/dev/null \
+  && printf '{}\n' > "$omp_xdg/agy-omp/settings.json"; then
+  export XDG_CONFIG_HOME=$omp_xdg
+else
+  cleanup
+  trap - EXIT INT TERM HUP
+  printf 'tern-bots: failed to initialize isolated temp XDG config for agy-omp; falling back to direct agy-bot.mjs\n' >&2
+  unset TERN_BOT_ORIG_XDG_SET TERN_BOT_ORIG_XDG_CONFIG_HOME AGY_OMP_BOT_ISOLATED
+  exec node "$here/../agy-bot.mjs" "$real_agy" acp "$@"
+fi
+
+export AGY_BIN="$here/agy-upstream"
+export AGY_OMP_BOT_ISOLATED=1
+
+# Run proxy as a child (instead of exec) so the temp XDG dir is removed on exit.
+# `<&0` keeps stdin connected in non-interactive shells, and signal traps above forward INT/TERM/HUP,
+# wait for the proxy to exit, clean up, and re-raise the signal to preserve exit semantics.
+"$omp_bin" --acp-proxy ${proxy_args[@]+"${proxy_args[@]}"} <&0 &
+omp_pid=$!
+rc=0
+wait "$omp_pid" || rc=$?
+exit "$rc"
