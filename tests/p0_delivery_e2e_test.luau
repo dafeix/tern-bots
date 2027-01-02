@@ -104,6 +104,8 @@ local ok_all, err_all = pcall(function()
 		return nil
 	end
 	mock.api.plugin = { dir = repo_dir, data = tmp_home .. "/data" }
+	local fs_read_hook: ((path: string) -> ())? = nil
+	local json_decode_hook: ((s: string) -> ())? = nil
 	mock.api.fs = {
 		exists = function(path: string): boolean
 			local ok_f, is_f = pcall(fs.isFile, path)
@@ -113,6 +115,7 @@ local ok_all, err_all = pcall(function()
 		end,
 		list = function(path: string): { string } return fs.readDir(path) end,
 		read = function(path: string, max: number?): string
+			if fs_read_hook then fs_read_hook(path) end
 			local data = fs.readFile(path)
 			if max and #data > max then return string.sub(data, 1, max) end
 			return data
@@ -168,12 +171,38 @@ local ok_all, err_all = pcall(function()
 	end
 	mock.api.json = {
 		encode = encode_json,
-		decode = function(s: string): any return serde.decode("json", s) end,
+		decode = function(s: string): any
+			if json_decode_hook then json_decode_hook(s) end
+			return serde.decode("json", s)
+		end,
 		array = mark_array,
 		null = nil,
 	}
-	local timers: { { ms: number, cb: () -> () } } = {}
+	local timers: { { ms: number, cb: (any?) -> () } } = {}
 	local fail_next_delivery = 0
+	local function make_cx(win_key: string?)
+		local wk = win_key or "win-1"
+		return {
+			window_key = function() return wk end,
+			toast = function(_self, kind, title, detail)
+				table.insert(toasts, { kind = kind, title = title, detail = detail })
+			end,
+			agents = {
+				list = function()
+					local out = {}
+					for _, a in live_agents do
+						table.insert(out, a)
+					end
+					return out
+				end,
+				transcript = function(_self, pane)
+					local a = live_agents[pane]
+					if a and a.last_message then return { { role = "assistant", text = a.last_message } } end
+					return {}
+				end,
+			},
+		}
+	end
 	mock.api.process = {
 		run = function(argv: { string }, opts: any)
 			local cmd = argv[1]
@@ -181,26 +210,7 @@ local ok_all, err_all = pcall(function()
 			for i = 2, #argv do
 				table.insert(args, argv[i])
 			end
-			local cx = {
-				window_key = function() return "win-1" end,
-				toast = function(_self, kind, title, detail)
-					table.insert(toasts, { kind = kind, title = title, detail = detail })
-				end,
-				agents = {
-					list = function()
-						local out = {}
-						for _, a in live_agents do
-							table.insert(out, a)
-						end
-						return out
-					end,
-					transcript = function(_self, pane)
-						local a = live_agents[pane]
-						if a and a.last_message then return { { role = "assistant", text = a.last_message } } end
-						return {}
-					end,
-				},
-			}
+			local cx = make_cx("win-1")
 			if args[#args] == "delivery" and fail_next_delivery > 0 then
 				fail_next_delivery -= 1
 				return {
@@ -222,7 +232,9 @@ local ok_all, err_all = pcall(function()
 			}
 		end,
 	}
+	local timer_hook: (() -> any)? = nil
 	mock.api.timer = function(ms, cb)
+		if timer_hook then return timer_hook() end
 		table.insert(timers, { ms = ms, cb = cb })
 		return { cancel = function() end }
 	end
@@ -260,13 +272,17 @@ local ok_all, err_all = pcall(function()
 		},
 	}
 
+	local start_hook: ((start_cx: any, t: any, pane: number) -> ())? = nil
+	local sync_hook: ((sync_cx: any) -> ())? = nil
 	jobs.init({
 		session = function() return 1 end,
-		sync = function() end,
+		sync = function(sync_cx)
+			if sync_hook then sync_hook(sync_cx) end
+		end,
 		anchor = function() return true end,
 		matches = function() return true end,
 		saved = function(pane: number, saved: boolean) saved_panes[pane] = saved end,
-		start = function(_cx, t, prompt, _anchor, tr, launch_cfg)
+		start = function(start_cx, t, prompt, _anchor, tr, launch_cfg)
 			pane_seq += 1
 			local pane = pane_seq
 			tr.attempted = true
@@ -279,6 +295,7 @@ local ok_all, err_all = pcall(function()
 				model = if launch_cfg and launch_cfg.route then launch_cfg.route.model else t.model,
 				last_message = nil,
 			}
+			if start_hook then start_hook(start_cx, t, pane) end
 			return "sid-" .. tostring(pane)
 		end,
 	})
@@ -297,6 +314,13 @@ local ok_all, err_all = pcall(function()
 				return true
 			end
 		)
+		local steps = 0
+		while got == nil and #timers > 0 do
+			steps += 1
+			assert(steps <= 200, "launch_sync exceeded timer pump bound")
+			local entry = table.remove(timers, 1)
+			entry.cb(make_cx("win-1"))
+		end
 		return got, got_cx
 	end
 
@@ -1810,6 +1834,368 @@ local ok_all, err_all = pcall(function()
 	assert(py_lc_ok.delivery.verify_check.code == "VERIFY_REVIEW_SUPERSEDED")
 	for _, todo in task_view.board_summary(s_lc, nil).todos do
 		assert(todo.key ~= "verify-lc-fail:1", "superseded verify-lc-fail must leave active board todos")
+	end
+
+	-- 14. Regression: raw text pre-filter + async tern.timer batch slicing for review dispatch.
+	--     Proves: (a) 150 unrelated job JSONs skip json.decode; (b) async scan batches stay <= 10 files,
+	--     pass fresh timer cx to start/sync/ack, collect Case 1 + Case 2 open blockers, and do not delay
+	--     non-review tasks in the same batch; (c) mid-scan window/alive/nil-cx/error invalidation fails
+	--     safely without stalling queued or starting a pane (even if a timer fires twice).
+	local ts_s14 = 1798705000
+	-- Case 2 source review (blocked) referenced by impl-s14-v2.rework_of
+	put_job("rev-s14-old", ts_s14 - 30, {
+		{
+			bot = "审查Bot",
+			agent = "omp",
+			cwd = repo_fixture,
+			state = "succeeded",
+			done = true,
+			task_type = "review",
+			version = "v1",
+			updated_at = ts_s14 - 30,
+			read_only_intent = true,
+			review_of = { job_id = "impl-s14-v1", index = 1, version = "v1" },
+			model = "envision/glm-5.3",
+			actual_model = "envision/glm-5.3",
+			model_chain = mark_array({ "envision/glm-5.3" }),
+			model_evidence_source = "runner_chain",
+			model_evidence_complete = true,
+			delivery_rev = 1,
+			delivery = {
+				status = "review_blocked",
+				check_type = "static_review",
+				version = "v1",
+				revision = 1,
+				model_check = { status = "ok" },
+				source = { kind = "bot", name = "审查Bot", role = "review", job_id = "rev-s14-old", index = 1 },
+				blockers = mark_array({
+					{ id = "s14c2", severity = "high", summary = "Case2旧阻塞", status = "open" },
+				}),
+				evidence = mark_array({}),
+				recorded_at = ts_s14 - 30,
+				receipt_id = "rcpt-s14-old",
+			},
+		},
+	})
+	-- Target impl job that reworks rev-s14-old
+	put_job("impl-s14-v2", ts_s14 - 20, {
+		{
+			bot = "实现Bot",
+			agent = "omp",
+			cwd = repo_fixture,
+			state = "succeeded",
+			done = true,
+			task_type = "implement",
+			version = "v2",
+			updated_at = ts_s14 - 20,
+			rework_of = { job_id = "rev-s14-old", index = 1, version = "v1" },
+			model = "envision/gpt-6.2-sol",
+			actual_model = "envision/gpt-6.2-sol",
+			model_chain = mark_array({ "envision/gpt-6.2-sol" }),
+			model_evidence_source = "runner_chain",
+			model_evidence_complete = true,
+			delivery_rev = 0,
+		},
+	})
+	-- Case 1 review of impl-s14-v2 (blocked)
+	put_job("rev-s14-c1", ts_s14 - 10, {
+		{
+			bot = "审查Bot",
+			agent = "omp",
+			cwd = repo_fixture,
+			state = "succeeded",
+			done = true,
+			task_type = "review",
+			version = "v2",
+			updated_at = ts_s14 - 10,
+			read_only_intent = true,
+			review_of = { job_id = "impl-s14-v2", index = 1, version = "v2" },
+			model = "envision/glm-5.3",
+			actual_model = "envision/glm-5.3",
+			model_chain = mark_array({ "envision/glm-5.3" }),
+			model_evidence_source = "runner_chain",
+			model_evidence_complete = true,
+			delivery_rev = 1,
+			delivery = {
+				status = "review_blocked",
+				check_type = "static_review",
+				version = "v2",
+				revision = 1,
+				model_check = { status = "ok" },
+				source = { kind = "bot", name = "审查Bot", role = "review", job_id = "rev-s14-c1", index = 1 },
+				blockers = mark_array({
+					{ id = "s14c1", severity = "medium", summary = "Case1阻塞", status = "open" },
+				}),
+				evidence = mark_array({}),
+				recorded_at = ts_s14 - 10,
+				receipt_id = "rcpt-s14-c1",
+			},
+		},
+	})
+	-- Seed 150 unrelated job JSONs (including unicode/escape-heavy unrelated payloads).
+	for u = 1, 150 do
+		local ujid = string.format("unrelated-s14-%03d", u)
+		put_job(ujid, ts_s14 - 1000 + u, {
+			{
+				bot = "实现Bot",
+				agent = "omp",
+				cwd = repo_fixture,
+				state = "succeeded",
+				done = true,
+				task_type = "chat",
+				version = "v1",
+				updated_at = ts_s14 - 1000 + u,
+				summary = '无关任务 \\n "quoted" 中文 😀 ' .. tostring(u),
+			},
+		})
+	end
+
+	-- 14a. Sync pre-filter skips all 150 unrelated JSONs while preserving Case 1 + Case 2 results.
+	local sync_reads = 0
+	local sync_decodes = 0
+	local sync_unrelated_decodes = 0
+	fs_read_hook = function(path)
+		if string.find(path, jobs_root .. "/", 1, true) == 1 then
+			sync_reads += 1
+		end
+	end
+	json_decode_hook = function(raw_json)
+		sync_decodes += 1
+		if string.find(raw_json, '"job_id":"unrelated-s14-', 1, true) ~= nil then
+			sync_unrelated_decodes += 1
+		end
+	end
+	local note_s14 = jobs._format_open_blockers_note({
+		task_type = "review",
+		cwd = repo_fixture,
+		review_of = { job_id = "impl-s14-v2", index = 1, version = "v2" },
+	}, "rev-s14-sync")
+	fs_read_hook = nil
+	json_decode_hook = nil
+	assert(sync_reads >= 150, "expected scan to inspect 150+ job files, got " .. tostring(sync_reads))
+	assert(
+		sync_unrelated_decodes == 0,
+		"pre-filter must skip ALL unrelated JSON decodes; got " .. tostring(sync_unrelated_decodes)
+	)
+	assert(
+		sync_decodes <= 5,
+		"pre-filter must skip unrelated JSON decodes; got decode_count=" .. tostring(sync_decodes)
+	)
+	assert(string.find(note_s14, "s14c1", 1, true) ~= nil, "pre-filter must retain Case 1 blocker s14c1")
+	assert(string.find(note_s14, "s14c2", 1, true) ~= nil, "pre-filter must retain Case 2 blocker s14c2")
+
+	-- Non-[%w_-] job_id safety fallback still decodes without silently dropping (never panics).
+	local fallback_decodes = 0
+	json_decode_hook = function(_s)
+		fallback_decodes += 1
+	end
+	jobs._collect_open_blockers_for_review({
+		task_type = "review",
+		cwd = repo_fixture,
+		review_of = { job_id = "weird\\id", index = 1, version = "v1" },
+	}, "rev-s14-weird")
+	json_decode_hook = nil
+	assert(fallback_decodes >= 150, "non-[%w_-] job_id must safely fall back to decoding")
+
+	-- 14b. Async batch slicing in jobs.launch: <= 10 eligible JSON reads per batch, fresh timer cx used,
+	--      Case 1 + Case 2 injected into review prompt, and non-review sibling starts with zero timer delay.
+	timers = {}
+	local batch_reads = 0
+	local max_batch_reads = 0
+	local batch_unrelated_decodes = 0
+	local timer_batches = 0
+	local last_timer_cx: any = nil
+	local rev_start_cx: any = nil
+	local rev_start_pane: number? = nil
+	local impl_started_before_timer = false
+	local synced_cxs: { any } = {}
+	fs_read_hook = function(path)
+		if
+			string.find(path, jobs_root .. "/", 1, true) == 1
+			and string.match(path, "%.json$") ~= nil
+			and string.match(path, "%-pi%-%d+%.json$") == nil
+		then
+			batch_reads += 1
+		end
+	end
+	json_decode_hook = function(raw_json)
+		if string.find(raw_json, '"job_id":"unrelated-s14-', 1, true) ~= nil then
+			batch_unrelated_decodes += 1
+		end
+	end
+	start_hook = function(start_cx, task_item, pane)
+		if task_item.task_type == "review" then
+			rev_start_cx = start_cx
+			rev_start_pane = pane
+		elseif task_item.task_type == "implement" then
+			impl_started_before_timer = (timer_batches == 0)
+		end
+	end
+	sync_hook = function(sync_cx) table.insert(synced_cxs, sync_cx) end
+
+	local got_s14: any = nil
+	local got_s14_cx: any = nil
+	jobs.launch(
+		fake_cx,
+		{
+			job_id = "rev-s14-async",
+			route_profile = "qualified",
+			tasks = {
+				{
+					bot = "审查Bot",
+					cwd = repo_fixture,
+					prompt = "分批异步审查 impl-s14-v2",
+					task_type = "review",
+					version = "v2",
+					require_hard_readonly = true,
+					review_of = { job_id = "impl-s14-v2", index = 1, version = "v2" },
+				},
+				{
+					bot = "实现Bot",
+					cwd = repo_fixture,
+					prompt = "同批无需扫描的非审查任务",
+					task_type = "implement",
+					version = "v1",
+				},
+			},
+		},
+		"本机用户",
+		"tok-rev-s14-async",
+		function() return true end,
+		function(res, ack_cx)
+			got_s14 = res
+			got_s14_cx = ack_cx
+			return true
+		end
+	)
+	-- Note: batch 1 runs inside store('create'), which also performs jobs.lookup x2 (<= 1 + 1 + 10 reads).
+	assert(batch_reads <= 13, "batch 1 inside store('create') must stay bounded, got " .. tostring(batch_reads))
+	assert(impl_started_before_timer, "non-review sibling must start immediately without waiting for scan timers")
+	assert(#timers == 1, "large .jobs/ dir must schedule async tern.timer continuation")
+	assert(got_s14 == nil, "review task must not respond before async scan finishes")
+	while got_s14 == nil and #timers > 0 do
+		batch_reads = 0
+		timer_batches += 1
+		assert(timer_batches <= 40, "async scan exceeded expected batch count")
+		local entry = table.remove(timers, 1)
+		local fresh_tcx = make_cx("win-1")
+		last_timer_cx = fresh_tcx
+		entry.cb(fresh_tcx)
+		if batch_reads > max_batch_reads then max_batch_reads = batch_reads end
+		if got_s14 == nil then
+			-- Every intermediate timer batch must read strictly <= 10 eligible job JSON files.
+			assert(batch_reads <= 10, "intermediate timer batch exceeded 10-file cap: " .. tostring(batch_reads))
+		end
+	end
+	fs_read_hook = nil
+	json_decode_hook = nil
+	start_hook = nil
+	sync_hook = nil
+
+	assert(got_s14 and got_s14.error == nil, "async review batch failed: " .. tostring(got_s14 and got_s14.error))
+	assert(timer_batches >= 10, "expected >= 10 timer batches for 150+ files, got " .. tostring(timer_batches))
+	assert(max_batch_reads <= 13, "max timer batch reads exceeded bound: " .. tostring(max_batch_reads))
+	assert(
+		batch_unrelated_decodes == 0,
+		"async scan must skip ALL unrelated JSON decodes; got " .. tostring(batch_unrelated_decodes)
+	)
+	assert(rev_start_cx == last_timer_cx, "ctx.start must receive the latest fresh timer cx, never stale create cx")
+	assert(rev_start_cx ~= fake_cx, "ctx.start must not receive stale launch cx")
+	assert(got_s14_cx ~= nil and got_s14_cx ~= fake_cx, "respond must receive fresh await cx")
+	assert(synced_cxs[#synced_cxs] == last_timer_cx, "ctx.sync after timer finish must use latest fresh timer cx")
+	assert(rev_start_pane ~= nil)
+	assert(string.find(launched_prompts[rev_start_pane], "s14c1", 1, true) ~= nil)
+	assert(string.find(launched_prompts[rev_start_pane], "s14c2", 1, true) ~= nil)
+	local s14_status = status_of("rev-s14-async")
+	assert(s14_status.tasks[1].state == "working" and s14_status.tasks[2].state == "working")
+
+	-- 14c. Mid-scan invalidation cases: window change, alive()=false, nil timer cx, and read exception.
+	--      Every case must NOT start a pane, must NOT stay queued, must ack, and ignore duplicate timer fires.
+	local invalidation_cases = {
+		{ name = "win_change", next_cx = function() return make_cx("win-other") end, alive_after = true },
+		{ name = "alive_false", next_cx = function() return make_cx("win-1") end, alive_after = false },
+		{ name = "nil_cx", next_cx = function() return nil end, alive_after = true },
+	}
+	for _, case in invalidation_cases do
+		timers = {}
+		local panes_before = pane_seq
+		local alive_flag = true
+		local got_inv: any = nil
+		local inv_jid = "rev-s14-" .. string.gsub(case.name, "_", "-")
+		jobs.launch(
+			fake_cx,
+			{
+				job_id = inv_jid,
+				route_profile = "qualified",
+				tasks = {
+					{
+						bot = "审查Bot",
+						cwd = repo_fixture,
+						prompt = "中途失效测试 " .. case.name,
+						task_type = "review",
+						version = "v2",
+						require_hard_readonly = true,
+						review_of = { job_id = "impl-s14-v2", index = 1, version = "v2" },
+					},
+				},
+			},
+			"本机用户",
+			"tok-" .. inv_jid,
+			function() return alive_flag end,
+			function(res)
+				got_inv = res
+				return true
+			end
+		)
+		assert(#timers == 1, case.name .. " should schedule timer continuation")
+		local saved_cb = table.remove(timers, 1).cb
+		alive_flag = case.alive_after
+		saved_cb(case.next_cx())
+		-- Fire the same timer callback a second time to verify idempotency.
+		saved_cb(make_cx("win-1"))
+		assert(pane_seq == panes_before, case.name .. " must NOT start any pane")
+		assert(got_inv ~= nil, case.name .. " must ack and not hang")
+		local st_inv = status_of(inv_jid).tasks[1]
+		assert(st_inv.state == "failed", case.name .. " must not stay queued, got " .. tostring(st_inv.state))
+		assert(st_inv.done == true and st_inv.can_retry == true and st_inv.pane == nil)
+	end
+
+	-- Exception during timer scheduling cleanly closes out instead of leaving queued.
+	do
+		timers = {}
+		local panes_before = pane_seq
+		timer_hook = function() error("synthetic timer failure") end
+		local got_err: any = nil
+		jobs.launch(
+			fake_cx,
+			{
+				job_id = "rev-s14-timer-err",
+				route_profile = "qualified",
+				tasks = {
+					{
+						bot = "审查Bot",
+						cwd = repo_fixture,
+						prompt = "调度异常测试",
+						task_type = "review",
+						version = "v2",
+						require_hard_readonly = true,
+						review_of = { job_id = "impl-s14-v2", index = 1, version = "v2" },
+					},
+				},
+			},
+			"本机用户",
+			"tok-rev-s14-timer-err",
+			function() return true end,
+			function(res)
+				got_err = res
+				return true
+			end
+		)
+		timer_hook = nil
+		assert(pane_seq == panes_before, "timer failure must NOT start any pane")
+		assert(got_err ~= nil, "timer failure must ack")
+		local st_err = status_of("rev-s14-timer-err").tasks[1]
+		assert(st_err.state == "failed" and st_err.done == true and st_err.can_retry == true and st_err.pane == nil)
 	end
 end)
 

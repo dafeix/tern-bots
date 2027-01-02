@@ -10,14 +10,25 @@ local ctx: any
 
 function jobs.init(deps: any) ctx = deps end
 
+local JOB_FILE_MAX_BYTES = 16777216
+local BLOCKER_SCAN_BATCH_FILES = 10
+local BLOCKER_SCAN_BATCH_BUDGET_SEC = 0.008
+
+local function read_raw(path: string, limit: number): string?
+	local ok, data = pcall(tern.fs.read, path, limit)
+	return if ok and type(data) == "string" then data else nil
+end
+
 local function read(path: string, limit: number): any
-	local ok, data = pcall(function() return tern.json.decode(tern.fs.read(path, limit)) end)
+	local raw = read_raw(path, limit)
+	if not raw then return nil end
+	local ok, data = pcall(tern.json.decode, raw)
 	return if ok and type(data) == "table" then data else nil
 end
 
 function jobs.lookup(id: string, index: number): (any, any)
 	if type(id) ~= "string" or not id:match("^[%w_-]+$") or type(index) ~= "number" then return nil, nil end
-	local job = read(root .. id .. ".json", 16777216)
+	local job = read(root .. id .. ".json", JOB_FILE_MAX_BYTES)
 	if not job or job.job_id ~= id or type(job.tasks) ~= "table" then return nil, nil end
 	return job, job.tasks[index]
 end
@@ -89,62 +100,118 @@ local function sanitize_blocker_summary(text: any): string
 	return utf8_truncate(clean, 48, 144, 47, 141)
 end
 
-local function collect_open_blockers_for_review(
+type BlockerItem = { id: string, severity: string, summary: string }
+type BlockerCandidate = { ts: number, job_id: string, index: number, task: any, rcpt: delivery.ParsedReceipt }
+type BlockerScanState = {
 	t: any,
-	current_id: string?
-): { { id: string, severity: string, summary: string } }
-	if type(t) ~= "table" or t.task_type ~= "review" or type(t.review_of) ~= "table" then return {} end
-	local impl_jid = t.review_of.job_id
+	current_id: string?,
+	impl_jid: string,
+	impl_idx: number,
+	rework_rev_jid: string?,
+	rework_rev_idx: number?,
+	listed: { string },
+	cursor: number,
+	candidates: { BlockerCandidate },
+}
+
+-- Layer 1 pre-filter: job IDs strictly use [%w_-], which are never JSON-escaped.
+-- Fall back to decoding if an ID contains unexpected characters.
+local function raw_may_mention_job_ids(raw: string, impl_jid: string, rework_rev_jid: string?): boolean
+	if not impl_jid:match("^[%w_-]+$") then return true end
+	if rework_rev_jid and not rework_rev_jid:match("^[%w_-]+$") then return true end
+	if string.find(raw, impl_jid, 1, true) ~= nil then return true end
+	if rework_rev_jid ~= nil and string.find(raw, rework_rev_jid, 1, true) ~= nil then return true end
+	return false
+end
+
+local function needs_blocker_scan(t: any): boolean
+	return type(t) == "table"
+		and t.task_type == "review"
+		and type(t.review_of) == "table"
+		and type(t.review_of.job_id) == "string"
+		and t.review_of.job_id ~= ""
+end
+
+local function new_blocker_scan(t: any, current_id: string?): BlockerScanState?
+	if not needs_blocker_scan(t) then return nil end
+	local impl_jid: string = t.review_of.job_id
 	local impl_idx = tonumber(t.review_of.index) or 1
-	if type(impl_jid) ~= "string" or impl_jid == "" then return {} end
 
 	-- Match Case 1 (previous reviews/verifies of same impl task) and Case 2 (blocked review/verify targeted by impl_task.rework_of).
 	local rework_rev_jid: string? = nil
 	local rework_rev_idx: number? = nil
 	local _, impl_task = jobs.lookup(impl_jid, impl_idx)
 	if type(impl_task) == "table" and type(impl_task.rework_of) == "table" then
-		rework_rev_jid = impl_task.rework_of.job_id
-		rework_rev_idx = tonumber(impl_task.rework_of.index) or 1
+		local rrj = impl_task.rework_of.job_id
+		if type(rrj) == "string" and rrj ~= "" then
+			rework_rev_jid = rrj
+			rework_rev_idx = tonumber(impl_task.rework_of.index) or 1
+		end
 	end
 
 	local ok_list, listed = pcall(tern.fs.list, root)
-	if not ok_list or type(listed) ~= "table" then return {} end
+	if not ok_list or type(listed) ~= "table" then return nil end
 
-	local candidates: { { ts: number, job_id: string, index: number, task: any, rcpt: delivery.ParsedReceipt } } = {}
-	for _, name in listed do
-		if type(name) ~= "string" or not name:match("^[%w_-]+%.json$") or name:match("%-pi%-%d+%.json$") then
-			continue
-		end
-		local jid = string.sub(name, 1, -6)
-		if current_id and jid == current_id then continue end
-		local job_data = read(root .. name, 16777216)
-		if not job_data or job_data.job_id ~= jid or type(job_data.tasks) ~= "table" then continue end
-		for idx, pt in job_data.tasks do
-			if type(pt) ~= "table" or (pt.task_type ~= "review" and pt.task_type ~= "verify") then continue end
-			if t.cwd and pt.cwd and pt.cwd ~= t.cwd then continue end
-			local match_case1 = type(pt.review_of) == "table"
-				and pt.review_of.job_id == impl_jid
-				and (tonumber(pt.review_of.index) or 1) == impl_idx
-			local match_case2 = rework_rev_jid ~= nil and jid == rework_rev_jid and idx == rework_rev_idx
-			if match_case1 or match_case2 then
-				local rcpt = delivery.parse_receipt(pt)
-				if not rcpt.error and #rcpt.blockers > 0 then
-					local ts = tonumber(pt.updated_at)
-						or tonumber(job_data.updated_at)
-						or tonumber(job_data.created_at)
-						or 0
-					table.insert(candidates, { ts = ts, job_id = jid, index = idx, task = pt, rcpt = rcpt })
-				end
+	return {
+		t = t,
+		current_id = current_id,
+		impl_jid = impl_jid,
+		impl_idx = impl_idx,
+		rework_rev_jid = rework_rev_jid,
+		rework_rev_idx = rework_rev_idx,
+		listed = listed,
+		cursor = 1,
+		candidates = {},
+	}
+end
+
+local function scan_blocker_entry(state: BlockerScanState, name: any): boolean
+	if type(name) ~= "string" or not name:match("^[%w_-]+%.json$") or name:match("%-pi%-%d+%.json$") then
+		return false
+	end
+	local jid = string.sub(name, 1, -6)
+	if state.current_id and jid == state.current_id then return false end
+	local raw = read_raw(root .. name, JOB_FILE_MAX_BYTES)
+	if not raw then return true end
+	if not raw_may_mention_job_ids(raw, state.impl_jid, state.rework_rev_jid) then return true end
+	local ok_dec, job_data = pcall(tern.json.decode, raw)
+	if not ok_dec or type(job_data) ~= "table" or job_data.job_id ~= jid or type(job_data.tasks) ~= "table" then
+		return true
+	end
+	local t = state.t
+	local impl_jid = state.impl_jid
+	local impl_idx = state.impl_idx
+	local rework_rev_jid = state.rework_rev_jid
+	local rework_rev_idx = state.rework_rev_idx
+	for idx, pt in job_data.tasks do
+		if type(pt) ~= "table" or (pt.task_type ~= "review" and pt.task_type ~= "verify") then continue end
+		if t.cwd and pt.cwd and pt.cwd ~= t.cwd then continue end
+		local match_case1 = type(pt.review_of) == "table"
+			and pt.review_of.job_id == impl_jid
+			and (tonumber(pt.review_of.index) or 1) == impl_idx
+		local match_case2 = rework_rev_jid ~= nil and jid == rework_rev_jid and idx == rework_rev_idx
+		if match_case1 or match_case2 then
+			local rcpt = delivery.parse_receipt(pt)
+			if not rcpt.error and #rcpt.blockers > 0 then
+				local ts = tonumber(pt.updated_at)
+					or tonumber(job_data.updated_at)
+					or tonumber(job_data.created_at)
+					or 0
+				table.insert(state.candidates, { ts = ts, job_id = jid, index = idx, task = pt, rcpt = rcpt })
 			end
 		end
 	end
+	return true
+end
+
+local function finalize_blocker_scan(candidates: { BlockerCandidate }): { BlockerItem }
 	table.sort(candidates, function(a, b)
 		if a.ts ~= b.ts then return a.ts < b.ts end
 		if a.job_id ~= b.job_id then return a.job_id < b.job_id end
 		return a.index < b.index
 	end)
 
-	local by_id: { [string]: { id: string, severity: string, summary: string } } = {}
+	local by_id: { [string]: BlockerItem } = {}
 	for _, cand in candidates do
 		local is_trusted_resolved = cand.task.task_type == "review"
 			and cand.task.state == "succeeded"
@@ -161,7 +228,7 @@ local function collect_open_blockers_for_review(
 		end
 	end
 
-	local out: { { id: string, severity: string, summary: string } } = {}
+	local out: { BlockerItem } = {}
 	for _, item in by_id do
 		table.insert(out, item)
 	end
@@ -169,8 +236,7 @@ local function collect_open_blockers_for_review(
 	return out
 end
 
-local function format_open_blockers_note(t: any, current_id: string?): string
-	local open = collect_open_blockers_for_review(t, current_id)
+local function format_open_blockers_list(open: { BlockerItem }): string
 	local lines: { string } = {}
 	for _, b in open do
 		if not delivery.is_valid_blocker_id(b.id) then continue end
@@ -184,6 +250,19 @@ local function format_open_blockers_note(t: any, current_id: string?): string
 		"\n- 既有开放阻塞（替代旧复审须在 blockers 中逐个列出以下 ID 并标记 status 为 resolved 或 open，遗漏任一 ID 将无法替代旧阻塞）："
 	)
 	return table.concat(lines, "\n")
+end
+
+local function collect_open_blockers_for_review(t: any, current_id: string?): { BlockerItem }
+	local state = new_blocker_scan(t, current_id)
+	if not state then return {} end
+	for i = 1, #state.listed do
+		scan_blocker_entry(state, state.listed[i])
+	end
+	return finalize_blocker_scan(state.candidates)
+end
+
+local function format_open_blockers_note(t: any, current_id: string?): string
+	return format_open_blockers_list(collect_open_blockers_for_review(t, current_id))
 end
 
 local function append_unique_pane(list: { number }, seen_map: { [number]: boolean }, pane: any)
@@ -1106,6 +1185,144 @@ function jobs.launch(
 		for _, task_rec in job.tasks do
 			if type(task_rec.reuse_pane) == "number" then batch_reserved[task_rec.reuse_pane] = true end
 		end
+		local sync_scan_deadline = os.clock() + BLOCKER_SCAN_BATCH_BUDGET_SEC
+		local function validate_launch_context(run_cx: any)
+			if
+				not run_cx
+				or not alive()
+				or run_cx:window_key() ~= job.window
+				or ctx.session(run_cx) ~= job.session
+				or not ctx.anchor(run_cx, request.anchor)
+			then
+				error("派单窗口或会话已变化")
+			end
+		end
+		local function record_launch_failure(tr: any, t: any, why: any)
+			if tr.attempted then
+				t.pane = tr.pane
+				fail(tr, "lost", "可能已启动，请核对原分块，勿重派：" .. tostring(why))
+			else
+				local fail_patch: any = {
+					state = "failed",
+					done = true,
+					error = tostring(why),
+					not_started = true,
+					can_retry = true,
+					reused = tr.reused == true,
+				}
+				if tr.reuse_fallback_reason then fail_patch.reuse_fallback_reason = tr.reuse_fallback_reason end
+				transition(tr, fail_patch)
+			end
+		end
+		local function start_task(i: number, t: any, tr: any, run_cx: any, open_blockers_note: string)
+			validate_launch_context(run_cx)
+			local cfg, problem, raw_cfg = bots.read_json_for_profile(t.bot, t.route_profile)
+			local lc = launch_configs[i]
+			local re_route = bots.resolve_route(cfg, raw_cfg, request.tasks[i], false, t.profile_id)
+			if
+				problem
+				or re_route.agent ~= t.agent
+				or re_route.read_only_enforcement ~= t.read_only_enforcement
+				or policy.chain_signature(re_route.auto_chain)
+					~= policy.chain_signature(if lc and lc.route then lc.route.auto_chain else nil)
+			then
+				error("配置异常、权限或自动回退路线已变更")
+			end
+			local explicit_pane = t.reuse_pane
+			local auto_reuse = false
+			local selected_pane: number? = explicit_pane
+			local fallback_reason: string? = nil
+			local reuse_hints: { any } = {}
+			local preferred_panes, excluded_panes, linked_jobs, preferred_job_by_pane = resolve_linked_panes(t)
+			if explicit_pane == nil and type(ctx.select_reuse) == "function" then
+				local sel = ctx.select_reuse(
+					run_cx,
+					t,
+					lc,
+					preferred_panes,
+					batch_reserved,
+					excluded_panes,
+					linked_jobs,
+					preferred_job_by_pane
+				)
+				if type(sel) == "table" then
+					reuse_hints = if type(sel.hints) == "table" then sel.hints else {}
+					if sel.eligible and type(sel.pane) == "number" then
+						selected_pane = sel.pane
+						auto_reuse = true
+						batch_reserved[sel.pane] = true
+					elseif type(sel.reason) == "string" and sel.reason ~= "" then
+						fallback_reason = sel.reason
+					end
+				end
+			elseif explicit_pane == nil and policy.is_review_isolation(t) then
+				fallback_reason = "独立审查首轮不自动复用（保持干净独立上下文）"
+			end
+			tr.reuse_fallback_reason = fallback_reason
+			t.reuse_fallback_reason = fallback_reason
+
+			local function make_prompt(is_reused: boolean): string
+				return policy.format_dispatch_prompt(request.tasks[i].prompt, {
+					reused = is_reused,
+					read_only_intent = t.read_only_intent,
+					output_file = t.output_file,
+					job_id = id,
+					index = i,
+					task_type = t.task_type,
+					version = t.version,
+					review_of = t.review_of,
+					verify_of = t.verify_of,
+					open_blockers_note = open_blockers_note,
+				})
+			end
+
+			local did_reuse = false
+			local sid
+			if selected_pane ~= nil then
+				local t_try = table.clone(t)
+				t_try.reuse_pane = selected_pane
+				local ok_reuse, res_sid = pcall(
+					function() return ctx.start(run_cx, t_try, make_prompt(true), request.anchor, tr, lc) end
+				)
+				if ok_reuse then
+					did_reuse = true
+					sid = res_sid
+				elseif auto_reuse and not tr.attempted then
+					batch_reserved[selected_pane] = nil
+					tr.pane = nil
+					fallback_reason = tostring(res_sid)
+					t.reuse_pane = nil
+					sid = ctx.start(run_cx, t, make_prompt(false), request.anchor, tr, lc)
+					did_reuse = false
+				else
+					error(res_sid, 0)
+				end
+			else
+				sid = ctx.start(run_cx, t, make_prompt(false), request.anchor, tr, lc)
+			end
+			tr.reused = did_reuse
+			tr.reuse_fallback_reason = fallback_reason
+			t.reused = did_reuse
+			t.reuse_fallback_reason = fallback_reason
+			t.pane = tr.pane
+			tracks[tr.pane] = tr
+			local start_patch: any = {
+				state = "working",
+				done = false,
+				sid = sid,
+				started_at = os.time(),
+				reused = did_reuse,
+			}
+			if fallback_reason then start_patch.reuse_fallback_reason = fallback_reason end
+			if did_reuse and selected_pane ~= nil then start_patch.reuse_pane = selected_pane end
+			if #reuse_hints > 0 then
+				t.reusable_pane_hint = reuse_hints[1].pane
+				t.reuse_candidates = tern.json.array(reuse_hints)
+				start_patch.reusable_pane_hint = reuse_hints[1].pane
+				start_patch.reuse_candidates = tern.json.array(reuse_hints)
+			end
+			transition(tr, start_patch)
+		end
 		for i, t in job.tasks do
 			local tr: any = {
 				id = id,
@@ -1135,140 +1352,63 @@ function jobs.launch(
 				delivery_rev = 0,
 				ack = function(item, ack_cx) ack(i, item, ack_cx) end,
 			}
-			local ok, why = pcall(function()
-				if
-					not active
-					or not alive()
-					or active:window_key() ~= job.window
-					or ctx.session(active) ~= job.session
-					or not ctx.anchor(active, request.anchor)
-				then
-					error("派单窗口或会话已变化")
-				end
-				local cfg, problem, raw_cfg = bots.read_json_for_profile(t.bot, t.route_profile)
-				local lc = launch_configs[i]
-				local re_route = bots.resolve_route(cfg, raw_cfg, request.tasks[i], false, t.profile_id)
-				if
-					problem
-					or re_route.agent ~= t.agent
-					or re_route.read_only_enforcement ~= t.read_only_enforcement
-					or policy.chain_signature(re_route.auto_chain)
-						~= policy.chain_signature(if lc and lc.route then lc.route.auto_chain else nil)
-				then
-					error("配置异常、权限或自动回退路线已变更")
-				end
-				local explicit_pane = t.reuse_pane
-				local auto_reuse = false
-				local selected_pane: number? = explicit_pane
-				local fallback_reason: string? = nil
-				local reuse_hints: { any } = {}
-				local preferred_panes, excluded_panes, linked_jobs, preferred_job_by_pane = resolve_linked_panes(t)
-				if explicit_pane == nil and type(ctx.select_reuse) == "function" then
-					local sel = ctx.select_reuse(
-						active,
-						t,
-						lc,
-						preferred_panes,
-						batch_reserved,
-						excluded_panes,
-						linked_jobs,
-						preferred_job_by_pane
-					)
-					if type(sel) == "table" then
-						reuse_hints = if type(sel.hints) == "table" then sel.hints else {}
-						if sel.eligible and type(sel.pane) == "number" then
-							selected_pane = sel.pane
-							auto_reuse = true
-							batch_reserved[sel.pane] = true
-						elseif type(sel.reason) == "string" and sel.reason ~= "" then
-							fallback_reason = sel.reason
+			if needs_blocker_scan(t) then
+				-- Layer 2: slice blocker scans across tern.timer ticks so large .jobs/ dirs never hit the 50ms await limit.
+				local scan: BlockerScanState? = nil
+				local scan_initialized = false
+				local settled = false
+				local function step(now_cx: any, is_timer: boolean)
+					if settled then return end
+					local ok, why = pcall(function()
+						validate_launch_context(now_cx)
+						local deadline = if is_timer
+							then os.clock() + BLOCKER_SCAN_BATCH_BUDGET_SEC
+							else sync_scan_deadline
+						if not scan_initialized then
+							if os.clock() >= deadline then return false end
+							scan_initialized = true
+							scan = new_blocker_scan(t, id)
 						end
+						if scan then
+							local processed = 0
+							local listed = scan.listed
+							while scan.cursor <= #listed do
+								if processed >= BLOCKER_SCAN_BATCH_FILES or os.clock() >= deadline then return false end
+								local name = listed[scan.cursor]
+								scan.cursor += 1
+								if scan_blocker_entry(scan, name) then
+									processed += 1
+								end
+							end
+						end
+						local note = if scan
+							then format_open_blockers_list(finalize_blocker_scan(scan.candidates))
+							else ""
+						settled = true
+						start_task(i, t, tr, now_cx, note)
+						return true
+					end)
+					if not ok then
+						settled = true
+						record_launch_failure(tr, t, why)
+						if is_timer and now_cx then ctx.sync(now_cx) end
+						return
 					end
-				elseif explicit_pane == nil and policy.is_review_isolation(t) then
-					fallback_reason = "独立审查首轮不自动复用（保持干净独立上下文）"
-				end
-				tr.reuse_fallback_reason = fallback_reason
-				t.reuse_fallback_reason = fallback_reason
-
-				local open_blockers_note = if t.task_type == "review" then format_open_blockers_note(t, id) else ""
-				local function make_prompt(is_reused: boolean): string
-					return policy.format_dispatch_prompt(request.tasks[i].prompt, {
-						reused = is_reused,
-						read_only_intent = t.read_only_intent,
-						output_file = t.output_file,
-						job_id = id,
-						index = i,
-						task_type = t.task_type,
-						version = t.version,
-						review_of = t.review_of,
-						verify_of = t.verify_of,
-						open_blockers_note = open_blockers_note,
-					})
-				end
-
-				local did_reuse = false
-				local sid
-				if selected_pane ~= nil then
-					local t_try = table.clone(t)
-					t_try.reuse_pane = selected_pane
-					local ok_reuse, res_sid = pcall(
-						function() return ctx.start(active, t_try, make_prompt(true), request.anchor, tr, lc) end
-					)
-					if ok_reuse then
-						did_reuse = true
-						sid = res_sid
-					elseif auto_reuse and not tr.attempted then
-						batch_reserved[selected_pane] = nil
-						tr.pane = nil
-						fallback_reason = tostring(res_sid)
-						t.reuse_pane = nil
-						sid = ctx.start(active, t, make_prompt(false), request.anchor, tr, lc)
-						did_reuse = false
-					else
-						error(res_sid, 0)
+					if why == true then
+						if is_timer and now_cx then ctx.sync(now_cx) end
+						return
 					end
-				else
-					sid = ctx.start(active, t, make_prompt(false), request.anchor, tr, lc)
+					local scheduled, sched_err = pcall(tern.timer, 1, function(next_cx: any) step(next_cx, true) end)
+					if not scheduled then
+						settled = true
+						record_launch_failure(tr, t, "无法调度阻塞扫描分批任务：" .. tostring(sched_err))
+						if is_timer and now_cx then ctx.sync(now_cx) end
+					end
 				end
-				tr.reused = did_reuse
-				tr.reuse_fallback_reason = fallback_reason
-				t.reused = did_reuse
-				t.reuse_fallback_reason = fallback_reason
-				t.pane = tr.pane
-				tracks[tr.pane] = tr
-				local start_patch: any = {
-					state = "working",
-					done = false,
-					sid = sid,
-					started_at = os.time(),
-					reused = did_reuse,
-				}
-				if fallback_reason then start_patch.reuse_fallback_reason = fallback_reason end
-				if did_reuse and selected_pane ~= nil then start_patch.reuse_pane = selected_pane end
-				if #reuse_hints > 0 then
-					t.reusable_pane_hint = reuse_hints[1].pane
-					t.reuse_candidates = tern.json.array(reuse_hints)
-					start_patch.reusable_pane_hint = reuse_hints[1].pane
-					start_patch.reuse_candidates = tern.json.array(reuse_hints)
-				end
-				transition(tr, start_patch)
-			end)
-			if not ok then
-				if tr.attempted then
-					t.pane = tr.pane
-					fail(tr, "lost", "可能已启动，请核对原分块，勿重派：" .. tostring(why))
-				else
-					local fail_patch: any = {
-						state = "failed",
-						done = true,
-						error = tostring(why),
-						not_started = true,
-						can_retry = true,
-						reused = tr.reused == true,
-					}
-					if tr.reuse_fallback_reason then fail_patch.reuse_fallback_reason = tr.reuse_fallback_reason end
-					transition(tr, fail_patch)
-				end
+				step(active, false)
+			else
+				local ok, why = pcall(function() start_task(i, t, tr, active, "") end)
+				if not ok then record_launch_failure(tr, t, why) end
 			end
 		end
 		if active then ctx.sync(active) end
