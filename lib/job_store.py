@@ -56,6 +56,21 @@ PI_SUFFIX = re.compile(r"-pi-[0-9]+$", re.IGNORECASE)
 MAX_JOB = 16 * 1024 * 1024
 MAX_ARTIFACT = 2 * 1024 * 1024
 MAX_TASKS = 8
+COMPACT_MIN_CHARS = 1200
+COMPACT_MIN_LINES = 24
+COMPACT_HEAD_LINES = 5
+COMPACT_TAIL_LINES = 4
+COMPACT_MAX_KEY_LINES = 16
+COMPACT_LINE_MAX_CHARS = 400
+TERN_DELIVERY_HEADER = re.compile(r"```tern-delivery[ \t]*\r?\n")
+COMPACT_CRITICAL_LINE = re.compile(
+    r"(?i)(?:阻塞|中风险|高风险|失败|(?<![A-Za-z])error(?![A-Za-z])|exception|traceback|fatal|review_blocked)"
+)
+COMPACT_IMPORTANT_LINE = re.compile(
+    r"(?i)(?:(?<![A-Za-z])commit(?![A-Za-z])|验证|未测项|剩余风险|结论|pending_verification|"
+    r"(?<![A-Za-z])passed(?![A-Za-z])|(?<![A-Za-z])failed(?![A-Za-z]))"
+)
+COMPACT_HEADING_LINE = re.compile(r"^#{1,6}\s")
 
 # Prompts aren't needed for recovery. Redact common credential forms in agent
 # output before persistence as well as when exporting an old result via CLI.
@@ -79,6 +94,81 @@ def safe_output(text, token):
     text = PRIVATE_BLOCK.sub("[已脱敏]", text)
     text = CREDENTIAL.sub("[已脱敏]", text)
     return text.replace(token, "[已脱敏]") if nonempty(token) else text
+
+
+def compact_text(text):
+    """Build a smaller summary of already-scrubbed text, preserving full tern-delivery blocks.
+
+    Returns (result_text, truncated, orig_bytes, orig_lines). Fail-open on any error or when
+    the summary is not strictly smaller in UTF-8 bytes than the input.
+    """
+    orig_bytes = len(text.encode("utf-8"))
+    orig_lines = len(text.splitlines())
+    if len(text) <= COMPACT_MIN_CHARS and orig_lines <= COMPACT_MIN_LINES:
+        return text, False, orig_bytes, orig_lines
+    try:
+        blocks = []
+        body_parts = []
+        pos = 0
+        while True:
+            match = TERN_DELIVERY_HEADER.search(text, pos)
+            if match is None:
+                break
+            # The header newline cannot double as the closing fence newline; unclosed fence fails open.
+            close = text.find("\n```", match.end())
+            if close < 0:
+                return text, False, orig_bytes, orig_lines
+            body_parts.append(text[pos:match.start()])
+            end = close + 4
+            blocks.append(text[match.start():end])
+            pos = end
+        body_parts.append(text[pos:])
+        body = "\n".join(part for part in body_parts if part)
+        lines = body.splitlines()
+
+        if lines:
+            head_idxs = set(range(min(COMPACT_HEAD_LINES, len(lines))))
+            tail_start = max(0, len(lines) - COMPACT_TAIL_LINES)
+            tail_idxs = set(range(tail_start, len(lines)))
+            fixed = head_idxs | tail_idxs
+
+            candidates = []
+            for idx, line in enumerate(lines):
+                if idx in fixed or not line.strip():
+                    continue
+                if COMPACT_CRITICAL_LINE.search(line):
+                    candidates.append((0, idx))
+                elif COMPACT_IMPORTANT_LINE.search(line):
+                    candidates.append((1, idx))
+                elif COMPACT_HEADING_LINE.search(line):
+                    candidates.append((2, idx))
+            candidates.sort()
+            key_idxs = {idx for _, idx in candidates[:COMPACT_MAX_KEY_LINES]}
+            selected = sorted(fixed | key_idxs)
+
+            rendered = []
+            prev_idx = None
+            for idx in selected:
+                if prev_idx is not None and idx > prev_idx + 1:
+                    rendered.append(f"...（省略 {idx - prev_idx - 1} 行）...")
+                line = lines[idx]
+                if len(line) > COMPACT_LINE_MAX_CHARS:
+                    line = line[:COMPACT_LINE_MAX_CHARS] + "…"
+                rendered.append(line)
+                prev_idx = idx
+            summary = "\n".join(rendered)
+        else:
+            summary = ""
+
+        if blocks:
+            blocks_text = "\n\n".join(blocks)
+            summary = f"{summary}\n\n{blocks_text}" if summary else blocks_text
+
+        if len(summary.encode("utf-8")) < orig_bytes:
+            return summary, True, orig_bytes, orig_lines
+    except Exception:
+        pass
+    return text, False, orig_bytes, orig_lines
 
 
 def has_secret(text, token):
@@ -1379,7 +1469,7 @@ class Store:
                         jobs.append(job)
         return {"jobs": jobs}
 
-    def describe(self, directory, job):
+    def describe(self, directory, job, compact=False):
         """Export result fields, not the write token, prompts, or arbitrary metadata."""
         token = job.get("token")
 
@@ -1533,22 +1623,37 @@ class Store:
                         # Keep unsafe/unreadable paths out of the output as well.
                         del visible["output_file"]
                         visible["artifact_unavailable"] = True
+            # Compact mode only summarizes when a safe, readable output_file exists for fallback.
+            if compact and visible.get("artifact_exists") is True and visible.get("output_file"):
+                if isinstance(visible.get("artifact"), str):
+                    summary, truncated, orig_bytes, orig_lines = compact_text(visible["artifact"])
+                    if truncated:
+                        visible["artifact"] = summary
+                        visible["artifact_truncated"] = True
+                        visible["artifact_bytes"] = orig_bytes
+                        visible["artifact_lines"] = orig_lines
+                if isinstance(visible.get("reply"), str):
+                    summary, truncated, orig_bytes, _ = compact_text(visible["reply"])
+                    if truncated:
+                        visible["reply"] = summary
+                        visible["reply_truncated"] = True
+                        visible["reply_bytes"] = orig_bytes
             tasks.append(visible)
         state = batch_state(tasks)
         view.update(tasks=tasks, state=state, done=state in TERMINAL)
         return view
 
-    def status(self, jid, timeout=None):
+    def status(self, jid, timeout=None, compact=False):
         if timeout is None:
             with self.locked() as directory:
-                return self.describe(directory, self.load(directory, jid)), 0
+                return self.describe(directory, self.load(directory, jid), compact=compact), 0
 
         deadline = time.monotonic() + timeout
         while True:
             with self.locked() as directory:
                 job = self.load(directory, jid)
                 if all(task_state(job, t) in TERMINAL for t in job["tasks"]):
-                    view = self.describe(directory, job)
+                    view = self.describe(directory, job, compact=compact)
                     return view, 0 if view["state"] == "succeeded" else 3
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1558,7 +1663,7 @@ class Store:
         # Linearize the last read and keep marker with helper writes. No job state
         # changes, no redispatch, and never truncate an existing path.
         with self.locked(exclusive=True) as directory:
-            view = self.describe(directory, self.load(directory, jid))
+            view = self.describe(directory, self.load(directory, jid), compact=compact)
             if view["done"]:
                 return view, 0 if view["state"] == "succeeded" else 3
             name = jid + ".keep-panes"
@@ -1606,6 +1711,20 @@ def batch_state(tasks):
     return next(state for state in order if state in states)
 
 
+def parse_view_args(raw_args):
+    positional = []
+    mode = None
+    for arg in raw_args:
+        if arg in ("--compact", "--full"):
+            require(mode is None, "不能同时或重复指定 --compact/--full")
+            mode = arg
+        elif arg.startswith("-"):
+            raise JobError(f"无效的参数：{arg}")
+        else:
+            positional.append(arg)
+    return positional, mode == "--compact"
+
+
 def main(args):
     try:
         store = Store()
@@ -1627,14 +1746,18 @@ def main(args):
             else:
                 result = store.mutate(op, request)
             code = 0
-        elif op == "status" and len(args) == 2:
-            result, code = store.status(args[1])
-        elif op == "wait" and len(args) == 3:
-            timeout = args[2]
+        elif op == "status":
+            positional, compact = parse_view_args(args[1:])
+            require(len(positional) == 1, "无效的 job_store 操作或参数")
+            result, code = store.status(positional[0], compact=compact)
+        elif op == "wait":
+            positional, compact = parse_view_args(args[1:])
+            require(len(positional) == 2, "无效的 job_store 操作或参数")
+            timeout = positional[1]
             require(timeout.isascii() and timeout.isdecimal(), "timeout 须为 1–3600 秒")
             timeout = timeout.lstrip("0")
             require(1 <= len(timeout) <= 4 and 1 <= int(timeout) <= 3600, "timeout 须为 1–3600 秒")
-            result, code = store.status(args[1], int(timeout))
+            result, code = store.status(positional[0], int(timeout), compact=compact)
         elif op == "uuid" and len(args) == 1:
             result, code = "job-" + str(uuid.uuid4()), 0
         else:
