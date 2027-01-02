@@ -620,6 +620,84 @@ test("extract_receipt_envelope keeps strict fence priority and supports restrict
 	assert(e_nil == nil and err_nil == nil)
 	local e_empty, err_empty = delivery.extract_receipt_envelope("", "job-6092afd3", 1, "v1", decode_json)
 	assert(e_empty == nil and err_empty == nil)
+
+	-- 9. EOF unclosed receipt with trailing OMP/AGY usage footer strips exactly one footer.
+	local footer_valid_cases = {
+		{
+			label = "OMP short duration",
+			footer = "\n·\n4.3s · 8.2K tok · $0.02 this turn",
+		},
+		{
+			label = "OMP minute duration",
+			footer = "\n·\n3m6s · 81K tok · $0.22 this turn",
+		},
+		{
+			label = "OMP hour duration without cost and trailing whitespace",
+			footer = "\n·\n1h2m3s · 1.2M tok · this turn  \n",
+		},
+		{
+			label = "OMP CRLF footer",
+			footer = "\r\n·\r\n4.3s · 8.2K tok · $0.02 this turn\r\n",
+		},
+		{
+			label = "AGY full usage footer",
+			footer = "\n·\n本轮 7m 20s · 5.2M tok · 137.2 tok/s · 09:27 AM",
+		},
+		{
+			label = "AGY minimal usage footer",
+			footer = "\n·\n本轮 12.5s · 900 tok",
+		},
+	}
+	for _, item in footer_valid_cases do
+		local text = "前置说明\n```tern-delivery\n" .. valid_json .. item.footer
+		local env, err = delivery.extract_receipt_envelope(text, "job-6092afd3", 1, "v1", decode_json)
+		assert(
+			err == nil and env ~= nil and env.status == "review_blocked",
+			"valid footer should parse: " .. item.label
+		)
+		assert(env.job_id == "job-6092afd3" and env.next_owner == "dispatcher", "fields preserved: " .. item.label)
+	end
+
+	-- Footer stripping still enforces full envelope validation.
+	local bad_footer_payload = serde.encode("json", {
+		schema = "tern-delivery/v1",
+		job_id = "job-wrong",
+		index = 1,
+		version = "v1",
+		status = "passed",
+	})
+	local bf_env, bf_err = delivery.extract_receipt_envelope(
+		"```tern-delivery\n" .. bad_footer_payload .. "\n·\n4.3s · 8.2K tok · $0.02 this turn",
+		"job-6092afd3",
+		1,
+		"v1",
+		decode_json
+	)
+	assert(bf_env == nil and bf_err ~= nil, "EOF footer strip must still reject mismatched job_id")
+
+	-- 10. Reject dot separator followed by prose, extra lines, malformed stats, or repeated footers.
+	local footer_reject_cases = {
+		"```tern-delivery\n" .. valid_json .. "\n·\n补充说明",
+		"```tern-delivery\n" .. valid_json .. "\n·\n好的",
+		"```tern-delivery\n" .. valid_json .. "\n·\n4.3s · 8.2K tok · $0.02 this turn\n额外散文",
+		"```tern-delivery\n"
+			.. valid_json
+			.. "\n·\n本轮 7m 20s · 5.2M tok · 137.2 tok/s · 09:27 AM\n额外散文",
+		"```tern-delivery\n" .. valid_json .. "\n·\n4.3s · 8.2K tok · 顺便说 this turn",
+		"```tern-delivery\n" .. valid_json .. "\n·\n本轮 7m 20s · 5.2M tok · 补充说明",
+		"```tern-delivery\n" .. valid_json .. "\n·\n4.3s · 8.2K tok · $0.02 this turn {end}",
+		"```tern-delivery\n" .. valid_json .. "\n  ·  \n4.3s · 8.2K tok · $0.02 this turn",
+		"```tern-delivery\n"
+			.. valid_json
+			.. "\n·\n4.3s · 8.2K tok · $0.02 this turn\n·\n4.3s · 8.2K tok · $0.02 this turn",
+		"```tern-delivery\n"
+			.. string.sub(valid_json, 1, #valid_json - 5)
+			.. "\n·\n4.3s · 8.2K tok · $0.02 this turn",
+	}
+	for _, case in footer_reject_cases do
+		local env, err = delivery.extract_receipt_envelope(case, "job-6092afd3", 1, "v1", decode_json)
+		assert(env == nil and err == nil, "invalid footer/prose must return nil, nil: " .. case)
+	end
 end)
 
 print("delivery tests passed: " .. tostring(passed))
