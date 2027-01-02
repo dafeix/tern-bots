@@ -5,7 +5,8 @@ set -euo pipefail
 args=()
 auth_overlay=
 overlay=${TERN_BOT_HINDSIGHT_CONFIG-}
-env_file=${TERN_BOT_HINDSIGHT_ENV-}
+# Default to the local Hindsight env so a launch that skips ~/.zprofile still authenticates; an explicit empty value opts out.
+env_file=${TERN_BOT_HINDSIGHT_ENV-$HOME/hindsight/hindsight.env}
 if [[ -n $overlay ]]; then
   token=
   if [[ -n $env_file && -r $env_file ]]; then
