@@ -243,6 +243,134 @@ local explicit_task: any = {
 local sel_exp = policy.select_reuse_candidate(explicit_task, base_req, { c_old }, { 10 }, nil, nil)
 assert(sel_exp.eligible == false and sel_exp.pane == nil)
 
+-- 1h. M2: Phase 2 pool filtering by lineage / task_type, and Phase 1 job_id mismatch guard.
+do
+	-- Verify task MUST NOT fall back to implement, review, chat, or unknown task_type panes.
+	local ver_task: any = {
+		bot = "验证员",
+		task_type = "verify",
+		review_of = { job_id = "impl-v1", index = 1, version = "v1" },
+		verify_of = { job_id = "rev-v1", index = 1, version = "v1", attempt = 1 },
+	}
+	local ver_req: any = {
+		bot = "验证员",
+		cwd = "/repo",
+		agent = "omp",
+		readOnly = true,
+		profile_id = "prof-1",
+		expected_model = "model-a",
+		auto_fallback_enabled = false,
+		auto_chain = {},
+		effective_mcp_policy = "disabled",
+	}
+	local c_impl_same_bot = make_cand({
+		live = { pane = 50, bot = "验证员" },
+		meta = {
+			bot = "验证员",
+			job_id = "unrelated-impl",
+			task_type = "implement",
+			policy = { agent = "omp", readOnly = true, model = "model-a" },
+		},
+	})
+	local s_ver_impl = policy.select_reuse_candidate(
+		ver_task,
+		ver_req,
+		{ c_impl_same_bot },
+		nil,
+		nil,
+		nil,
+		{ ["rev-v1"] = true },
+		nil
+	)
+	assert(s_ver_impl.pane == nil, "verify must never fall back to implement pane")
+	assert(
+		type(s_ver_impl.reason) == "string" and string.find(s_ver_impl.reason, "实现任务分块", 1, true) ~= nil,
+		"verify fallback reason explains implement rejection"
+	)
+
+	-- Rework task MUST NOT fall back to unrelated review/chat/unknown task_type panes.
+	local c_rev_pool = make_cand({
+		live = { pane = 51 },
+		meta = { job_id = "unrelated-rev", task_type = "review" },
+	})
+	local s_rwk_rev = policy.select_reuse_candidate(
+		rework_task,
+		base_req,
+		{ c_rev_pool },
+		nil,
+		nil,
+		nil,
+		{ ["impl-v1"] = true },
+		nil
+	)
+	assert(s_rwk_rev.pane == nil, "rework must never fall back to review pane")
+	assert(
+		type(s_rwk_rev.reason) == "string" and string.find(s_rwk_rev.reason, "同类型分块", 1, true) ~= nil,
+		"rework fallback reason explains task_type rejection"
+	)
+
+	local c_untyped_pool = make_cand({
+		live = { pane = 52 },
+		meta = { job_id = "unrelated-legacy" },
+	})
+	c_untyped_pool.meta.task_type = nil
+	local s_rwk_untyped = policy.select_reuse_candidate(
+		rework_task,
+		base_req,
+		{ c_untyped_pool },
+		nil,
+		nil,
+		nil,
+		{ ["impl-v1"] = true },
+		nil
+	)
+	assert(s_rwk_untyped.pane == nil, "rework must not fall back to unrelated untyped pane")
+	assert(type(s_rwk_untyped.reason) == "string", "rework untyped fallback records reason")
+
+	-- Phase 2 prefers lineage job_id over newer non-lineage same-task_type pane.
+	local c_lineage = make_cand({
+		live = { pane = 60, state_ts = 1000 },
+		meta = { job_id = "impl-v1", task_type = "implement" },
+	})
+	local c_other_impl = make_cand({
+		live = { pane = 61, state_ts = 9999 },
+		meta = { job_id = "other-impl", task_type = "implement" },
+	})
+	local s_pref_lin = policy.select_reuse_candidate(
+		rework_task,
+		base_req,
+		{ c_lineage, c_other_impl },
+		nil,
+		nil,
+		nil,
+		{ ["impl-v1"] = true },
+		nil
+	)
+	assert(s_pref_lin.pane == 60, "Phase 2 prefers linked lineage job over newer unrelated implement pane")
+
+	-- Phase 1 rejects preferred pane when meta.job_id is present and mismatches expected job_id (recycled pane ID),
+	-- and Phase 2 MUST NOT re-pick that same rejected pane even if task_type matches!
+	local c_recycled = make_cand({
+		live = { pane = 20 },
+		meta = { job_id = "recycled-other-job", task_type = "implement" },
+	})
+	local s_mismatch = policy.select_reuse_candidate(
+		rework_task,
+		base_req,
+		{ c_recycled },
+		{ 20 },
+		nil,
+		nil,
+		{ ["impl-v1"] = true },
+		{ [20] = "impl-v1" }
+	)
+	assert(s_mismatch.pane == nil, "Phase 1 must reject recycled pane with mismatched meta.job_id")
+	assert(
+		type(s_mismatch.reason) == "string" and string.find(s_mismatch.reason, "不符", 1, true) ~= nil,
+		"Phase 1 mismatch reason recorded"
+	)
+end
+
 -- ============================================================================
 -- 2. Pure unit tests: policy.format_dispatch_prompt (cold vs reused)
 -- ============================================================================
@@ -284,20 +412,26 @@ local reuse_ro = policy.format_dispatch_prompt("审查版本 v2.1。", {
 	review_of = { job_id = "impl-1", index = 1, version = "v2.1" },
 	open_blockers_note = "\n- 既有开放阻塞：\n  - b1（high）：空值检查缺失",
 })
-assert(#reuse_ro < #cold_ro, "reused review prompt must be strictly shorter than cold start")
+local EXACT_RO_CONTRACT =
+	"【只读派单契约】禁止创建、修改、删除任何文件或执行写入操作；直接回复完整结论，无需写文件。"
+assert(#reuse_ro < #cold_ro, "reused review prompt compacts non-safety boilerplate")
+assert(string.find(cold_ro, EXACT_RO_CONTRACT, 1, true) ~= nil, "cold review keeps exact readonly contract")
+assert(string.find(reuse_ro, EXACT_RO_CONTRACT, 1, true) ~= nil, "reused review keeps exact readonly contract")
 assert(
-	string.find(cold_ro, "【只读派单契约】禁止创建、修改、删除", 1, true) ~= nil,
-	"cold review keeps marker"
+	string.find(cold_ro, "【交付回执契约】终态回复末尾须附单个", 1, true) ~= nil,
+	"cold review keeps receipt wording"
 )
-assert(string.find(cold_ro, "【交付回执契约】", 1, true) ~= nil, "cold review keeps receipt marker")
+assert(
+	string.find(reuse_ro, "【交付回执契约·复用】终态回复末尾须附单个", 1, true) ~= nil,
+	"reused review keeps 须 and 终态回复末尾"
+)
 assert(string.find(cold_ro, "\n- job_id:", 1, true) == nil, "cold review drops redundant job_id bullet")
 for _, required_token in
 	{
 		"审查版本 v2.1。",
-		"只读",
-		"禁止创建/修改/删除文件",
-		"不写产物",
-		"直接回复",
+		EXACT_RO_CONTRACT,
+		"终态回复末尾",
+		"须附单个",
 		"tern-delivery",
 		"不含密钥",
 		'"job_id":"rev-1"',
@@ -334,6 +468,8 @@ local reuse_ver = policy.format_dispatch_prompt("实测验证版本 v2.1。", {
 	verify_of = { job_id = "rev-1", index = 1, version = "v2.1", attempt = 2 },
 })
 assert(#reuse_ver < #cold_ver, "reused verify prompt must be strictly shorter than cold start")
+assert(string.find(reuse_ver, EXACT_RO_CONTRACT, 1, true) ~= nil, "reused verify keeps exact readonly contract")
+assert(string.find(reuse_ver, "终态回复末尾须附单个", 1, true) ~= nil, "reused verify keeps receipt wording")
 assert(string.find(reuse_ver, "runtime_test_result", 1, true) ~= nil, "verify schema retained")
 assert(string.find(reuse_ver, "attempt 2", 1, true) ~= nil, "verify attempt ref retained")
 
@@ -341,8 +477,8 @@ local cold_sync =
 	policy.format_dispatch_prompt("问个问题", { reused = false, read_only_intent = true, sync = true })
 local reuse_sync =
 	policy.format_dispatch_prompt("问个问题", { reused = true, read_only_intent = true, sync = true })
-assert(#reuse_sync < #cold_sync, "reused sync read-only prompt must be shorter than cold start")
-assert(string.find(reuse_sync, "不写产物", 1, true) ~= nil, "sync reused keeps no-artifact contract")
+assert(reuse_sync == cold_sync, "sync read-only contract must be identical for reused and cold")
+assert(string.find(reuse_sync, EXACT_RO_CONTRACT, 1, true) ~= nil, "sync reused keeps exact readonly contract")
 
 -- ============================================================================
 -- 3. End-to-end integration: team-jobs.luau + real job_store.py persistence
@@ -438,7 +574,16 @@ local ok_e2e, err_e2e = pcall(function()
 		anchor = function() return true end,
 		matches = function() return true end,
 		saved = function() end,
-		select_reuse = function(_cx, t, lc, preferred_panes, batch_reserved, excluded_panes)
+		select_reuse = function(
+			_cx,
+			t,
+			lc,
+			preferred_panes,
+			batch_reserved,
+			excluded_panes,
+			linked_jobs,
+			preferred_job_by_pane
+		)
 			return policy.select_reuse_candidate(t, {
 				bot = t.bot,
 				cwd = t.cwd,
@@ -451,7 +596,7 @@ local ok_e2e, err_e2e = pcall(function()
 				auto_fallback_enabled = lc.route.auto_fallback_enabled,
 				auto_chain = lc.route.auto_chain,
 				effective_mcp_policy = lc.route.effective_mcp_policy,
-			}, live_cands, preferred_panes, batch_reserved, excluded_panes)
+			}, live_cands, preferred_panes, batch_reserved, excluded_panes, linked_jobs, preferred_job_by_pane)
 		end,
 		start = function(_cx, t, prompt, _anchor, tr, _lc)
 			if t.reuse_pane ~= nil then
@@ -838,10 +983,34 @@ local ok_e2e, err_e2e = pcall(function()
 	)
 	assert(ver_res.results[1].pane == 401, "verify_of picks verifier pane 401, never impl 201 or rev 301")
 	assert(
-		string.find(start_calls[#start_calls].prompt, "【只读派单契约·复用】", 1, true) ~= nil
-			and string.find(start_calls[#start_calls].prompt, "【交付回执契约·复用】", 1, true) ~= nil,
-		"reused verify uses compacted prompt with safety boundaries"
+		string.find(start_calls[#start_calls].prompt, EXACT_RO_CONTRACT, 1, true) ~= nil
+			and string.find(
+					start_calls[#start_calls].prompt,
+					"【交付回执契约·复用】终态回复末尾须附单个",
+					1,
+					true
+				)
+				~= nil,
+		"reused verify keeps exact readonly contract and compacted receipt boilerplate"
 	)
+
+	-- 3g. M2: resolve_linked_panes excludes implementer pane via verify_of -> rev_task.review_of even with same bot and omitted review_of.
+	local pref_v, excl_v, lin_v, pref_jid_v = jobs._resolve_linked_panes({
+		bot = "铁柱",
+		task_type = "verify",
+		verify_of = { job_id = "rev-pass", index = 1, version = "v1", attempt = 1 },
+	})
+	assert(excl_v[201] == true, "verify_of must exclude impl pane 201 via rev_task.review_of even for same bot")
+	assert(excl_v[301] == true, "verify_of must exclude different-bot reviewer pane 301")
+	assert(#pref_v == 0 and next(lin_v) == nil and next(pref_jid_v) == nil, "no preferred pane for unrelated bot")
+
+	local pref_r, excl_r, lin_r, pref_jid_r = jobs._resolve_linked_panes({
+		bot = "铁柱",
+		task_type = "implement",
+		rework_of = { job_id = "rev-v1", index = 1, version = "v1" },
+	})
+	assert(pref_r[1] == 201 and pref_jid_r[201] == "impl-v1", "rework_of binds expected job_id for pane 201")
+	assert(lin_r["impl-v1"] == true and excl_r[301] == true, "rework_of populates linked_jobs and excludes reviewer")
 
 	-- 3f. job_store rejects invalid reused type and scrubs secret in reuse_fallback_reason.
 	local bad_create = process.exec("python3", { "-I", process.cwd .. "/lib/job_store.py", "create" }, {

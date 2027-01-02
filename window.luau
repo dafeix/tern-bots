@@ -1331,7 +1331,9 @@ local function select_reuse_for_task(
 	explicit_model: string?,
 	preferred_panes: { number }?,
 	batch_reserved: { [number]: boolean }?,
-	excluded_panes: { [number]: boolean }?
+	excluded_panes: { [number]: boolean }?,
+	linked_job_ids: { [string]: boolean }?,
+	preferred_job_by_pane: { [number]: string }?
 ): policy.ReuseSelection
 	local target_cwd = task.cwd or bots.dir(task.bot)
 	local expected_policy = {
@@ -1371,7 +1373,7 @@ local function select_reuse_for_task(
 		auto_fallback_enabled = route.auto_fallback_enabled,
 		auto_chain = route.auto_chain,
 		effective_mcp_policy = route.effective_mcp_policy,
-	}, candidates, preferred_panes, batch_reserved, excluded_panes)
+	}, candidates, preferred_panes, batch_reserved, excluded_panes, linked_job_ids, preferred_job_by_pane)
 end
 
 jobs.init({
@@ -1383,7 +1385,16 @@ jobs.init({
 		return meta and meta.identity == tr.identity and meta.bot == tr.bot and meta.job_id == tr.id
 	end,
 	saved = dispatch_result_saved,
-	select_reuse = function(cx, t, launch_cfg, preferred_panes, batch_reserved, excluded_panes)
+	select_reuse = function(
+		cx,
+		t,
+		launch_cfg,
+		preferred_panes,
+		batch_reserved,
+		excluded_panes,
+		linked_job_ids,
+		preferred_job_by_pane
+	)
 		if not launch_cfg then return nil end
 		return select_reuse_for_task(
 			cx,
@@ -1394,7 +1405,9 @@ jobs.init({
 			t.explicit_model,
 			preferred_panes,
 			batch_reserved,
-			excluded_panes
+			excluded_panes,
+			linked_job_ids,
+			preferred_job_by_pane
 		)
 	end,
 	start = function(cx, t, prompt, anchor, tr, launch_cfg)
@@ -2078,9 +2091,20 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 						table.insert(reasons, r_why or "目标分块不可复用")
 					end
 				end
-				local pref_panes, excl_panes = jobs._resolve_linked_panes(task)
-				local sel =
-					select_reuse_for_task(cx, task, cfg, route, eff_pid, task.model, pref_panes, nil, excl_panes)
+				local pref_panes, excl_panes, linked_jobs, pref_job_by_pane = jobs._resolve_linked_panes(task)
+				local sel = select_reuse_for_task(
+					cx,
+					task,
+					cfg,
+					route,
+					eff_pid,
+					task.model,
+					pref_panes,
+					nil,
+					excl_panes,
+					linked_jobs,
+					pref_job_by_pane
+				)
 				if not allowed then all_allowed = false end
 				table.insert(checks, {
 					index = i,
@@ -2328,7 +2352,7 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 					local auto_reuse = false
 					local fallback_reason: string? = nil
 					if selected_pane == nil then
-						local pref_panes, excl_panes = jobs._resolve_linked_panes(task)
+						local pref_panes, excl_panes, linked_jobs, pref_job_by_pane = jobs._resolve_linked_panes(task)
 						local sel = select_reuse_for_task(
 							lcx,
 							task,
@@ -2338,7 +2362,9 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 							task.model,
 							pref_panes,
 							sync_batch_reserved,
-							excl_panes
+							excl_panes,
+							linked_jobs,
+							pref_job_by_pane
 						)
 						if sel.eligible and type(sel.pane) == "number" then
 							selected_pane = sel.pane

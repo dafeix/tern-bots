@@ -194,36 +194,72 @@ local function append_unique_pane(list: { number }, seen_map: { [number]: boolea
 end
 
 -- Resolves linked original task panes for rework_of / verify_of while isolating review_of/verify from implementer panes.
-local function resolve_linked_panes(t: any): ({ number }, { [number]: boolean })
+local function resolve_linked_panes(
+	t: any
+): ({ number }, { [number]: boolean }, { [string]: boolean }, { [number]: string })
 	local preferred: { number } = {}
 	local seen_pref: { [number]: boolean } = {}
 	local excluded: { [number]: boolean } = {}
-	if type(t) ~= "table" then return preferred, excluded end
+	local linked_jobs: { [string]: boolean } = {}
+	local preferred_job_by_pane: { [number]: string } = {}
+	if type(t) ~= "table" then return preferred, excluded, linked_jobs, preferred_job_by_pane end
 
 	local is_review = policy.is_review_isolation(t)
 	if type(t.rework_of) == "table" and type(t.rework_of.job_id) == "string" then
-		local _, src_task = jobs.lookup(t.rework_of.job_id, tonumber(t.rework_of.index) or 1)
+		local rwk_jid = t.rework_of.job_id
+		local _, src_task = jobs.lookup(rwk_jid, tonumber(t.rework_of.index) or 1)
 		if type(src_task) == "table" then
 			if src_task.bot == t.bot then
-				append_unique_pane(preferred, seen_pref, src_task.pane)
+				if type(src_task.pane) == "number" then
+					append_unique_pane(preferred, seen_pref, src_task.pane)
+					if preferred_job_by_pane[src_task.pane] == nil then
+						preferred_job_by_pane[src_task.pane] = rwk_jid
+					end
+				end
+				linked_jobs[rwk_jid] = true
 			elseif type(src_task.pane) == "number" then
 				excluded[src_task.pane] = true
 			end
 			if type(src_task.review_of) == "table" and type(src_task.review_of.job_id) == "string" then
-				local _, impl_task = jobs.lookup(src_task.review_of.job_id, tonumber(src_task.review_of.index) or 1)
-				if type(impl_task) == "table" and impl_task.bot == t.bot then
-					append_unique_pane(preferred, seen_pref, impl_task.pane)
+				local impl_jid = src_task.review_of.job_id
+				local _, impl_task = jobs.lookup(impl_jid, tonumber(src_task.review_of.index) or 1)
+				if type(impl_task) == "table" then
+					if impl_task.bot == t.bot then
+						if type(impl_task.pane) == "number" then
+							append_unique_pane(preferred, seen_pref, impl_task.pane)
+							if preferred_job_by_pane[impl_task.pane] == nil then
+								preferred_job_by_pane[impl_task.pane] = impl_jid
+							end
+						end
+						linked_jobs[impl_jid] = true
+					elseif type(impl_task.pane) == "number" then
+						excluded[impl_task.pane] = true
+					end
 				end
 			end
 		end
 	end
 	if type(t.verify_of) == "table" and type(t.verify_of.job_id) == "string" then
-		local _, rev_task = jobs.lookup(t.verify_of.job_id, tonumber(t.verify_of.index) or 1)
+		local ver_jid = t.verify_of.job_id
+		local _, rev_task = jobs.lookup(ver_jid, tonumber(t.verify_of.index) or 1)
 		if type(rev_task) == "table" then
 			if rev_task.bot == t.bot then
-				append_unique_pane(preferred, seen_pref, rev_task.pane)
+				if type(rev_task.pane) == "number" then
+					append_unique_pane(preferred, seen_pref, rev_task.pane)
+					if preferred_job_by_pane[rev_task.pane] == nil then
+						preferred_job_by_pane[rev_task.pane] = ver_jid
+					end
+				end
+				linked_jobs[ver_jid] = true
 			elseif type(rev_task.pane) == "number" then
 				excluded[rev_task.pane] = true
+			end
+			-- Always exclude the implementer pane referenced by rev_task.review_of (even if same bot or t.review_of omitted).
+			if type(rev_task.review_of) == "table" and type(rev_task.review_of.job_id) == "string" then
+				local _, impl_task = jobs.lookup(rev_task.review_of.job_id, tonumber(rev_task.review_of.index) or 1)
+				if type(impl_task) == "table" and type(impl_task.pane) == "number" then
+					excluded[impl_task.pane] = true
+				end
 			end
 		end
 	end
@@ -233,7 +269,7 @@ local function resolve_linked_panes(t: any): ({ number }, { [number]: boolean })
 			if is_review or t.task_type == "verify" or t.verify_of ~= nil then excluded[impl_task.pane] = true end
 		end
 	end
-	return preferred, excluded
+	return preferred, excluded, linked_jobs, preferred_job_by_pane
 end
 
 jobs._sanitize_blocker_summary = sanitize_blocker_summary
@@ -1126,9 +1162,18 @@ function jobs.launch(
 				local selected_pane: number? = explicit_pane
 				local fallback_reason: string? = nil
 				local reuse_hints: { any } = {}
-				local preferred_panes, excluded_panes = resolve_linked_panes(t)
+				local preferred_panes, excluded_panes, linked_jobs, preferred_job_by_pane = resolve_linked_panes(t)
 				if explicit_pane == nil and type(ctx.select_reuse) == "function" then
-					local sel = ctx.select_reuse(active, t, lc, preferred_panes, batch_reserved, excluded_panes)
+					local sel = ctx.select_reuse(
+						active,
+						t,
+						lc,
+						preferred_panes,
+						batch_reserved,
+						excluded_panes,
+						linked_jobs,
+						preferred_job_by_pane
+					)
 					if type(sel) == "table" then
 						reuse_hints = if type(sel.hints) == "table" then sel.hints else {}
 						if sel.eligible and type(sel.pane) == "number" then

@@ -1049,6 +1049,45 @@ local function make_reuse_hint(c: ReuseCandidate): ReuseHint
 	}
 end
 
+local function is_pool_candidate_allowed(
+	task: any,
+	meta: any,
+	linked_job_ids: { [string]: boolean }?
+): (boolean, string?)
+	if type(task) ~= "table" or type(meta) ~= "table" then return false, "任务或分块元数据缺失" end
+	local req_type = if type(task.task_type) == "string" and task.task_type ~= "" then task.task_type else nil
+	local meta_type = if type(meta.task_type) == "string" and meta.task_type ~= "" then meta.task_type else nil
+	local meta_jid = if type(meta.job_id) == "string" and meta.job_id ~= "" then meta.job_id else nil
+	local is_verify = req_type == "verify" or task.verify_of ~= nil
+	local is_rework = not is_verify and task.rework_of ~= nil
+
+	-- Never fall back a verify task to any implementer pane.
+	if is_verify and meta_type == "implement" then return false, "实测验收禁止兜底复用实现任务分块" end
+	-- Never fall back a rework task to a non-matching task type (e.g. review/verify/chat).
+	if is_rework and meta_type ~= nil and meta_type ~= (req_type or "implement") then
+		return false, "返修任务仅允许复用同类型分块（当前分块类型：" .. meta_type .. "）"
+	end
+	local in_lineage = meta_jid ~= nil and linked_job_ids ~= nil and linked_job_ids[meta_jid] == true
+	if in_lineage then return true, nil end
+	if is_verify then
+		local eff_req_type = req_type or "verify"
+		if meta_type == eff_req_type then return true, nil end
+		return false,
+			"兜底池分块不属于关联链且非 " .. eff_req_type .. " 类型（" .. tostring(
+				meta_type or "未知"
+			) .. "）"
+	end
+	if is_rework then
+		local eff_req_type = req_type or "implement"
+		if meta_type == eff_req_type then return true, nil end
+		return false,
+			"兜底池分块不属于关联链且非同类型 " .. eff_req_type .. "（" .. tostring(
+				meta_type or "未知"
+			) .. "）"
+	end
+	return true, nil
+end
+
 -- Selects a safe hot-reuse pane for rework_of / verify_of when pane is omitted.
 -- Never auto-reuses for independent review_of first rounds (only returns read-only hints).
 -- Never weakens policy.can_reuse_pane; falls back cleanly with an explicit reason.
@@ -1058,7 +1097,9 @@ function policy.select_reuse_candidate(
 	candidates: { ReuseCandidate },
 	preferred_panes: { number }?,
 	batch_reserved: { [number]: boolean }?,
-	excluded_panes: { [number]: boolean }?
+	excluded_panes: { [number]: boolean }?,
+	linked_job_ids: { [string]: boolean }?,
+	preferred_job_by_pane: { [number]: string }?
 ): ReuseSelection
 	local by_pane: { [number]: ReuseCandidate } = {}
 	local valid_cands: { ReuseCandidate } = {}
@@ -1121,43 +1162,99 @@ function policy.select_reuse_candidate(
 	-- Phase 1: prefer panes associated with linked original tasks in priority order.
 	local first_pref_reason: string? = nil
 	local seen_pref: { [number]: boolean } = {}
+	local rejected_pref: { [number]: boolean } = {}
 	if type(preferred_panes) == "table" then
 		for _, p in preferred_panes do
 			if type(p) ~= "number" or seen_pref[p] then continue end
 			seen_pref[p] = true
 			if excluded_panes and excluded_panes[p] then
+				rejected_pref[p] = true
 				first_pref_reason = first_pref_reason
 					or ("原关联分块 #" .. tostring(p) .. " 属于隔离对象，已跳过复用")
 			elseif batch_reserved and batch_reserved[p] then
+				rejected_pref[p] = true
 				first_pref_reason = first_pref_reason
 					or ("原关联分块 #" .. tostring(p) .. " 已被同批其他任务占用")
 			else
 				local c = by_pane[p]
 				if not c then
+					rejected_pref[p] = true
 					first_pref_reason = first_pref_reason
 						or ("原关联分块 #" .. tostring(p) .. " 已关闭或失联")
 				else
-					local ok, why = check_candidate_reusable(c, req)
-					if ok then
-						return {
-							eligible = true,
-							pane = p,
-							candidate = c,
-							source = "linked_task",
-							reason = nil,
-							hints = hints,
-						}
+					local expected_jid = if type(preferred_job_by_pane) == "table"
+						then preferred_job_by_pane[p]
+						else nil
+					local actual_jid = if type(c.meta) == "table" and type(c.meta.job_id) == "string"
+						then c.meta.job_id
+						else nil
+					if
+						expected_jid
+						and expected_jid ~= ""
+						and actual_jid
+						and actual_jid ~= ""
+						and actual_jid ~= expected_jid
+					then
+						rejected_pref[p] = true
+						first_pref_reason = first_pref_reason
+							or (
+								"原关联分块 #"
+								.. tostring(p)
+								.. " 所属任务（"
+								.. actual_jid
+								.. "）与期望关联任务（"
+								.. expected_jid
+								.. "）不符，已拒绝复用"
+							)
+					else
+						local ok, why = check_candidate_reusable(c, req)
+						if ok then
+							return {
+								eligible = true,
+								pane = p,
+								candidate = c,
+								source = "linked_task",
+								reason = nil,
+								hints = hints,
+							}
+						end
+						rejected_pref[p] = true
+						first_pref_reason = first_pref_reason
+							or ("原关联分块 #" .. tostring(p) .. " 不可复用：" .. tostring(why))
 					end
-					first_pref_reason = first_pref_reason
-						or ("原关联分块 #" .. tostring(p) .. " 不可复用：" .. tostring(why))
 				end
 			end
 		end
 	end
 
-	-- Phase 2: fall back to any matching (bot, cwd, profile, policy) idle dispatch pane.
-	if #valid_cands > 0 then
-		local picked = valid_cands[1]
+	-- Phase 2: fall back only to matching (bot, cwd, profile, policy) panes that are in the task lineage
+	-- OR share the same task_type (never falling back verify to implement or rework to review/unrelated).
+	local pool_cands: { ReuseCandidate } = {}
+	local first_pool_reject: string? = nil
+	for _, c in valid_cands do
+		local p = c.live.pane
+		if rejected_pref[p] then continue end
+		local pool_ok, pool_why = is_pool_candidate_allowed(task, c.meta, linked_job_ids)
+		if pool_ok then
+			table.insert(pool_cands, c)
+		else
+			first_pool_reject = first_pool_reject
+				or ("同策略分块 #" .. tostring(p) .. " 不可复用：" .. tostring(pool_why))
+		end
+	end
+	if #pool_cands > 0 then
+		table.sort(pool_cands, function(a, b)
+			local aj = if type(a.meta) == "table" and type(a.meta.job_id) == "string" then a.meta.job_id else nil
+			local bj = if type(b.meta) == "table" and type(b.meta.job_id) == "string" then b.meta.job_id else nil
+			local al = aj ~= nil and linked_job_ids ~= nil and linked_job_ids[aj] == true
+			local bl = bj ~= nil and linked_job_ids ~= nil and linked_job_ids[bj] == true
+			if al ~= bl then return al end
+			local ats = if type(a.live.state_ts) == "number" then a.live.state_ts else 0
+			local bts = if type(b.live.state_ts) == "number" then b.live.state_ts else 0
+			if ats ~= bts then return ats > bts end
+			return (a.live.pane :: number) < (b.live.pane :: number)
+		end)
+		local picked = pool_cands[1]
 		return {
 			eligible = true,
 			pane = picked.live.pane,
@@ -1176,6 +1273,16 @@ function policy.select_reuse_candidate(
 			candidate = nil,
 			source = nil,
 			reason = first_pref_reason,
+			hints = hints,
+		}
+	end
+	if first_pool_reject then
+		return {
+			eligible = true,
+			pane = nil,
+			candidate = nil,
+			source = nil,
+			reason = first_pool_reject,
 			hints = hints,
 		}
 	end
@@ -1231,19 +1338,17 @@ end
 function policy.format_dispatch_prompt(base_prompt: string, opts: PromptOptions): string
 	local reused = opts.reused == true
 	local out = base_prompt
+	local readonly_contract =
+		"\n\n【只读派单契约】禁止创建、修改、删除任何文件或执行写入操作；直接回复完整结论，无需写文件。"
 	if opts.sync == true then
 		if opts.read_only_intent == true then
-			out ..= if reused
-				then "\n\n【只读派单契约·复用】禁止创建/修改/删除文件，不写产物，直接回复结论。"
-				else "\n\n【只读派单契约】禁止创建、修改、删除任何文件或执行写入操作；直接回复完整结论，无需写文件。"
+			out ..= readonly_contract
 		end
 		return out
 	end
 
 	if opts.read_only_intent == true then
-		out ..= if reused
-			then "\n\n【只读派单契约·复用】禁止创建/修改/删除文件，不写产物，直接回复结论。"
-			else "\n\n【只读派单契约】禁止创建、修改、删除任何文件或执行写入操作；直接回复完整结论，无需写文件。"
+		out ..= readonly_contract
 	else
 		local target = tostring(opts.output_file or "")
 		out ..= if reused
@@ -1290,9 +1395,9 @@ function policy.format_dispatch_prompt(base_prompt: string, opts: PromptOptions)
 			.. idx_s
 			.. '"}],"next_owner":"..."}'
 		if reused then
-			out ..= "\n\n【交付回执契约·复用】末尾附单个 ```tern-delivery JSON（不含密钥）：" .. ref_note .. open_blockers_note .. "\n" .. json_schema
+			out ..= "\n\n【交付回执契约·复用】终态回复末尾须附单个 ```tern-delivery JSON（不含密钥）：" .. ref_note .. open_blockers_note .. "\n" .. json_schema
 		else
-			out ..= "\n\n【交付回执契约】终态回复末尾附单个 ```tern-delivery JSON（不含密钥/凭据）：" .. ref_note .. open_blockers_note .. "\n- 格式：" .. json_schema
+			out ..= "\n\n【交付回执契约】终态回复末尾须附单个 ```tern-delivery JSON（不含密钥/凭据）：" .. ref_note .. open_blockers_note .. "\n- 格式：" .. json_schema
 		end
 	end
 	return out
