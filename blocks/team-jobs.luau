@@ -13,6 +13,16 @@ function jobs.init(deps: any) ctx = deps end
 local JOB_FILE_MAX_BYTES = 16777216
 local BLOCKER_SCAN_BATCH_FILES = 10
 local BLOCKER_SCAN_BATCH_BUDGET_SEC = 0.008
+local NOTIFY_RETRY_DELAYS_MS = { 5000, 10000, 20000, 30000, 30000, 30000, 30000, 30000, 30000, 30000 }
+local MAX_NOTIFY_WAIT_RETRIES = 6
+
+type NotifyState = {
+	attempts: number,
+	wait_retries: number,
+	in_flight: boolean,
+	done: boolean,
+}
+local notify_states: { [string]: NotifyState } = {}
 
 local function read_raw(path: string, limit: number): string?
 	local ok, data = pcall(tern.fs.read, path, limit)
@@ -423,6 +433,350 @@ local function emit_job_done_toast(cx: any, job: any)
 	cx:toast("info", title, job.job_id .. " · 在任务页查看执行与交付结论")
 end
 
+local function has_pending_receipt(job_id: string): boolean
+	for _, tr in tracks do
+		if tr.id == job_id and tr.awaiting_receipt == true and tr.receipt_saved ~= true then return true end
+	end
+	return false
+end
+
+local function classify_parent_target(
+	snap: any,
+	expected_bot: string?,
+	expected_sid: string?
+): { status: string, reason: string?, parked: boolean? }
+	if type(snap) ~= "table" or snap.alive ~= true then
+		return { status = "gone", reason = "父分块已关闭或不是存活会话" }
+	end
+	if snap.state == "exited" or snap.state == "closed" then
+		return { status = "gone", reason = "父分块会话已退出" }
+	end
+	if snap.owned ~= true then return { status = "mismatch", reason = "父分块非受管 owned 会话" } end
+	if type(expected_bot) == "string" and expected_bot ~= "" and snap.bot ~= expected_bot then
+		return { status = "mismatch", reason = "父分块 Bot 归属不匹配（可能已复用）" }
+	end
+	if type(expected_sid) == "string" and expected_sid ~= "" and snap.sid ~= expected_sid then
+		return { status = "mismatch", reason = "父分块会话 SID 不匹配（可能已复用）" }
+	end
+	if snap.state == "waiting_input" or snap.state == "working" or snap.busy == true then
+		return {
+			status = "busy",
+			reason = "父分块忙碌或等待输入（" .. tostring(snap.state or "busy") .. "）",
+		}
+	end
+	return { status = "ready", parked = snap.parked == true }
+end
+
+local function get_notify_state(job_id: string): NotifyState
+	local st = notify_states[job_id]
+	if not st then
+		st = { attempts = 0, wait_retries = 0, in_flight = false, done = false }
+		notify_states[job_id] = st
+	end
+	return st
+end
+
+local function log_notify_event(
+	event: string,
+	job_id: string,
+	parent_pane: number?,
+	parent_bot: string?,
+	text: string?,
+	err: string?
+)
+	if not ctx or type(ctx.log_notify) ~= "function" then return end
+	pcall(ctx.log_notify, {
+		event = event,
+		job_id = job_id,
+		from = "system",
+		to = parent_bot or "parent",
+		to_pane = parent_pane,
+		parent = parent_pane,
+		text = text or "",
+		error = err,
+	})
+end
+
+local function release_notify_async(
+	job_id: string,
+	token: string,
+	claim_id: string?,
+	action: string,
+	reason: string?,
+	on_done: (() -> ())?
+)
+	local payload: any = {
+		job_id = job_id,
+		token = token,
+		action = action,
+	}
+	if type(claim_id) == "string" and claim_id ~= "" then payload.claim_id = claim_id end
+	if type(reason) == "string" and reason ~= "" then payload.reason = reason end
+	store("release_notify", payload, function()
+		if on_done then on_done() end
+	end)
+end
+
+local attempt_notify: (any, string, string, number, string?, string?) -> ()
+
+local function schedule_notify_retry(
+	delay_ms: number,
+	job_id: string,
+	token: string,
+	parent_pane: number,
+	parent_bot: string?,
+	parent_sid: string?
+)
+	local scheduled = pcall(tern.timer, delay_ms, function(next_cx: any)
+		local st = notify_states[job_id]
+		if not st or st.done then return end
+		if not next_cx then
+			st.done = true
+			log_notify_event("notify_drop", job_id, parent_pane, parent_bot, nil, "timer_nil_cx")
+			release_notify_async(job_id, token, nil, "abandoned", "timer_nil_cx", nil)
+			return
+		end
+		attempt_notify(next_cx, job_id, token, parent_pane, parent_bot, parent_sid)
+	end)
+	if not scheduled then
+		local st = get_notify_state(job_id)
+		st.done = true
+		log_notify_event("notify_drop", job_id, parent_pane, parent_bot, nil, "无法调度通知重试定时器")
+		release_notify_async(job_id, token, nil, "abandoned", "timer_schedule_failed", nil)
+	end
+end
+
+local function abandon_notify(
+	st: NotifyState,
+	job_id: string,
+	token: string,
+	claim_id: string?,
+	parent_pane: number,
+	parent_bot: string?,
+	reason: string
+)
+	st.done = true
+	log_notify_event("notify_drop", job_id, parent_pane, parent_bot, nil, reason)
+	release_notify_async(job_id, token, claim_id, "abandoned", reason, nil)
+end
+
+attempt_notify = function(
+	cx: any,
+	job_id: string,
+	token: string,
+	parent_pane: number,
+	parent_bot: string?,
+	parent_sid: string?
+)
+	if not cx or not ctx or type(ctx.parent_snapshot) ~= "function" or type(ctx.send_parent_notify) ~= "function" then
+		return
+	end
+	local st = get_notify_state(job_id)
+	if st.done or st.in_flight then return end
+	if has_pending_receipt(job_id) then return end
+
+	local ok_snap, snap = pcall(ctx.parent_snapshot, cx, parent_pane)
+	if not ok_snap then
+		st.attempts += 1
+		local reason = "parent_snapshot_error:" .. tostring(snap)
+		log_notify_event("notify_drop", job_id, parent_pane, parent_bot, nil, reason)
+		if st.attempts > #NOTIFY_RETRY_DELAYS_MS then
+			abandon_notify(st, job_id, token, nil, parent_pane, parent_bot, reason)
+		else
+			schedule_notify_retry(
+				NOTIFY_RETRY_DELAYS_MS[st.attempts],
+				job_id,
+				token,
+				parent_pane,
+				parent_bot,
+				parent_sid
+			)
+		end
+		return
+	end
+	local check = classify_parent_target(snap, parent_bot, parent_sid)
+	if check.status == "gone" or check.status == "mismatch" then
+		abandon_notify(st, job_id, token, nil, parent_pane, parent_bot, check.reason or check.status)
+		return
+	end
+	if check.status == "busy" then
+		st.attempts += 1
+		if st.attempts > #NOTIFY_RETRY_DELAYS_MS then
+			abandon_notify(st, job_id, token, nil, parent_pane, parent_bot, "max_retries_busy")
+		else
+			schedule_notify_retry(
+				NOTIFY_RETRY_DELAYS_MS[st.attempts],
+				job_id,
+				token,
+				parent_pane,
+				parent_bot,
+				parent_sid
+			)
+		end
+		return
+	end
+
+	st.in_flight = true
+	store("claim_notify", { job_id = job_id, token = token }, function(ncx, res, err)
+		st.in_flight = false
+		if st.done then return end
+		if not res then
+			st.attempts += 1
+			if st.attempts > #NOTIFY_RETRY_DELAYS_MS then
+				abandon_notify(
+					st,
+					job_id,
+					token,
+					nil,
+					parent_pane,
+					parent_bot,
+					"claim_failed:" .. tostring(err or "unknown")
+				)
+			else
+				schedule_notify_retry(
+					NOTIFY_RETRY_DELAYS_MS[st.attempts],
+					job_id,
+					token,
+					parent_pane,
+					parent_bot,
+					parent_sid
+				)
+			end
+			return
+		end
+		if res.claimed ~= true then
+			if res.reason == "wait_active" then
+				st.wait_retries += 1
+				if st.wait_retries > MAX_NOTIFY_WAIT_RETRIES then
+					st.done = true
+				else
+					local wait_ms = math.max(1000, tonumber(res.retry_after_ms) or 5000)
+					schedule_notify_retry(wait_ms, job_id, token, parent_pane, parent_bot, parent_sid)
+				end
+			else
+				st.done = true
+			end
+			return
+		end
+
+		local claim_id = res.claim_id
+		local target_pane = tonumber(res.parent_pane) or parent_pane
+		local target_bot = if type(res.parent_bot) == "string" then res.parent_bot else parent_bot
+		local target_sid = if type(res.parent_sid) == "string" then res.parent_sid else parent_sid
+		if not ncx then
+			st.attempts += 1
+			if st.attempts > #NOTIFY_RETRY_DELAYS_MS then
+				abandon_notify(st, job_id, token, claim_id, target_pane, target_bot, "no_fresh_cx")
+			else
+				local delay_ms = NOTIFY_RETRY_DELAYS_MS[st.attempts]
+				release_notify_async(
+					job_id,
+					token,
+					claim_id,
+					"release",
+					"no_fresh_cx",
+					function() schedule_notify_retry(delay_ms, job_id, token, target_pane, target_bot, target_sid) end
+				)
+			end
+			return
+		end
+
+		-- Wrap post-claim snapshot/list/delivery calls in pcall so any thrown error
+		-- always releases the claim (paired with the store's claim TTL as backstop).
+		local ok_deliver, deliver_result = pcall(function()
+			-- Re-validate parent pane on the fresh callback cx right before sending.
+			local post_snap = ctx.parent_snapshot(ncx, target_pane)
+			local post_check = classify_parent_target(post_snap, target_bot, target_sid)
+			if post_check.status ~= "ready" then
+				return { kind = post_check.status, reason = post_check.reason or post_check.status }
+			end
+			local message = if type(res.message) == "string" then res.message else ""
+			local ok_send, send_err = ctx.send_parent_notify(ncx, target_pane, message)
+			if ok_send then return { kind = "delivered" } end
+			return { kind = "send_failed", reason = tostring(send_err or "send_failed") }
+		end)
+		if not ok_deliver then
+			st.attempts += 1
+			local reason = "deliver_exception:" .. tostring(deliver_result)
+			log_notify_event("notify_drop", job_id, target_pane, target_bot, nil, reason)
+			if st.attempts > #NOTIFY_RETRY_DELAYS_MS then
+				abandon_notify(st, job_id, token, claim_id, target_pane, target_bot, reason)
+			else
+				local delay_ms = NOTIFY_RETRY_DELAYS_MS[st.attempts]
+				release_notify_async(
+					job_id,
+					token,
+					claim_id,
+					"release",
+					reason,
+					function() schedule_notify_retry(delay_ms, job_id, token, target_pane, target_bot, target_sid) end
+				)
+			end
+			return
+		end
+		if deliver_result.kind == "delivered" then
+			st.done = true
+			log_notify_event("notify", job_id, target_pane, target_bot, "派单终态汇总已推送", nil)
+			release_notify_async(job_id, token, claim_id, "delivered", nil, nil)
+		elseif deliver_result.kind == "gone" or deliver_result.kind == "mismatch" then
+			abandon_notify(st, job_id, token, claim_id, target_pane, target_bot, deliver_result.reason)
+		else
+			st.attempts += 1
+			local reason = deliver_result.reason
+			if st.attempts > #NOTIFY_RETRY_DELAYS_MS then
+				abandon_notify(
+					st,
+					job_id,
+					token,
+					claim_id,
+					target_pane,
+					target_bot,
+					if deliver_result.kind == "busy" then "max_retries_busy" else reason
+				)
+			else
+				local delay_ms = NOTIFY_RETRY_DELAYS_MS[st.attempts]
+				release_notify_async(
+					job_id,
+					token,
+					claim_id,
+					"release",
+					reason,
+					function() schedule_notify_retry(delay_ms, job_id, token, target_pane, target_bot, target_sid) end
+				)
+			end
+		end
+	end)
+end
+
+local function maybe_notify_parent(cx: any, job: any, token: string?)
+	if type(job) ~= "table" or job.done ~= true or job.notify_parent ~= true then return end
+	if job.parent_notified == true then
+		local claim_expired = job.parent_notify_reason == "claimed"
+			and type(job.parent_notify_claim_until) == "number"
+			and job.parent_notify_claim_until <= os.time()
+		if not claim_expired then return end
+	end
+	local jid = job.job_id
+	if type(jid) ~= "string" or jid == "" or has_pending_receipt(jid) then return end
+	local parent_pane = job.parent_pane
+	if type(parent_pane) ~= "number" or math.floor(parent_pane) ~= parent_pane or parent_pane <= 0 then return end
+	local tok = if type(token) == "string" and token ~= "" then token else job.token
+	if type(tok) ~= "string" or tok == "" then return end
+	local parent_bot = if type(job.parent_bot) == "string" and job.parent_bot ~= "" then job.parent_bot else nil
+	local parent_sid = if type(job.parent_sid) == "string" and job.parent_sid ~= "" then job.parent_sid else nil
+	attempt_notify(cx, jid, tok, parent_pane, parent_bot, parent_sid)
+end
+
+jobs._classify_parent_target = classify_parent_target
+jobs._has_pending_receipt = has_pending_receipt
+jobs._maybe_notify_parent = maybe_notify_parent
+jobs._reset_notify_states = function()
+	table.clear(notify_states)
+	table.clear(seen)
+end
+jobs._set_track_for_test = function(pane: number, tr: any) tracks[pane] = tr end
+jobs._clear_tracks_for_test = function() table.clear(tracks) end
+
 -- Schedules receipt persistence independently from terminal task state updates so transient
 -- receipt failures retry cleanly even after tr.pending is cleared.
 local function flush_receipt(tr: any)
@@ -472,7 +826,10 @@ local function flush_receipt(tr: any)
 			else
 				rcx:toast("info", "交付回执已保存", tr.id .. " #" .. tostring(tr.index))
 			end
-			emit_job_done_toast(rcx, r_job)
+			if r_job and not has_pending_receipt(r_job.job_id) then
+				emit_job_done_toast(rcx, r_job)
+				maybe_notify_parent(rcx, r_job, tr.token)
+			end
 		end
 	end)
 end
@@ -520,8 +877,9 @@ local function flush(tr: any)
 			if tr.pending_receipt and not receipt_pending then tr.pending_receipt = nil end
 			if receipt_pending then
 				flush_receipt(tr)
-			else
+			elseif not has_pending_receipt(job.job_id) then
 				emit_job_done_toast(cx, job)
+				maybe_notify_parent(cx, job, tr.token)
 			end
 		else
 			tr.pending, tr.next = tr.next, nil
@@ -1037,6 +1395,12 @@ function jobs.launch(
 	local id = request.job_id
 	if type(id) ~= "string" or not id:match("^[%w_-]+$") then error("无效任务 ID") end
 	local now = os.time()
+	local parent_pane = if type(request.anchor) == "number"
+			and math.floor(request.anchor) == request.anchor
+			and request.anchor > 0
+		then request.anchor
+		else nil
+	local notify_parent = request.notify_parent ~= false and parent_pane ~= nil
 	local job: any = {
 		job_id = id,
 		token = token,
@@ -1045,6 +1409,15 @@ function jobs.launch(
 		dispatcher = dispatcher or "本机用户",
 		window = cx:window_key(),
 		session = ctx.session(cx),
+		parent_pane = parent_pane,
+		parent_bot = if parent_pane then dispatcher else nil,
+		parent_sid = if parent_pane
+				and type(request.parent_sid) == "string"
+				and request.parent_sid ~= ""
+			then request.parent_sid
+			else nil,
+		notify_parent = notify_parent,
+		parent_notified = false,
 		tasks = {},
 		done = false,
 		retry_of = request.retry_of,
