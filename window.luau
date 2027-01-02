@@ -1376,6 +1376,8 @@ local function select_reuse_for_task(
 	}, candidates, preferred_panes, batch_reserved, excluded_panes, linked_job_ids, preferred_job_by_pane)
 end
 
+local append_intercom_log: (entry: { [string]: any }) -> ()
+
 jobs.init({
 	session = current_session_id,
 	sync = sync_live_snapshot,
@@ -1385,6 +1387,49 @@ jobs.init({
 		return meta and meta.identity == tr.identity and meta.bot == tr.bot and meta.job_id == tr.id
 	end,
 	saved = dispatch_result_saved,
+	parent_snapshot = function(cx, pane)
+		local info = find_pane(cx, pane)
+		if not info then return { alive = false } end
+		local agent = nil
+		for _, a in cx.agents:list() do
+			if a.pane == pane then
+				agent = a
+				break
+			end
+		end
+		if not agent then return { alive = false } end
+		local meta = owner(pane)
+		local tsid = current_session_id(cx)
+		local sids = read_live_sids()
+		local live_sid = sids[tostring(pane)]
+		local bot_name = bot_of_pane(cx, pane)
+		local is_owned = type(meta) == "table"
+			and meta.window == cx:window_key()
+			and meta.session == tsid
+			and type(bot_name) == "string"
+			and meta.bot == bot_name
+			and meta.cwd == agent.cwd
+			and meta.sid == live_sid
+		local is_busy = reserved[pane] == true or ic_reserved[pane] ~= nil or sync_reserved[pane] ~= nil
+		return {
+			alive = true,
+			owned = is_owned,
+			bot = bot_name,
+			sid = live_sid,
+			state = agent.state,
+			busy = is_busy,
+			parked = info.parked == true or dispatch_parked_intent[pane] == true,
+		}
+	end,
+	send_parent_notify = function(cx, pane, text)
+		local info = find_pane(cx, pane)
+		if not info then return false, "父分块已关闭" end
+		local ok_send, send_err = pcall(function() cx.agents:ask(pane, text) end)
+		if not ok_send then return false, tostring(send_err) end
+		if info.parked or dispatch_parked_intent[pane] then preserve_parked_after_ask(cx, pane) end
+		return true, nil
+	end,
+	log_notify = function(entry) append_intercom_log(entry) end,
 	select_reuse = function(
 		cx,
 		t,
@@ -1474,7 +1519,7 @@ local IC_LOG_MAX_BYTES = 524288
 local ic_alerted: { [string]: boolean } = {}
 local ic_queue_timer: TimerHandle? = nil
 
-local function append_intercom_log(entry: { [string]: any })
+append_intercom_log = function(entry: { [string]: any })
 	pcall(function()
 		if not tern.fs.exists(IC_LOG_DIR) then tern.fs.mkdir(IC_LOG_DIR) end
 		local existing = ""
@@ -2239,6 +2284,10 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 			error("找不到发起派单的 Tern 分块", 0)
 		end
 		local dispatcher = if anchor ~= nil then bot_of_pane(cx, anchor) else nil
+		local parent_sid = if anchor ~= nil then read_live_sids()[tostring(anchor)] else nil
+		if request.notify_parent ~= nil and type(request.notify_parent) ~= "boolean" then
+			error("notify_parent 须为布尔值", 0)
+		end
 		local seen_reuse_panes: { [number]: boolean } = {}
 		for _, task in tasks do
 			if type(task) ~= "table" or type(task.bot) ~= "string" or not bots.is_bot(task.bot) then
@@ -2274,6 +2323,7 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 			local function alive() return tern.fs.exists(path) end
 			if request.async == true then
 				request.retry_of = nil
+				request.parent_sid = parent_sid
 				jobs.launch(lcx, request, dispatcher, token, alive, respond)
 				return
 			end
