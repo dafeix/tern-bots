@@ -1,4 +1,5 @@
 --!strict
+local serde = require("@lune/serde")
 local delivery = require("../lib/delivery")
 local profiles = require("../lib/profiles")
 
@@ -447,6 +448,178 @@ test("parse_receipt enforces blocker id format ^[A-Za-z0-9_.-]{1,64}$", function
 		assert(r.status == "undetermined", "expected undetermined for bad blocker id: " .. tostring(bad))
 		assert(r.error ~= nil, "expected error for bad blocker id: " .. tostring(bad))
 	end
+end)
+
+test("extract_receipt_envelope keeps strict fence priority and supports restricted EOF fallback", function()
+	local function decode_json(s: string): any return serde.decode("json", s) end
+
+	local valid_json = serde.encode("json", {
+		schema = "tern-delivery/v1",
+		job_id = "job-6092afd3",
+		index = 1,
+		version = "v1",
+		status = "review_blocked",
+		check_type = "static_review",
+		blockers = {
+			{
+				id = "b1",
+				severity = "medium",
+				status = "open",
+				summary = "末行单独 ``` 闭合缺失",
+				file = "lib/team_policy.luau",
+			},
+		},
+		evidence = {
+			{ label = "复现证据", ref = "job-6092afd3#1" },
+		},
+		next_owner = "dispatcher",
+	})
+
+	-- 1. Strict closed fence regression (including trailing prose after closed fence).
+	local closed_reply = "审查结论如下。\n\n```tern-delivery\n" .. valid_json .. "\n```\n补充说明。"
+	local env1, err1 = delivery.extract_receipt_envelope(closed_reply, "job-6092afd3", 1, "v1", decode_json)
+	assert(err1 == nil and env1 ~= nil and env1.status == "review_blocked", "closed fence should parse normally")
+	assert(env1.next_owner == "dispatcher", "closed fence preserves fields")
+
+	-- 2. EOF unclosed fence with valid single JSON object (no trailing newline, and with trailing whitespace).
+	local unclosed_eof = "前置代码：\n```lua\nlocal x = 1\n```\n\n审查发现阻塞：\n\n```tern-delivery\n"
+		.. valid_json
+	local env2, err2 = delivery.extract_receipt_envelope(unclosed_eof, "job-6092afd3", 1, "v1", decode_json)
+	assert(err2 == nil and env2 ~= nil and env2.status == "review_blocked", "unclosed EOF valid JSON should parse")
+	assert(env2.job_id == "job-6092afd3" and env2.next_owner == "dispatcher")
+
+	local unclosed_eof_ws = "结论：\n```tern-delivery\r\n\n" .. valid_json .. "\n  \t\n"
+	local env3, err3 = delivery.extract_receipt_envelope(unclosed_eof_ws, "job-6092afd3", 1, "v1", decode_json)
+	assert(
+		err3 == nil and env3 ~= nil and env3.status == "review_blocked",
+		"unclosed EOF with surrounding whitespace should parse"
+	)
+
+	-- 3. Valid EOF JSON mentioning ```tern-delivery inside a JSON string field still parses.
+	local json_with_fence_text = serde.encode("json", {
+		schema = "tern-delivery/v1",
+		job_id = "job-6092afd3",
+		index = 1,
+		version = "v1",
+		status = "passed",
+		blockers = {
+			{ id = "b1", severity = "low", status = "resolved", summary = "已处理 ```tern-delivery 缺闭合" },
+		},
+	})
+	local env4, err4 = delivery.extract_receipt_envelope(
+		"结论：\n```tern-delivery\n" .. json_with_fence_text,
+		"job-6092afd3",
+		1,
+		"v1",
+		decode_json
+	)
+	assert(
+		err4 == nil and env4 ~= nil and env4.status == "passed",
+		"backticks inside JSON string must not trigger false rejection"
+	)
+
+	-- 4. Reject truncated JSON (both without and with trailing '}').
+	local trunc_cases = {
+		"```tern-delivery\n" .. string.sub(valid_json, 1, #valid_json - 5),
+		'```tern-delivery\n{"schema":"tern-delivery/v1","job_id":"job-6092afd3","index":1,"blockers":[{"id":"b1"}',
+		"```tern-delivery\n",
+		"```tern-delivery\n   \n",
+	}
+	for _, case in trunc_cases do
+		local env, err = delivery.extract_receipt_envelope(case, "job-6092afd3", 1, "v1", decode_json)
+		assert(env == nil and err == nil, "truncated/empty unclosed EOF must return nil, nil: " .. case)
+	end
+
+	-- 5. Reject unclosed EOF followed by trailing prose (both normal and ending with '}').
+	local prose_cases = {
+		"```tern-delivery\n" .. valid_json .. "\n以上是审查结果。",
+		"```tern-delivery\n" .. valid_json .. "\n补充说明 {end}",
+		"```tern-delivery\n" .. valid_json .. "```",
+		"```tern-delivery\n" .. valid_json .. "\n  ```",
+	}
+	for _, case in prose_cases do
+		local env, err = delivery.extract_receipt_envelope(case, "job-6092afd3", 1, "v1", decode_json)
+		assert(env == nil and err == nil, "trailing prose/indented fence must be rejected: " .. case)
+	end
+
+	-- 6. Reject multiple ```tern-delivery blocks or multiple JSON objects.
+	local multi_cases = {
+		'```tern-delivery\n{"a":1}\n```tern-delivery\n' .. valid_json,
+		"```tern-delivery\n" .. valid_json .. "\n```tern-delivery\n" .. valid_json,
+		"```tern-delivery\n" .. valid_json .. "\n" .. valid_json,
+		"注意不要漏写 ```tern-delivery\n```tern-delivery\n" .. valid_json,
+		"```tern-delivery\n[" .. valid_json .. "]",
+		'```tern-delivery\n"passed"',
+	}
+	for _, case in multi_cases do
+		local env, err = delivery.extract_receipt_envelope(case, "job-6092afd3", 1, "v1", decode_json)
+		assert(env == nil and err == nil, "multi-block/non-object unclosed payload must return nil, nil: " .. case)
+	end
+
+	-- 7. Reject unclosed EOF JSON failing schema, job_id, index, version, or status checks.
+	local invalid_envelopes: { { label: string, payload: any } } = {
+		{
+			label = "wrong schema",
+			payload = {
+				schema = "tern-delivery/v0",
+				job_id = "job-6092afd3",
+				index = 1,
+				version = "v1",
+				status = "passed",
+			},
+		},
+		{
+			label = "wrong job_id",
+			payload = {
+				schema = "tern-delivery/v1",
+				job_id = "job-other",
+				index = 1,
+				version = "v1",
+				status = "passed",
+			},
+		},
+		{
+			label = "wrong index",
+			payload = {
+				schema = "tern-delivery/v1",
+				job_id = "job-6092afd3",
+				index = 2,
+				version = "v1",
+				status = "passed",
+			},
+		},
+		{
+			label = "wrong version",
+			payload = {
+				schema = "tern-delivery/v1",
+				job_id = "job-6092afd3",
+				index = 1,
+				version = "v2",
+				status = "passed",
+			},
+		},
+		{
+			label = "invalid status",
+			payload = {
+				schema = "tern-delivery/v1",
+				job_id = "job-6092afd3",
+				index = 1,
+				version = "v1",
+				status = "lgtm",
+			},
+		},
+	}
+	for _, item in invalid_envelopes do
+		local text = "```tern-delivery\n" .. serde.encode("json", item.payload)
+		local env, err = delivery.extract_receipt_envelope(text, "job-6092afd3", 1, "v1", decode_json)
+		assert(env == nil and err ~= nil, "EOF fallback must reject " .. item.label)
+	end
+
+	-- 8. Empty / nil input.
+	local e_nil, err_nil = delivery.extract_receipt_envelope(nil, "job-6092afd3", 1, "v1", decode_json)
+	assert(e_nil == nil and err_nil == nil)
+	local e_empty, err_empty = delivery.extract_receipt_envelope("", "job-6092afd3", 1, "v1", decode_json)
+	assert(e_empty == nil and err_empty == nil)
 end)
 
 print("delivery tests passed: " .. tostring(passed))
