@@ -34,7 +34,9 @@ peers / say / ask / log / close / gc:
 
 tasks.json:
   {"timeout":秒(10-3600，默认115),"async":false,"route_profile":"可选一次性预设ID","tasks":[{"bot":"名字","cwd":"/绝对目录","prompt":"…","pane":可选复用分块ID,"keep_pane":false,"model":"可选","fallback_model":"可选","task_type":"chat|implement|review|verify","version":"可选版本","require_hard_readonly":false,"review_of":{"job_id":"…","index":1,"version":"…"},"rework_of":{"job_id":"…","index":1,"version":"…"},"verify_of":{"job_id":"…","index":1,"version":"…","attempt":1}}]}
-  传 pane 可显式复用同 Bot/同目录/同策略的空闲热分块（保留上下文）；省略则干净新开。
+  传 pane 可显式复用同 Bot/同目录/同策略的空闲热分块（保留上下文）；省略时，rework_of/verify_of 会自动尝试安全复用关联或同策略空闲分块，不满足则回退新开并记录 reuse_fallback_reason。
+  review_of 首轮严格保持独立干净上下文，不自动复用（可通过 check 查看只读 reusable_pane_hint / reuse_candidates 后按需显式传 pane）。
+  返回结果与任务记录均含 reused (boolean) 与可选 reuse_fallback_reason，命中复用时自动精简固定派单样板并保留安全边界。
   派单成功且结果已保存后，自动关闭仍在后台停靠的分块（重载不失忆）；keep_pane:true 保留分块。
   status 读取成功返回 0（不代表任务成功）；wait 返回 0 成功、3 批次已结束但有非成功项、124 本次等待超时。
   无效、缺失或无法读取的记录返回 1；等待超时不重派，以 JSON 的 state/done 为准。

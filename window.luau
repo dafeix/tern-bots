@@ -406,6 +406,7 @@ local function collect_live_bots(
 					parked = is_parked[a.pane],
 					pinned = meta and meta.pinned == true,
 					dispatch = meta and meta.dispatch == true,
+					delivery_error = a.delivery_error,
 					busy = reserved[a.pane] == true or ic_reserved[a.pane] ~= nil or sync_reserved[a.pane] ~= nil,
 					reusable = owned and not meta.dispatch and not meta.resumed and not a.delivery_error,
 					saved = entry and entry.saved and entry.finished and (not entry.keep_file or not tern.fs.exists(
@@ -1321,6 +1322,58 @@ local function park_dispatch(
 	end
 end
 
+local function select_reuse_for_task(
+	cx: WindowCx,
+	task: any,
+	cfg: any,
+	route: any,
+	eff_profile_id: string?,
+	explicit_model: string?,
+	preferred_panes: { number }?,
+	batch_reserved: { [number]: boolean }?,
+	excluded_panes: { [number]: boolean }?
+): policy.ReuseSelection
+	local target_cwd = task.cwd or bots.dir(task.bot)
+	local expected_policy = {
+		agent = route.agent,
+		readOnly = cfg.readOnly,
+		mcps = cfg.mcps,
+		skills = cfg.skills,
+		addDirs = cfg.addDirs,
+		model = cfg.model,
+	}
+	local candidates: { policy.ReuseCandidate } = {}
+	for _, live in collect_live_bots(cx) do
+		local meta = owner(live.pane)
+		local p_match = meta ~= nil and state.equal(meta.policy, expected_policy)
+		table.insert(candidates, {
+			live = live,
+			meta = meta,
+			reserved = jobs.has_active(live.pane)
+				or reserved[live.pane] == true
+				or ic_reserved[live.pane] ~= nil
+				or sync_reserved[live.pane] ~= nil,
+			policy_match = p_match,
+			policy_reason = if p_match
+				then nil
+				else "目标分块配置策略已变更（MCP/技能/目录/默认模型不同），请省略 pane 新开",
+		})
+	end
+	return policy.select_reuse_candidate(task, {
+		bot = task.bot,
+		cwd = target_cwd,
+		agent = route.agent,
+		readOnly = cfg.readOnly == true,
+		require_hard_readonly = task.require_hard_readonly == true,
+		profile_id = eff_profile_id,
+		expected_model = route.model,
+		model = explicit_model,
+		auto_fallback_enabled = route.auto_fallback_enabled,
+		auto_chain = route.auto_chain,
+		effective_mcp_policy = route.effective_mcp_policy,
+	}, candidates, preferred_panes, batch_reserved, excluded_panes)
+end
+
 jobs.init({
 	session = current_session_id,
 	sync = sync_live_snapshot,
@@ -1330,6 +1383,20 @@ jobs.init({
 		return meta and meta.identity == tr.identity and meta.bot == tr.bot and meta.job_id == tr.id
 	end,
 	saved = dispatch_result_saved,
+	select_reuse = function(cx, t, launch_cfg, preferred_panes, batch_reserved, excluded_panes)
+		if not launch_cfg then return nil end
+		return select_reuse_for_task(
+			cx,
+			t,
+			launch_cfg.config,
+			launch_cfg.route,
+			launch_cfg.profile_id,
+			t.explicit_model,
+			preferred_panes,
+			batch_reserved,
+			excluded_panes
+		)
+	end,
 	start = function(cx, t, prompt, anchor, tr, launch_cfg)
 		local pane, sid
 		local reused = t.reuse_pane ~= nil
@@ -2011,6 +2078,9 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 						table.insert(reasons, r_why or "目标分块不可复用")
 					end
 				end
+				local pref_panes, excl_panes = jobs._resolve_linked_panes(task)
+				local sel =
+					select_reuse_for_task(cx, task, cfg, route, eff_pid, task.model, pref_panes, nil, excl_panes)
 				if not allowed then all_allowed = false end
 				table.insert(checks, {
 					index = i,
@@ -2025,6 +2095,10 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 					read_only_intent = pf.read_only_intent,
 					read_only_enforcement = pf.read_only_enforcement,
 					require_hard_readonly = pf.require_hard_readonly,
+					auto_reuse_eligible = sel.eligible,
+					reusable_pane_hint = if #sel.hints > 0 then sel.hints[1].pane else nil,
+					reuse_candidates = tern.json.array(sel.hints),
+					reuse_fallback_reason = sel.reason,
 					candidate_routes = tern.json.array(cands),
 				})
 			end
@@ -2198,9 +2272,13 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 					end
 				end
 			end
+			local sync_batch_reserved: { [number]: boolean } = {}
+			for _, task_item in tasks do
+				if type(task_item.pane) == "number" then sync_batch_reserved[task_item.pane] = true end
+			end
 			for i, task in tasks do
 				if not alive() then return end
-				local result: any = { bot = task.bot }
+				local result: any = { bot = task.bot, reused = false }
 				local sync_token = token .. ":" .. tostring(i)
 				local locked_pane: number? = nil
 				local started, err = pcall(function()
@@ -2246,36 +2324,106 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 						error(table.concat(pf.reasons, "；"), 0)
 					end
 					local file = prefix .. "pi-" .. i .. ".json"
-					local sync_prompt = task.prompt
-						.. (
-							if pf.read_only_intent
-								then "\n\n【只读派单契约】禁止创建、修改、删除任何文件或执行写入操作；直接回复完整结论，无需写文件。"
-								else ""
+					local selected_pane: number? = task.pane
+					local auto_reuse = false
+					local fallback_reason: string? = nil
+					if selected_pane == nil then
+						local pref_panes, excl_panes = jobs._resolve_linked_panes(task)
+						local sel = select_reuse_for_task(
+							lcx,
+							task,
+							cfg,
+							route,
+							eff_pid,
+							task.model,
+							pref_panes,
+							sync_batch_reserved,
+							excl_panes
 						)
-					local pane, agent
-					local reused = task.pane ~= nil
-					if reused then
-						pane, agent = reuse_bot(lcx, task.pane, task.bot, sync_prompt, task.cwd, anchor, {
-							explicit_model = task.model,
-							model = task.model,
-							route_profile = req_profile,
-							require_hard_readonly = task.require_hard_readonly,
-							route = route,
-						}, nil)
-					else
-						pane, agent = start_bot(lcx, task.bot, sync_prompt, task.cwd, nil, anchor, file, nil, true, {
-							model = task.model,
-							route_profile = req_profile,
-							profile_id = eff_pid,
-							config_override = cfg,
-							raw_config = raw_cfg,
-							route = route,
+						if sel.eligible and type(sel.pane) == "number" then
+							selected_pane = sel.pane
+							auto_reuse = true
+							sync_batch_reserved[sel.pane] = true
+						elseif type(sel.reason) == "string" and sel.reason ~= "" then
+							fallback_reason = sel.reason
+						end
+					end
+					local function make_sync_prompt(is_reused: boolean): string
+						return policy.format_dispatch_prompt(task.prompt, {
+							reused = is_reused,
+							read_only_intent = pf.read_only_intent,
+							sync = true,
 						})
+					end
+					local pane, agent
+					local reused = false
+					if selected_pane ~= nil then
+						local sync_tracker: any = { attempted = false }
+						local ok_reuse, r_pane, r_agent = pcall(
+							function()
+								return reuse_bot(
+									lcx,
+									selected_pane,
+									task.bot,
+									make_sync_prompt(true),
+									task.cwd,
+									anchor,
+									{
+										explicit_model = task.model,
+										model = task.model,
+										route_profile = req_profile,
+										require_hard_readonly = task.require_hard_readonly,
+										route = route,
+									},
+									sync_tracker
+								)
+							end
+						)
+						if ok_reuse then
+							pane, agent = r_pane, r_agent
+							reused = true
+						elseif auto_reuse and not sync_tracker.attempted then
+							sync_batch_reserved[selected_pane] = nil
+							fallback_reason = tostring(r_pane)
+							pane, agent = start_bot(
+								lcx,
+								task.bot,
+								make_sync_prompt(false),
+								task.cwd,
+								nil,
+								anchor,
+								file,
+								nil,
+								true,
+								{
+									model = task.model,
+									route_profile = req_profile,
+									profile_id = eff_pid,
+									config_override = cfg,
+									raw_config = raw_cfg,
+									route = route,
+								}
+							)
+						else
+							error(r_pane, 0)
+						end
+					else
+						pane, agent =
+							start_bot(lcx, task.bot, make_sync_prompt(false), task.cwd, nil, anchor, file, nil, true, {
+								model = task.model,
+								route_profile = req_profile,
+								profile_id = eff_pid,
+								config_override = cfg,
+								raw_config = raw_cfg,
+								route = route,
+							})
 					end
 					locked_pane = pane
 					sync_reserved[pane] = sync_token
 					reserved[pane] = true
 					result.pane = pane
+					result.reused = reused
+					if fallback_reason then result.reuse_fallback_reason = fallback_reason end
 					park_dispatch(lcx, pane, anchor, task.keep_pane, deadline, nil, reused)
 					await_reply(lcx, pane, if agent == "pi" then file else nil, timeout_ms, function()
 						if alive() then return true end

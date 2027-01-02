@@ -134,9 +134,27 @@ def validate_evidence_item(item, token):
 def sanitize(record, token):
     for key in ("prompt", "password", "credentials", "secret", "api_key", "authorization", "source_token"):
         record.pop(key, None)
-    for key in ("reply", "error", "actual_model"):
+    for key in ("reply", "error", "actual_model", "reuse_fallback_reason"):
         if isinstance(record.get(key), str):
             record[key] = safe_output(record[key], token)
+
+
+def sanitize_reuse_candidates(raw_cands, token):
+    if not isinstance(raw_cands, list):
+        return None
+    out = []
+    allowed = ("pane", "bot", "cwd", "state", "state_ts", "profile_id", "model", "task_type", "job_id")
+    for item in raw_cands[:32]:
+        if not isinstance(item, dict):
+            continue
+        cleaned = {}
+        for key in allowed:
+            val = item.get(key)
+            if type(val) in (str, int, float, bool):
+                cleaned[key] = safe_output(val, token) if isinstance(val, str) else val
+        if integer(cleaned.get("pane"), 0):
+            out.append(cleaned)
+    return out
 
 
 def normalize_model(model, alias_map=None):
@@ -755,8 +773,12 @@ class Store:
             require(isinstance(task, dict), "任务项必须是对象")
             require(nonempty(task.get("bot")) and nonempty(task.get("agent")), "任务缺少 bot 或 agent")
             require(nonempty(task.get("cwd")) and os.path.isabs(task["cwd"]), "cwd 须为绝对路径")
-            for key in ("model", "fallback_model", "version", "profile_id"):
+            for key in ("model", "fallback_model", "version", "profile_id", "reuse_fallback_reason"):
                 require(task.get(key) is None or nonempty(task[key]), f"{key} 须为非空字符串")
+            if "reused" in task:
+                require(type(task["reused"]) is bool, "reused 须为布尔值")
+            if task.get("reusable_pane_hint") is not None:
+                require(integer(task["reusable_pane_hint"], 0), "reusable_pane_hint 无效")
             if task.get("task_type") is not None:
                 require(task["task_type"] in TASK_TYPES, "task_type 无效")
             if task.get("read_only_enforcement") is not None:
@@ -771,7 +793,7 @@ class Store:
                     "新任务须为未绑定分块的 queued 状态")
             self.check_task_paths(jid, index, task)
             sanitize(task, job["token"])
-            task.update(updated_at=now, done=False, can_retry=False, delivery_rev=0)
+            task.update(updated_at=now, done=False, can_retry=False, delivery_rev=0, reused=task.get("reused") is True)
         job.update(updated_at=now, done=False)
 
         with self.locked(create=True, exclusive=True) as directory:
@@ -1137,6 +1159,18 @@ class Store:
                 require(key not in patch or patch[key] == task.get(key), f"不能变更任务的 {key}")
             if target == "failed" and pane is None and patch.get("not_started") is not True:
                 target = "lost"
+            if "reused" in patch:
+                require(type(patch["reused"]) is bool, "reused 须为布尔值")
+            if patch.get("reuse_fallback_reason") is not None:
+                require(nonempty(patch["reuse_fallback_reason"]), "reuse_fallback_reason 须为非空字符串")
+            if patch.get("reusable_pane_hint") is not None:
+                require(integer(patch["reusable_pane_hint"], 0), "reusable_pane_hint 无效")
+            if "reuse_candidates" in patch:
+                if patch["reuse_candidates"] is None:
+                    patch.pop("reuse_candidates", None)
+                else:
+                    require(isinstance(patch["reuse_candidates"], list), "reuse_candidates 须为数组")
+                    patch["reuse_candidates"] = sanitize_reuse_candidates(patch["reuse_candidates"], saved_token)
             sanitize(patch, saved_token)
             task.update(patch)
             self.check_task_paths(jid, index, task)
@@ -1372,9 +1406,13 @@ class Store:
                                     "profile_id", "fallback_used", "auto_fallback_enabled",
                                     "model_evidence_complete", "model_evidence_source", "model_evidence_gap",
                                     "host_init_model", "manual_model_switch", "recovered_mid_run",
+                                    "reuse_pane", "reuse_fallback_reason", "reusable_pane_hint",
                                     "delivery_rev", "human_accepted", "reply", "error"))
             visible.update(state=state, done=state in TERMINAL, artifact_exists=False,
+                           reused=task.get("reused") is True,
                            execution_label=EXEC_LABELS.get(state, "未知"))
+            if isinstance(task.get("reuse_candidates"), list):
+                visible["reuse_candidates"] = sanitize_reuse_candidates(task["reuse_candidates"], token)
             if isinstance(task.get("model_chain"), list):
                 visible["model_chain"] = [scrub(m) for m in task["model_chain"] if isinstance(m, str)]
             if isinstance(task.get("host_observed_models"), list):
