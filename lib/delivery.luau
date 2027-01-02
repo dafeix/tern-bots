@@ -780,6 +780,100 @@ local function match_strict_closed_block(reply_text: string): string?
 	return string.sub(reply_text, open_end + 1, close_start - 1)
 end
 
+local function strip_cr(s: string): string
+	if string.sub(s, -1) == "\r" then return string.sub(s, 1, -2) end
+	return s
+end
+
+local function find_last_newline(s: string): number?
+	local idx = #s
+	while idx >= 1 do
+		if string.byte(s, idx) == 10 then return idx end
+		idx -= 1
+	end
+	return nil
+end
+
+local function split_usage_parts(line: string): { string }
+	local parts: { string } = {}
+	local sep = " · "
+	local start_idx = 1
+	while true do
+		local found = string.find(line, sep, start_idx, true)
+		if not found then
+			table.insert(parts, string.sub(line, start_idx))
+			break
+		end
+		table.insert(parts, string.sub(line, start_idx, found - 1))
+		start_idx = found + #sep
+	end
+	return parts
+end
+
+local function is_usage_duration(s: string): boolean
+	return string.match(s, "^%d+%.?%d*s$") ~= nil
+		or string.match(s, "^%d+m ?%d+%.?%d*s$") ~= nil
+		or string.match(s, "^%d+m$") ~= nil
+		or string.match(s, "^%d+h ?%d+m ?%d+%.?%d*s$") ~= nil
+		or string.match(s, "^%d+h ?%d+m$") ~= nil
+		or string.match(s, "^%d+h ?%d+%.?%d*s$") ~= nil
+		or string.match(s, "^%d+h$") ~= nil
+end
+
+local function is_token_part(s: string): boolean return string.match(s, "^%d+%.?%d*[KMBkmb]? tok$") ~= nil end
+
+local function is_rate_part(s: string): boolean return string.match(s, "^%d+%.?%d*[KMBkmb]? tok/s$") ~= nil end
+
+local function is_time_part(s: string): boolean
+	return string.match(s, "^%d%d?:%d%d$") ~= nil
+		or string.match(s, "^%d%d?:%d%d:%d%d$") ~= nil
+		or string.match(s, "^%d%d?:%d%d [AP]M$") ~= nil
+		or string.match(s, "^%d%d?:%d%d:%d%d [AP]M$") ~= nil
+end
+
+local function is_usage_footer_line(line: string): boolean
+	local parts = split_usage_parts(line)
+	if #parts < 2 then return false end
+	-- OMP: "4.3s · 8.2K tok · $0.02 this turn" / "3m6s · 81K tok · $0.22 this turn"
+	if
+		#parts == 3
+		and is_usage_duration(parts[1])
+		and is_token_part(parts[2])
+		and (parts[3] == "this turn" or string.match(parts[3], "^%$%d+%.?%d* this turn$") ~= nil)
+	then
+		return true
+	end
+	-- AGY: "本轮 7m 20s · 5.2M tok · 137.2 tok/s · 09:27 AM"
+	local agy_prefix = "本轮 "
+	if string.sub(parts[1], 1, #agy_prefix) == agy_prefix then
+		local dur = string.sub(parts[1], #agy_prefix + 1)
+		if not is_usage_duration(dur) or not is_token_part(parts[2]) then return false end
+		local idx = 3
+		if idx <= #parts and is_rate_part(parts[idx]) then
+			idx += 1
+		end
+		if idx <= #parts and is_time_part(parts[idx]) then
+			idx += 1
+		end
+		return idx == #parts + 1
+	end
+	return false
+end
+
+-- Strips at most one trailing OMP/AGY usage footer ("\n·\n<stats line>") anchored at EOF.
+local function strip_trailing_usage_footer(text: string): string
+	local body = (string.gsub(text, "%s+$", ""))
+	local last_nl = find_last_newline(body)
+	if not last_nl then return text end
+	local last_line = string.sub(body, last_nl + 1)
+	if not is_usage_footer_line(last_line) then return text end
+	local before_last = strip_cr(string.sub(body, 1, last_nl - 1))
+	local prev_nl = find_last_newline(before_last)
+	if not prev_nl then return text end
+	if string.sub(before_last, prev_nl + 1) ~= "·" then return text end
+	return strip_cr(string.sub(before_last, 1, prev_nl - 1))
+end
+
 -- Restricted EOF fallback for a single unclosed ```tern-delivery JSON object at the very end of the reply.
 -- Never swallows trailing prose, multiple fences, or non-object/truncated payloads.
 local function extract_unclosed_eof_block(reply_text: string): string?
@@ -788,6 +882,7 @@ local function extract_unclosed_eof_block(reply_text: string): string?
 	if not is_fence_line_start(reply_text, open_start) then return nil end
 	local tail = string.sub(reply_text, open_end + 1)
 	if string.find(tail, "\n[ \t]*```") then return nil end
+	tail = strip_trailing_usage_footer(tail)
 	local trimmed = string.match(tail, "^%s*(.-)%s*$")
 	if not trimmed or trimmed == "" then return nil end
 	if string.sub(trimmed, 1, 1) ~= "{" or string.sub(trimmed, -1) ~= "}" then return nil end
