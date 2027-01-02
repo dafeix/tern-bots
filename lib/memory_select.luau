@@ -394,12 +394,13 @@ local function normalize_newlines(s: string): string
 	return (string.gsub(out, "\r", "\n"))
 end
 
-local function split_lines(s: string): { string }
+local function split_lines(s: string, checkpoint: (() -> ())?): { string }
 	local out: { string } = {}
 	if s == "" then return out end
 	local pos = 1
 	local len = #s
 	while pos <= len do
+		if checkpoint and #out % 128 == 0 then checkpoint() end
 		local nl = string.find(s, "\n", pos, true)
 		if nl then
 			table.insert(out, string.sub(s, pos, nl - 1))
@@ -570,6 +571,7 @@ local function extract_project_abs_paths(
 	home_norm: NormalizedPath?
 ): { string }
 	local out: { string } = {}
+	if not string.find(text, "/", 1, true) then return out end
 	local seen: { [string]: boolean } = {}
 	local function add_candidate(tok: string)
 		local cleaned = strip_trailing_path_punct(tok)
@@ -681,16 +683,13 @@ local function strip_plain_guarded(
 	blocked_before_cues: { string }?,
 	require_jing_condition: boolean?
 ): string
+	local s, e = string.find(text, needle, 1, true)
+	if not s or not e then return text end
 	local out: { string } = {}
 	local pos = 1
 	local len = #text
 	local has_cond_cue = if require_jing_condition then has_any_cue(text, AUTH_JING_CONDITION_CUES) else false
-	while pos <= len do
-		local s, e = string.find(text, needle, pos, true)
-		if not s or not e then
-			table.insert(out, string.sub(text, pos))
-			break
-		end
+	while s and e do
 		local skip = false
 		if word_boundary then
 			local prev = if s > 1 then string.byte(text, s - 1) else nil
@@ -725,27 +724,38 @@ local function strip_plain_guarded(
 			table.insert(out, " ")
 		end
 		pos = e + 1
+		s, e = string.find(text, needle, pos, true)
 	end
+	if pos <= len then table.insert(out, string.sub(text, pos)) end
 	return table.concat(out)
 end
 
 local function is_auth_grant(text: string): boolean
 	local stripped = text
-	for _, phrase in AUTH_CONDITION_PHRASES_ZH do
-		stripped = strip_plain_guarded(
-			stripped,
-			phrase,
-			AUTH_CONDITION_BLOCKED_PREFIXES[phrase],
-			false,
-			AUTH_CONDITION_BLOCKED_BEFORE_CUES[phrase],
-			AUTH_CONDITION_JING_PHRASES[phrase]
-		)
+	-- Every conditional phrase contains one of these stems. Most memory clauses contain none.
+	if
+		string.find(text, "批准", 1, true)
+		or string.find(text, "放行", 1, true)
+		or string.find(text, "授权", 1, true)
+	then
+		for _, phrase in AUTH_CONDITION_PHRASES_ZH do
+			stripped = strip_plain_guarded(
+				stripped,
+				phrase,
+				AUTH_CONDITION_BLOCKED_PREFIXES[phrase],
+				false,
+				AUTH_CONDITION_BLOCKED_BEFORE_CUES[phrase],
+				AUTH_CONDITION_JING_PHRASES[phrase]
+			)
+		end
 	end
 	local lower = string.lower(stripped)
-	for _, phrase in AUTH_CONDITION_PHRASES_EN do
-		lower = strip_plain_guarded(lower, phrase, nil, true, nil, false)
+	if string.find(lower, "approv", 1, true) then
+		for _, phrase in AUTH_CONDITION_PHRASES_EN do
+			lower = strip_plain_guarded(lower, phrase, nil, true, nil, false)
+		end
 	end
-	return has_any_cue(lower, AUTH_GRANT_CUES) or has_any_word_ci(lower, AUTH_GRANT_CUES)
+	return has_any_cue(lower, AUTH_GRANT_CUES)
 end
 
 local function is_strong_core_text(text: string): boolean
@@ -958,9 +968,12 @@ local function extract_entry_prefix_and_body(text: string): (string, string)
 	return string.sub(text, 1, pos - 1), string.sub(text, pos)
 end
 
+-- ASCII syntax and the UTF-8 lead bytes for the quotes, brackets and delimiters below.
+local CLAUSE_MARK = "[\n\"'();\\\226\227\239]"
+
 -- Splits `body` on top-level clause delimiters (`\n`, `;`, `；`, `。`, `！`).
 -- Returns nil if quotes or parentheses are unbalanced (unreliable split).
-local function split_clauses_safe(body: string): { string }?
+local function split_clauses_safe(body: string, checkpoint: (() -> ())?): { string }?
 	local clauses: { string } = {}
 	local start = 1
 	local i = 1
@@ -978,9 +991,17 @@ local function split_clauses_safe(body: string): { string }?
 		end
 	end
 
+	local next_check = 4096
 	while i <= len do
+		if checkpoint and i >= next_check then
+			checkpoint()
+			next_check = i + 4096
+		end
+		local mark = string.find(body, CLAUSE_MARK, i)
+		if not mark then break end
+		i = mark
 		local b = string.byte(body, i)
-		local ch3 = if i + 2 <= len then string.sub(body, i, i + 2) else ""
+		local ch3 = if b >= 226 and i + 2 <= len then string.sub(body, i, i + 2) else ""
 		if b == 92 and (in_ascii_dq or in_ascii_sq) then
 			i += 2
 		elseif ch3 == "“" then
@@ -1047,9 +1068,10 @@ local function parse_document(
 	raw: string,
 	bot_dir_norm: NormalizedPath?,
 	bot_root_norm: NormalizedPath?,
-	home_norm: NormalizedPath?
+	home_norm: NormalizedPath?,
+	checkpoint: (() -> ())?
 ): ({ ParsedEntry }, { [string]: boolean })
-	local lines = split_lines(normalize_newlines(raw))
+	local lines = split_lines(normalize_newlines(raw), checkpoint)
 	local entries: { ParsedEntry } = {}
 	local sec_kind: EntryKind? = nil
 	local sec_scope: string? = nil
@@ -1117,15 +1139,18 @@ local function parse_document(
 		-- Evaluate authorization vs constraint per clause so a constraint in one clause
 		-- never masks or exempts an approval phrase in another clause.
 		local prefix, body = extract_entry_prefix_and_body(text)
-		local clauses = split_clauses_safe(body)
-		local grant = false
+		local clauses = split_clauses_safe(body, checkpoint)
+		local first_grant: number? = nil
+		local grant: boolean
 		if clauses and #clauses >= 2 then
-			for _, clause in clauses do
+			for i, clause in clauses do
+				if checkpoint and i % 32 == 0 then checkpoint() end
 				if is_auth_grant(clause) then
-					grant = true
+					first_grant = i
 					break
 				end
 			end
+			grant = first_grant ~= nil
 		else
 			grant = is_auth_grant(text)
 		end
@@ -1136,10 +1161,12 @@ local function parse_document(
 				push_entry(text, "historical_auth", explicit_project, explicit_core, scopes, abs_paths, true)
 				return
 			end
-			for _, clause in clauses do
+			local first = first_grant :: number
+			for i, clause in clauses do
+				if checkpoint and i % 32 == 0 then checkpoint() end
 				local c_text = prefix .. clause
 				local c_abs = extract_project_abs_paths(c_text, bot_dir_norm, bot_root_norm, home_norm)
-				if is_auth_grant(clause) then
+				if i == first or (i > first and is_auth_grant(clause)) then
 					push_entry(c_text, "historical_auth", explicit_project, explicit_core, scopes, c_abs, true)
 				else
 					local c_kind =
@@ -1160,6 +1187,7 @@ local function parse_document(
 	end
 
 	for _, line in lines do
+		if checkpoint then checkpoint() end
 		if trim(line) == "" then
 			flush_entry()
 		else
@@ -1199,7 +1227,8 @@ local function parse_document(
 			counts_by_base[norm.base] += 1
 		end
 	end
-	for _, entry in entries do
+	for i, entry in entries do
+		if checkpoint and i % 32 == 0 then checkpoint() end
 		for _, sc in entry.scopes do
 			if string.sub(sc, 1, 1) == "/" then record_path(sc) end
 		end
@@ -1365,6 +1394,51 @@ local function format_hint(
 	)
 end
 
+-- Keep only the latest parsed index; reuse it only when the source and parser inputs match.
+type PreparedIndex = {
+	raw: string,
+	bot_dir: string?,
+	bot_root: string?,
+	home: string?,
+	entries: { ParsedEntry },
+	ambiguous_bases: { [string]: boolean },
+}
+local prepared: PreparedIndex? = nil
+
+local function prepared_index(raw: string, opts: SelectOptions): PreparedIndex?
+	local cached = prepared
+	if
+		cached
+		and cached.raw == raw
+		and cached.bot_dir == opts.bot_dir
+		and cached.bot_root == opts.bot_root
+		and cached.home == opts.home
+	then
+		return cached
+	end
+	return nil
+end
+
+local function prepare(raw: string, opts: SelectOptions, checkpoint: () -> ())
+	if not string.find(raw, "%S") or prepared_index(raw, opts) then return end
+	checkpoint()
+	local entries, ambiguous_bases = parse_document(
+		raw,
+		normalize_abs_path(opts.bot_dir),
+		normalize_abs_path(opts.bot_root),
+		normalize_abs_path(opts.home),
+		checkpoint
+	)
+	prepared = {
+		raw = raw,
+		bot_dir = opts.bot_dir,
+		bot_root = opts.bot_root,
+		home = opts.home,
+		entries = entries,
+		ambiguous_bases = ambiguous_bases,
+	}
+end
+
 local function select_memory(raw_text: string?, opts_opt: SelectOptions?): SelectResult
 	local opts: SelectOptions = opts_opt or {}
 	local raw = if type(raw_text) == "string" then raw_text else ""
@@ -1404,9 +1478,15 @@ local function select_memory(raw_text: string?, opts_opt: SelectOptions?): Selec
 		cwd_normalized = if cwd_norm then cwd_norm.full else nil,
 	}
 
-	if trim(raw) == "" then return { text = "", bytes = 0, stats = stats } end
+	if not string.find(raw, "%S") then return { text = "", bytes = 0, stats = stats } end
 
-	local entries, ambiguous_bases = parse_document(raw, bot_dir_norm, bot_root_norm, home_norm)
+	local cached = prepared_index(raw, opts)
+	local entries, ambiguous_bases
+	if cached then
+		entries, ambiguous_bases = cached.entries, cached.ambiguous_bases
+	else
+		entries, ambiguous_bases = parse_document(raw, bot_dir_norm, bot_root_norm, home_norm, nil)
+	end
 	stats.source_entries = #entries
 
 	-- Short unmarked legacy index compatibility: return verbatim ONLY for `session` scope
@@ -1568,6 +1648,7 @@ local function select_memory(raw_text: string?, opts_opt: SelectOptions?): Selec
 end
 
 return {
+	prepare = prepare,
 	DEFAULT_SHORT_INDEX_BYTES = DEFAULT_SHORT_INDEX_BYTES,
 	DEFAULT_TOTAL_BUDGET_BYTES = DEFAULT_TOTAL_BUDGET_BYTES,
 	DEFAULT_PROJECT_BUDGET_BYTES = DEFAULT_PROJECT_BUDGET_BYTES,

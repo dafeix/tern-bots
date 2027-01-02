@@ -1681,6 +1681,13 @@ function bots.set_icon(name: string, icon: string)
 	bots.clear_avatar_files(name)
 end
 
+function bots.prepare_launch_memory(name: string, checkpoint: () -> ())
+	if not bots.is_bot(name) then return end
+	local dir = bots.dir(name)
+	local raw = bots.read_memory(name)
+	memory_select.prepare(raw, { bot_dir = dir, bot_root = BOTS, home = HOME }, checkpoint)
+end
+
 local function prompt_text(
 	name: string,
 	skill_dir: string?,

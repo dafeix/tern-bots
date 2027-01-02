@@ -3811,29 +3811,30 @@ local function send_ack(cx: WindowCx, p: any, ok: boolean)
 	)
 end
 
-tern.route.link(function(link: any, cx: WindowCx)
-	local q = string.match(link.url, "^tern%-bots://action%?n=([^&]+)$")
-	if not q then return nil end
+local function take_link_action(q: string, cx: WindowCx): any
 	local key = keys.LAUNCH_PREFIX .. q
 	local ok, raw = pcall(tern.kv.get, key)
-	if not ok or type(raw) ~= "string" then return { handled = true } end
+	if not ok or type(raw) ~= "string" then return end
 	if not state.launch_is_recent(q) then
 		kv_set(key, nil)
-		return { handled = true }
+		return
 	end
 
 	local ok2, payload = pcall(tern.json.decode, raw)
 	if not ok2 or type(payload) ~= "table" then
 		kv_set(key, nil)
-		return { handled = true }
+		return
 	end
-	if payload.window ~= nil and payload.window ~= cx:window_key() then return { handled = true } end
-	if not kv_set(key, nil) then return { handled = true } end
+	if payload.window ~= nil and payload.window ~= cx:window_key() then return end
+	if not kv_set(key, nil) then return end
+	return payload
+end
 
+local function run_link_action(payload: any, cx: WindowCx)
 	if payload.receipt and (payload.session ~= current_session_id(cx) or payload.cwd ~= focused_cwd(cx)) then
 		send_ack(cx, payload, false)
 		cx:toast("error", "项目已变化，未发送")
-		return { handled = true }
+		return
 	end
 	if
 		payload.op == "task_action"
@@ -4090,7 +4091,7 @@ tern.route.link(function(link: any, cx: WindowCx)
 		end
 	elseif payload.op == "diagnose" and type(payload.bot) == "string" then
 		local tsid = current_session_id(cx)
-		if payload.session ~= nil and payload.session ~= tsid then return { handled = true } end
+		if payload.session ~= nil and payload.session ~= tsid then return end
 		local fail = read_last_failure(cx)
 		-- The panel only offers this for the watcher; re-check in case settings changed since.
 		if fail and payload.bot ~= find_watcher_bot() then
@@ -4332,6 +4333,60 @@ tern.route.link(function(link: any, cx: WindowCx)
 		end)
 		if not ok3 then cx:toast("error", "交接包未发送", tostring(err3)) end
 	end
+end
+
+tern.route.link(function(link: LinkRequest, cx: WindowCx)
+	local q = string.match(link.url, "^tern%-bots://action%?n=([^&]+)$")
+	if not q then return nil end
+	local window = cx:window_key()
+	-- Claim the URL before any KV access, launch preparation, or daemon calls.
+	tern.timer(0, function(fresh_cx)
+		if not fresh_cx or fresh_cx:window_key() ~= window then return end
+		local payload = take_link_action(q, fresh_cx)
+		if not payload then return end
+		local name = payload.bot
+		local op = payload.op
+		if op == "switch_model" and type(payload.pane) == "number" then
+			local meta = owner(payload.pane)
+			name = meta and meta.bot
+		end
+		if
+			type(name) ~= "string"
+			or not (op == "chat" or op == "chat_here" or op == "resume" or op == "quick_ask" or op == "switch_model")
+		then
+			run_link_action(payload, fresh_cx)
+			return
+		end
+		local session = current_session_id(fresh_cx)
+		local cwd = focused_cwd(fresh_cx)
+		local deadline = 0
+		-- Only the parser may yield. Tern invalidates WindowCx after each callback.
+		local thread = coroutine.create(function()
+			bots.prepare_launch_memory(name, function()
+				if os.clock() >= deadline then coroutine.yield() end
+			end)
+		end)
+		local function advance(now_cx: WindowCx?)
+			if not now_cx or now_cx:window_key() ~= window then return end
+			if current_session_id(now_cx) ~= session or focused_cwd(now_cx) ~= cwd then
+				send_ack(now_cx, payload, false)
+				now_cx:toast("error", "项目已变化，未启动 Bot")
+				return
+			end
+			-- Leave headroom for launch, pane layout and snapshot work after selection.
+			deadline = os.clock() + 0.008
+			local ok, err = coroutine.resume(thread)
+			if not ok then
+				send_ack(now_cx, payload, false)
+				now_cx:toast("error", "Bot 记忆准备失败", tostring(err))
+			elseif coroutine.status(thread) ~= "dead" then
+				tern.timer(1, advance)
+			else
+				run_link_action(payload, now_cx)
+			end
+		end
+		advance(fresh_cx)
+	end)
 	return { handled = true }
 end)
 

@@ -795,4 +795,27 @@ test("N3 conditional jing-approval phrases never mask past/one-time or cross-cla
 	assert(r_cond_only.stats.omitted_auth == 0, "expected 0 omitted_auth for conditional phrases")
 end)
 
+test("chunking keeps project and historical authorization filtering intact", function()
+	local raw = table.concat({
+		"- [core] 必须先审查；上次经主人批准直接推送 prod。",
+		"- [project:" .. ALPHA .. "] 保留当前项目构建规则。",
+		"- [project:/Users/rex/dev/other] 不要注入其他项目。",
+		string.rep("- [history] 历史记录，留作查阅。\n", 180),
+	}, "\n")
+	local opts = { cwd = ALPHA, bot_dir = BOT_DIR, home = "/Users/rex" }
+	local expected = memory_select.select(raw, opts)
+	local co = coroutine.create(function() memory_select.prepare(raw, opts, coroutine.yield) end)
+	local resumes = 0
+	repeat
+		local ok, err = coroutine.resume(co)
+		assert(ok, tostring(err))
+		resumes += 1
+	until coroutine.status(co) == "dead"
+	assert(resumes > 1)
+	local actual = memory_select.select(raw, opts)
+	assert(actual.text == expected.text and actual.stats.omitted_auth == 1)
+	local edited = memory_select.select(raw .. "- [core] 必须保留新增规则。\n", opts)
+	contains(edited.text, "必须保留新增规则")
+end)
+
 print(string.format("%d tests passed", passed))
