@@ -1409,6 +1409,245 @@ cp "$2" "${2%/*}/result.json"
         self.assertEqual(vf_ok["delivery_status"], "review_blocked")
         self.assertEqual(vf_ok["delivery"]["verify_check"]["code"], "VERIFY_REVIEW_SUPERSEDED")
 
+    def test_compact_summarizes_large_artifact_and_reply_preserving_boundaries(self):
+        job = self.create("compact-ok")
+        self.expect(self.change("launch", job, pane=50, reused=True, reuse_fallback_reason="none_needed"))
+        envelope = (
+            "```tern-delivery\n"
+            + json.dumps({
+                "schema": "tern-delivery/v1",
+                "job_id": "compact-ok",
+                "index": 1,
+                "version": "v1",
+                "status": "review_blocked",
+                "summary": "发现中风险问题",
+            }, ensure_ascii=False, indent=2)
+            + "\n```"
+        )
+        filler = [f"普通日志第 {i:02d} 行：处理中间步骤，无异常详情。" for i in range(1, 61)]
+        artifact_lines = [
+            "# 交付报告：compact-ok",
+            "结论：已完成核心修改，待处理 1 项阻塞。",
+            "",
+            *filler[:18],
+            "发现中风险阻塞：超时分支未回收临时标记。",
+            *filler[18:36],
+            "关键 error：旧记录缺少字段时触发 KeyError。",
+            *filler[36:52],
+            "commit abc1234 fix: handle compact receipt fail-open",
+            "验证结果：./scripts/check.sh 已通过（19 项单测）。",
+            *filler[52:],
+            "未测项：未覆盖宿主 UI 实际渲染。",
+            "尾注：原文详见输出文件。",
+        ]
+        full_artifact = "\n".join(artifact_lines)
+        full_reply = "\n".join([
+            "摘要结论：已提交修复并保留完整回执。",
+            *filler[:30],
+            "阻塞：待翠花复核中风险项。",
+            "commit abc1234",
+            "验证结果：check.sh 全部通过。",
+            *filler[30:55],
+            "末尾关键行：请按 output_file 回溯完整内容。",
+            envelope,
+        ])
+        out_path = Path(job["tasks"][0]["output_file"])
+        out_path.write_text(full_artifact, encoding="utf-8")
+        self.expect(self.change("update", job, pane=50, state="succeeded", reply=full_reply))
+
+        compact = self.expect(self.cli("status", "compact-ok", "--compact"))
+        ct = compact["tasks"][0]
+        self.assertEqual(compact["state"], "succeeded")
+        self.assertTrue(compact["done"])
+        self.assertTrue(ct["reused"])
+        self.assertEqual(ct["reuse_fallback_reason"], "none_needed")
+        self.assertEqual(ct["output_file"], str(out_path))
+        self.assertTrue(ct["artifact_exists"])
+        self.assertTrue(ct["artifact_truncated"])
+        self.assertEqual(ct["artifact_bytes"], len(full_artifact.encode("utf-8")))
+        self.assertEqual(ct["artifact_lines"], len(full_artifact.splitlines()))
+        self.assertLess(len(ct["artifact"].encode("utf-8")), ct["artifact_bytes"])
+        for marker in ("# 交付报告", "结论：", "中风险阻塞", "KeyError", "commit abc1234", "验证结果：", "未测项：", "尾注："):
+            self.assertIn(marker, ct["artifact"])
+
+        self.assertTrue(ct["reply_truncated"])
+        self.assertEqual(ct["reply_bytes"], len(full_reply.encode("utf-8")))
+        self.assertLess(len(ct["reply"].encode("utf-8")), ct["reply_bytes"])
+        for marker in ("摘要结论：", "阻塞：", "commit abc1234", "验证结果：", "末尾关键行：", envelope):
+            self.assertIn(marker, ct["reply"])
+
+        # Default and --full preserve exact original payloads without truncation metadata.
+        for extra in ((), ("--full",)):
+            with self.subTest(args=extra):
+                view = self.expect(self.cli("status", "compact-ok", *extra))
+                task = view["tasks"][0]
+                self.assertEqual(task["artifact"], full_artifact)
+                self.assertEqual(task["reply"], full_reply)
+                for key in ("artifact_truncated", "artifact_bytes", "artifact_lines", "reply_truncated", "reply_bytes"):
+                    self.assertNotIn(key, task)
+
+    def test_compact_fail_open_short_non_shrinking_and_exception(self):
+        job = self.create("compact-fo")
+        self.expect(self.change("launch", job, pane=51))
+        out_path = Path(job["tasks"][0]["output_file"])
+        # Short artifact/reply remain untouched with no truncation flags.
+        short_text = "短结论：一切正常。\n验证结果：passed。"
+        out_path.write_text(short_text, encoding="utf-8")
+        self.expect(self.change("update", job, pane=51, state="succeeded", reply=short_text))
+        view = self.expect(self.cli("status", "compact-fo", "--compact"))
+        task = view["tasks"][0]
+        self.assertEqual(task["artifact"], short_text)
+        self.assertEqual(task["reply"], short_text)
+        for key in ("artifact_truncated", "artifact_bytes", "artifact_lines", "reply_truncated", "reply_bytes"):
+            self.assertNotIn(key, task)
+
+        # Oversized reply dominated by a single tern-delivery block must not shrink or break.
+        big_envelope = (
+            "结论：回执较长。\n"
+            "```tern-delivery\n"
+            + json.dumps({"schema": "tern-delivery/v1", "job_id": "compact-fo", "index": 1,
+                          "status": "passed", "summary": "x" * 1500}, ensure_ascii=False)
+            + "\n```"
+        )
+        raw_text, truncated, orig_bytes, _ = job_store.compact_text(big_envelope)
+        self.assertFalse(truncated)
+        self.assertEqual(raw_text, big_envelope)
+        self.assertEqual(orig_bytes, len(big_envelope.encode("utf-8")))
+
+        # Unexpected exception inside compact_text fails open without crashing or truncating.
+        long_text = "\n".join(f"第 {i} 行内容较长用于测试异常降级。" for i in range(40))
+        broken = mock.Mock()
+        broken.finditer.side_effect = RuntimeError("boom")
+        with mock.patch.object(job_store, "TERN_DELIVERY_BLOCK", broken):
+            got, got_trunc, _, _ = job_store.compact_text(long_text)
+        self.assertFalse(got_trunc)
+        self.assertEqual(got, long_text)
+
+    def test_compact_fail_open_without_readable_output_file(self):
+        long_reply = "\n".join(f"日志行 {i:02d}：长回复内容用于验证无落盘句柄时 fail-open 透传。" for i in range(45))
+
+        # 1) output_file missing on disk
+        j_missing = self.create("compact-nofile")
+        self.expect(self.change("launch", j_missing, pane=52))
+        self.expect(self.change("update", j_missing, pane=52, state="succeeded", reply=long_reply))
+        v_missing = self.expect(self.cli("status", "compact-nofile", "--compact"))["tasks"][0]
+        self.assertFalse(v_missing["artifact_exists"])
+        self.assertEqual(v_missing["reply"], long_reply)
+        self.assertNotIn("reply_truncated", v_missing)
+
+        # 2) read-only task never reads output_file
+        j_ro = self.job("compact-ro", 1)
+        j_ro["tasks"][0]["read_only_intent"] = True
+        j_ro = self.expect(self.helper("create", j_ro))
+        Path(j_ro["tasks"][0]["output_file"]).write_text(long_reply, encoding="utf-8")
+        self.expect(self.change("launch", j_ro, pane=53))
+        self.expect(self.change("update", j_ro, pane=53, state="succeeded", reply=long_reply))
+        v_ro = self.expect(self.cli("status", "compact-ro", "--compact"))["tasks"][0]
+        self.assertFalse(v_ro["artifact_exists"])
+        self.assertEqual(v_ro["reply"], long_reply)
+        self.assertNotIn("reply_truncated", v_ro)
+
+        # 3) symlinked output_file is rejected safely and reply stays full
+        j_sym = self.create("compact-sym")
+        outside = self.home / "outside-compact.md"
+        outside.write_text(long_reply, encoding="utf-8")
+        Path(j_sym["tasks"][0]["output_file"]).symlink_to(outside)
+        self.expect(self.change("launch", j_sym, pane=54))
+        self.expect(self.change("update", j_sym, pane=54, state="succeeded", reply=long_reply))
+        v_sym = self.expect(self.cli("status", "compact-sym", "--compact"))["tasks"][0]
+        self.assertFalse(v_sym["artifact_exists"])
+        self.assertTrue(v_sym.get("artifact_unavailable"))
+        self.assertNotIn("output_file", v_sym)
+        self.assertEqual(v_sym["reply"], long_reply)
+        self.assertNotIn("reply_truncated", v_sym)
+
+    def test_compact_redacts_secrets_before_truncating(self):
+        job = self.create("compact-sec")
+        tok = job["token"]
+        self.expect(self.change("launch", job, pane=55))
+        lines = [
+            "结论：含敏感凭据测试。",
+            f"内部令牌泄漏测试：{tok}",
+            "Authorization: Bearer super-secret-bearer-token-987654",
+            "api_key=sk-proj-1234567890abcdefghijklmnop",
+            *[f"普通行 {i:02d}：填充长文本确保触发 compact 摘要。" for i in range(1, 50)],
+            "-----BEGIN PRIVATE KEY-----",
+            "secret-key-body-line-1",
+            "secret-key-body-line-2",
+            "-----END PRIVATE KEY-----",
+            "阻塞：发现凭据。",
+            "末尾：完成脱敏检查。",
+        ]
+        body = "\n".join(lines)
+        Path(job["tasks"][0]["output_file"]).write_text(body, encoding="utf-8")
+        self.expect(self.change("update", job, pane=55, state="succeeded", reply=body))
+
+        view = self.expect(self.cli("status", "compact-sec", "--compact"))
+        exported = json.dumps(view, ensure_ascii=False)
+        for secret in (tok, "super-secret-bearer-token", "sk-proj-1234567890", "secret-key-body-line", "PRIVATE KEY"):
+            self.assertNotIn(secret, exported)
+        task = view["tasks"][0]
+        self.assertTrue(task["artifact_truncated"])
+        self.assertTrue(task["reply_truncated"])
+        self.assertIn("[已脱敏]", task["artifact"])
+        self.assertIn("[已脱敏]", task["reply"])
+        self.assertIn("末尾：完成脱敏检查。", task["artifact"])
+
+    def test_cli_compact_full_argument_combinations_and_exit_codes(self):
+        # Succeeded job -> wait exit 0
+        j_ok = self.create("cli-ok")
+        self.expect(self.change("launch", j_ok, pane=60))
+        big = "\n".join(["结论：完成。", *[f"过程行 {i:02d}：详细步骤输出。" for i in range(45)], "验证结果：passed。"])
+        Path(j_ok["tasks"][0]["output_file"]).write_text(big, encoding="utf-8")
+        self.expect(self.change("update", j_ok, pane=60, state="succeeded", reply=big))
+        for args in (
+            ("wait", "cli-ok", "--compact"),
+            ("wait", "cli-ok", "2", "--compact"),
+            ("wait", "--compact", "cli-ok", "2"),
+        ):
+            with self.subTest(args=args):
+                v = self.expect(self.cli(*args), 0)
+                self.assertEqual(v["state"], "succeeded")
+                self.assertTrue(v["tasks"][0]["artifact_truncated"])
+                self.assertTrue(v["tasks"][0]["reply_truncated"])
+        v_full = self.expect(self.cli("wait", "cli-ok", "2", "--full"), 0)
+        self.assertEqual(v_full["tasks"][0]["artifact"], big)
+        self.assertNotIn("artifact_truncated", v_full["tasks"][0])
+
+        # Failed job -> wait exit 3
+        j_fail = self.create("cli-fail")
+        self.expect(self.change("launch", j_fail, pane=61))
+        Path(j_fail["tasks"][0]["output_file"]).write_text(big, encoding="utf-8")
+        self.expect(self.change("update", j_fail, pane=61, state="failed", error="boom"))
+        v_fail = self.expect(self.cli("wait", "cli-fail", "1", "--compact"), 3)
+        self.assertEqual(v_fail["state"], "failed")
+        self.assertTrue(v_fail["tasks"][0]["artifact_truncated"])
+
+        # Active job -> wait exit 124
+        j_run = self.create("cli-run")
+        self.expect(self.change("launch", j_run, pane=62))
+        v_run = self.expect(self.cli("wait", "cli-run", "1", "--compact"), 124)
+        self.assertEqual(v_run["state"], "working")
+        self.assertTrue(v_run["wait_timed_out"])
+
+        # Missing job -> exit 1
+        self.expect(self.cli("status", "missing", "--compact"), 1)
+        self.expect(self.cli("wait", "missing", "1", "--full"), 1)
+
+        # Invalid/conflicting CLI flags -> usage exit 2
+        for bad in (
+            ("status", "cli-ok", "--compact", "--full"),
+            ("status", "cli-ok", "--compact", "--compact"),
+            ("status", "cli-ok", "--bogus"),
+            ("wait", "cli-ok", "1", "--compact", "--full"),
+            ("wait", "cli-ok", "1", "--unknown"),
+            ("status", "--compact"),
+        ):
+            with self.subTest(bad=bad):
+                res = subprocess.run([str(CLI), *bad], text=True, capture_output=True, env=self.env, timeout=10)
+                self.assertEqual(res.returncode, 2, bad)
+                self.assertIn("--compact", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
