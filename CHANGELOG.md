@@ -10,7 +10,7 @@
 - 新增主备模型：OMP 会话出错自动主备互切，其他 Agent 可手动切换并恢复同一会话；可用备用模型新建会话，异步派单默认带 Bot 备用模型。
 - 备用模型可跨 Agent（`fallbackAgent`）：手动切换时新开会话并带最近对话摘录；Bot 树「新会话」改为分体按钮，可选主或备用模型。▾ 另有每个 Bot 最近 3 次单次选择，以及任选 Agent 与模型的弹窗。
 - 新增 AGY（Antigravity）Agent：YOLO 启动、`agy models` 模型列表、`--conversation` 恢复与额外工作区；人设和技能通过生成的隐藏自定义 Agent 加载，空白新会话也带人设。
-- AGY Bot 内部入口串联 `agy-acp-omp` 透明 ACP 代理（保留外层 `tern acp` 与底层 `lib/agy-bot.mjs`），隔离 `defaultMode` 与保护显式 `--model`，并支持 `TERN_BOT_AGY_OMP_BIN` 覆盖与 `TERN_BOT_AGY_RAW=1` 回退。
+- AGY Bot 内部入口串联 `agy-acp-omp` 透明 ACP 代理（保留外层 `tern acp` 与底层 `lib/agy-bot.mjs`），以 `patches/agy-omp-bot-isolated.patch` 的 `AGY_OMP_BOT_ISOLATED=1` 根治隔离显式 `--model`、`defaultMode` 与全局 `~/.gemini/antigravity-cli/settings.json`，改用一次性 `0700` 临时 `XDG_CONFIG_HOME` 并退出清理，瘦身 `lib/agy-bot.mjs`（单帧隔离坏 JSON、确认 stdin EOF 后才在 `SIGTERM` 报 0），将 AGY/Hindsight Node 测试接入 `scripts/check.sh`，并支持 `TERN_BOT_AGY_OMP_BIN` 覆盖与 `TERN_BOT_AGY_RAW=1` 回退。
 
 ## 0.3.0 - 2026-12-09
 

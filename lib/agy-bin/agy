@@ -6,8 +6,7 @@ raw_here=$(dirname -- "$0")
 here=$(cd -- "$raw_here" && pwd -P)
 
 strip_dir_from_path() {
-  local raw_dir=$1 real_dir=$2 old_path=${3-} out="" part norm first=1 dir_base resolved=""
-  dir_base=$(basename -- "$real_dir")
+  local raw_dir=$1 real_dir=$2 old_path=${3-} out="" part check_dir first=1 resolved=""
   if [[ -z $old_path ]]; then
     printf '%s' ""
     return 0
@@ -16,12 +15,17 @@ strip_dir_from_path() {
   local -a parts=()
   read -r -a parts <<< "${old_path}:"
   for part in ${parts[@]+"${parts[@]}"}; do
-    norm=${part%/}
-    if [[ $part == "$raw_dir" || $part == "$real_dir" || ( -n $norm && ( $norm == "$raw_dir" || $norm == "$real_dir" ) ) ]]; then
+    # In POSIX PATH, an empty segment refers to the current working directory.
+    if [[ -z $part ]]; then
+      check_dir=.
+    else
+      check_dir=$part
+    fi
+    if [[ $check_dir == "$raw_dir" || $check_dir == "$real_dir" || ${check_dir%/} == "$raw_dir" || ${check_dir%/} == "$real_dir" ]]; then
       continue
     fi
-    if [[ -n $norm && $(basename -- "$norm") == "$dir_base" && -d $norm ]]; then
-      resolved=$(cd -- "$norm" 2>/dev/null && pwd -P || true)
+    if [[ -d $check_dir ]]; then
+      resolved=$(cd -- "$check_dir" 2>/dev/null && pwd -P || true)
       if [[ $resolved == "$real_dir" ]]; then
         continue
       fi
@@ -49,14 +53,14 @@ if [[ ${1-} != acp || -z ${TERN_BOT_HINDSIGHT_BANK-} ]]; then
 fi
 
 if [[ ${TERN_BOT_AGY_RAW-} == 1 ]]; then
-  unset TERN_BOT_AGY_MODEL_GUARD
+  unset AGY_OMP_BOT_ISOLATED
   exec node "$here/../agy-bot.mjs" "$real_agy" "$@"
 fi
 
 omp_bin=${TERN_BOT_AGY_OMP_BIN:-"$HOME/.local/share/tern-bots/agy-omp/dist/agy-omp-darwin-arm64"}
 if [[ ! -f $omp_bin || ! -x $omp_bin ]]; then
   printf 'tern-bots: agy-omp binary not found or not executable: %s; falling back to direct agy-bot.mjs\n' "$omp_bin" >&2
-  unset TERN_BOT_AGY_MODEL_GUARD
+  unset AGY_OMP_BOT_ISOLATED
   exec node "$here/../agy-bot.mjs" "$real_agy" "$@"
 fi
 
@@ -93,8 +97,7 @@ for arg in "$@"; do
   esac
 done
 
-# Isolate agy-acp-omp's defaultMode settings without affecting agy, Hindsight, or user config.
-# Writing `{}` prevents agy-omp from falling back to legacy ~/.agy-omp-settings.json.
+# Preserve caller's XDG_CONFIG_HOME so agy-upstream can restore it for agy-bot.mjs and real agy.
 if [[ ${XDG_CONFIG_HOME+x} == x ]]; then
   export TERN_BOT_ORIG_XDG_SET=1
   export TERN_BOT_ORIG_XDG_CONFIG_HOME=$XDG_CONFIG_HOME
@@ -102,23 +105,55 @@ else
   export TERN_BOT_ORIG_XDG_SET=0
   unset TERN_BOT_ORIG_XDG_CONFIG_HOME
 fi
-omp_xdg=${TERN_BOT_AGY_XDG_DIR:-"$HOME/.local/share/tern-bots/agy-omp-bot-xdg"}
-if mkdir -p "$omp_xdg/agy-omp" 2>/dev/null && chmod 700 "$omp_xdg" "$omp_xdg/agy-omp" 2>/dev/null; then
-  tmp_settings="$omp_xdg/agy-omp/settings.json.tmp.$$"
-  if printf '{}\n' > "$tmp_settings" && mv -f "$tmp_settings" "$omp_xdg/agy-omp/settings.json"; then
-    export XDG_CONFIG_HOME=$omp_xdg
-  else
-    rm -f "$tmp_settings" 2>/dev/null || true
-    printf 'tern-bots: failed to initialize isolated XDG config for agy-omp at %s; falling back to direct agy-bot.mjs\n' "$omp_xdg" >&2
-    unset TERN_BOT_ORIG_XDG_SET TERN_BOT_ORIG_XDG_CONFIG_HOME TERN_BOT_AGY_MODEL_GUARD
-    exec node "$here/../agy-bot.mjs" "$real_agy" acp "$@"
-  fi
+
+# Always allocate a private 0700 temp dir for agy-acp-omp's XDG_CONFIG_HOME (never touch caller paths).
+# Writing `{}` prevents agy-omp from falling back to legacy ~/.agy-omp-settings.json.
+omp_xdg=""
+if omp_xdg=$(mktemp -d "${TMPDIR:-/tmp}/tern-agy-omp-xdg.XXXXXX" 2>/dev/null) \
+  && mkdir -m 700 "$omp_xdg/agy-omp" 2>/dev/null \
+  && printf '{}\n' > "$omp_xdg/agy-omp/settings.json"; then
+  export XDG_CONFIG_HOME=$omp_xdg
 else
-  printf 'tern-bots: failed to create isolated XDG dir for agy-omp at %s; falling back to direct agy-bot.mjs\n' "$omp_xdg" >&2
-  unset TERN_BOT_ORIG_XDG_SET TERN_BOT_ORIG_XDG_CONFIG_HOME TERN_BOT_AGY_MODEL_GUARD
+  if [[ -n $omp_xdg && -d $omp_xdg ]]; then
+    rm -rf -- "$omp_xdg" 2>/dev/null || true
+  fi
+  printf 'tern-bots: failed to initialize isolated temp XDG config for agy-omp; falling back to direct agy-bot.mjs\n' >&2
+  unset TERN_BOT_ORIG_XDG_SET TERN_BOT_ORIG_XDG_CONFIG_HOME AGY_OMP_BOT_ISOLATED
   exec node "$here/../agy-bot.mjs" "$real_agy" acp "$@"
 fi
 
 export AGY_BIN="$here/agy-upstream"
-export TERN_BOT_AGY_MODEL_GUARD=1
-exec "$omp_bin" --acp-proxy ${proxy_args[@]+"${proxy_args[@]}"}
+export AGY_OMP_BOT_ISOLATED=1
+
+# Run proxy as a child (instead of exec) so the temp XDG dir is removed on exit.
+# `<&0` keeps stdin connected in non-interactive shells, and signal traps forward INT/TERM/HUP,
+# wait for the proxy to exit, clean up, and re-raise the signal to preserve exit semantics.
+# Trade-off: an uncatchable SIGKILL leaves an empty 0700 dir in $TMPDIR.
+omp_pid=""
+# shellcheck disable=SC2329
+cleanup() {
+  if [[ -n $omp_xdg && -d $omp_xdg ]]; then
+    rm -rf -- "$omp_xdg" 2>/dev/null || true
+  fi
+}
+# shellcheck disable=SC2329
+forward_signal() {
+  local sig=$1
+  if [[ -n $omp_pid ]]; then
+    kill -"$sig" "$omp_pid" 2>/dev/null || true
+    wait "$omp_pid" 2>/dev/null || true
+  fi
+  cleanup
+  trap - "$sig" EXIT
+  kill -"$sig" "$$"
+}
+trap cleanup EXIT
+trap 'forward_signal INT' INT
+trap 'forward_signal TERM' TERM
+trap 'forward_signal HUP' HUP
+
+"$omp_bin" --acp-proxy ${proxy_args[@]+"${proxy_args[@]}"} <&0 &
+omp_pid=$!
+rc=0
+wait "$omp_pid" || rc=$?
+exit "$rc"

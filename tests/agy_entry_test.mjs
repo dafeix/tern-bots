@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
@@ -7,10 +8,11 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
@@ -22,11 +24,17 @@ const agyBinDir = fileURLToPath(new URL('../lib/agy-bin', import.meta.url));
 const agyWrapper = fileURLToPath(new URL('../lib/agy-bin/agy', import.meta.url));
 const agyUpstream = fileURLToPath(new URL('../lib/agy-bin/agy-upstream', import.meta.url));
 const agyBot = fileURLToPath(new URL('../lib/agy-bot.mjs', import.meta.url));
-const REAL_OMP_BIN = '/Users/rex/.local/share/tern-bots/agy-omp/dist/agy-omp-darwin-arm64';
+const REAL_OMP_BIN =
+  process.env.TERN_BOT_AGY_OMP_BIN ||
+  join(homedir(), '.local', 'share', 'tern-bots', 'agy-omp', 'dist', 'agy-omp-darwin-arm64');
 
 function writeExecutable(filePath, content) {
   writeFileSync(filePath, content, 'utf8');
   chmodSync(filePath, 0o755);
+}
+
+function sha256File(filePath) {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
 }
 
 function makeFixtureEnv(t, prefix = 'tern-agy-entry-') {
@@ -52,6 +60,7 @@ appendFileSync(process.env.TEST_LOG, JSON.stringify({
   xdg: process.env.XDG_CONFIG_HOME ?? null,
   origXdgSet: process.env.TERN_BOT_ORIG_XDG_SET ?? null,
   origXdgHome: process.env.TERN_BOT_ORIG_XDG_CONFIG_HOME ?? null,
+  botIsolated: process.env.AGY_OMP_BOT_ISOLATED ?? null,
   modelGuard: process.env.TERN_BOT_AGY_MODEL_GUARD ?? null,
   bank: process.env.TERN_BOT_HINDSIGHT_BANK ?? null,
   ctx: process.env.TERN_BOT_AGY_CONTEXT ?? null,
@@ -64,7 +73,7 @@ appendFileSync(process.env.TEST_LOG, JSON.stringify({
   writeExecutable(
     fakeOmp,
     `#!/usr/bin/env node
-import { appendFileSync, readFileSync, existsSync } from 'node:fs';
+import { appendFileSync, readFileSync, existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 const xdg = process.env.XDG_CONFIG_HOME ?? null;
 const settingsPath = xdg ? join(xdg, 'agy-omp', 'settings.json') : null;
@@ -74,11 +83,12 @@ appendFileSync(process.env.TEST_LOG, JSON.stringify({
   path: process.env.PATH,
   agyBin: process.env.AGY_BIN ?? null,
   xdg,
+  xdgMode: xdg && existsSync(xdg) ? (statSync(xdg).mode & 0o777) : null,
   ompSettingsExists: settingsPath ? existsSync(settingsPath) : false,
   ompSettings: settingsPath && existsSync(settingsPath) ? readFileSync(settingsPath, 'utf8').trim() : null,
   origXdgSet: process.env.TERN_BOT_ORIG_XDG_SET ?? null,
   origXdgHome: process.env.TERN_BOT_ORIG_XDG_CONFIG_HOME ?? null,
-  modelGuard: process.env.TERN_BOT_AGY_MODEL_GUARD ?? null,
+  botIsolated: process.env.AGY_OMP_BOT_ISOLATED ?? null,
 }) + '\\n');
 `,
   );
@@ -125,10 +135,18 @@ test('agy wrapper passes non-acp subcommands and non-bot acp directly to real ag
   ]);
 });
 
-test('agy wrapper routes bot acp to agy-omp, strips duplicate flags/PATH (incl symlink), and isolates XDG_CONFIG_HOME', t => {
+test('agy wrapper isolates temp XDG (0700) with cleanup, sets AGY_OMP_BOT_ISOLATED=1, ignores caller XDG override, and strips arbitrary symlink/empty PATH segments', t => {
   const fx = makeFixtureEnv(t);
-  const linkDir = join(fx.dir, 'agy-bin');
-  symlinkSync(agyBinDir, linkDir);
+  const arbitraryLink = join(fx.dir, 'my-shadow-bin');
+  symlinkSync(agyBinDir, arbitraryLink);
+
+  // Prepare a caller directory pointed to by legacy TERN_BOT_AGY_XDG_DIR: must NOT be chmodded or overwritten.
+  const callerDir = join(fx.dir, 'caller-shared-dir');
+  mkdirSync(join(callerDir, 'agy-omp'), { recursive: true, mode: 0o755 });
+  chmodSync(callerDir, 0o755);
+  const callerSettingsPath = join(callerDir, 'agy-omp', 'settings.json');
+  const callerSettingsOrig = JSON.stringify({ keepMe: true, defaultMode: 'plan' });
+  writeFileSync(callerSettingsPath, callerSettingsOrig);
 
   // Seed a global ~/.config/agy-omp/settings.json and legacy ~/.agy-omp-settings.json
   mkdirSync(join(fx.origXdg, 'agy-omp'), { recursive: true });
@@ -149,10 +167,13 @@ test('agy wrapper routes bot acp to agy-omp, strips duplicate flags/PATH (incl s
       'gemini-4-hydrogen-high',
     ],
     {
+      cwd: agyBinDir,
       env: {
         ...fx.baseEnv,
-        PATH: `${linkDir}:${agyBinDir}/:${fx.bin}:${nodeDir}:/usr/bin:/bin`,
+        // Leading empty segment refers to cwd (agyBinDir), plus arbitrary symlink name and trailing slash.
+        PATH: `:${arbitraryLink}:${agyBinDir}/:${fx.bin}:${nodeDir}:/usr/bin:/bin`,
         TERN_BOT_HINDSIGHT_BANK: 'feige-demo',
+        TERN_BOT_AGY_XDG_DIR: callerDir,
       },
       encoding: 'utf8',
       timeout: 5000,
@@ -175,14 +196,66 @@ test('agy wrapper routes bot acp to agy-omp, strips duplicate flags/PATH (incl s
     'gemini-4-hydrogen-high',
   ]);
   assert.equal(ev.agyBin, agyUpstream);
-  assert.equal(ev.modelGuard, '1');
-  assert(!ev.path.includes(agyBinDir), `PATH leaked agy-bin: ${ev.path}`);
-  assert(!ev.path.includes(linkDir), `PATH leaked symlinked agy-bin: ${ev.path}`);
+  assert.equal(ev.botIsolated, '1');
+  const pathParts = ev.path.split(':');
+  assert(!pathParts.includes(''), `empty PATH segment pointing to agy-bin leaked: ${ev.path}`);
+  assert(!pathParts.includes(arbitraryLink), `arbitrary symlink leaked in PATH: ${ev.path}`);
+  assert(!pathParts.some(p => p.startsWith(agyBinDir)), `agy-bin leaked in PATH: ${ev.path}`);
+
+  // Temp XDG dir checks: distinct from origXdg & callerDir, mode 0700, `{}` settings, cleaned up on exit.
   assert.notEqual(ev.xdg, fx.origXdg);
+  assert.notEqual(ev.xdg, callerDir);
+  assert.equal(ev.xdgMode, 0o700);
   assert.equal(ev.ompSettingsExists, true);
   assert.equal(ev.ompSettings, '{}');
+  assert.equal(existsSync(ev.xdg), false, `temp XDG dir should be cleaned up on exit: ${ev.xdg}`);
   assert.equal(ev.origXdgSet, '1');
   assert.equal(ev.origXdgHome, fx.origXdg);
+
+  // Caller dir untouched (BLOCK 3 regression guard).
+  assert.equal(statSync(callerDir).mode & 0o777, 0o755);
+  assert.equal(readFileSync(callerSettingsPath, 'utf8'), callerSettingsOrig);
+});
+
+test('agy wrapper propagates SIGTERM and cleans up temp XDG dir', async t => {
+  const fx = makeFixtureEnv(t, 'tern-agy-term-');
+  const readyFile = join(fx.dir, 'ready');
+  const xdgRecordFile = join(fx.dir, 'xdg-path');
+  const sleepingOmp = join(fx.dir, 'sleeping-omp');
+  writeExecutable(
+    sleepingOmp,
+    `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(xdgRecordFile)}, process.env.XDG_CONFIG_HOME ?? '');
+writeFileSync(${JSON.stringify(readyFile)}, 'ok');
+process.on('SIGTERM', () => process.exit(0));
+setInterval(() => {}, 1000);
+`,
+  );
+
+  const child = spawn(agyWrapper, ['acp', '--agent', 'tern-bot-term'], {
+    env: {
+      ...fx.baseEnv,
+      TERN_BOT_HINDSIGHT_BANK: 'feige-term',
+      TERN_BOT_AGY_OMP_BIN: sleepingOmp,
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const deadline = Date.now() + 5000;
+  while (!existsSync(readyFile) && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert(existsSync(readyFile), 'proxy should have started');
+  const tempXdg = readFileSync(xdgRecordFile, 'utf8');
+  assert(tempXdg && existsSync(tempXdg), 'temp XDG dir should exist while running');
+
+  child.kill('SIGTERM');
+  const { code, signal } = await new Promise(resolve =>
+    child.on('close', (c, s) => resolve({ code: c, signal: s })),
+  );
+  assert.equal(signal, 'SIGTERM', `expected SIGTERM propagation, got code=${code} signal=${signal}`);
+  assert.equal(existsSync(tempXdg), false, 'temp XDG dir should be cleaned up on SIGTERM');
 });
 
 test('agy wrapper honors TERN_BOT_AGY_RAW=1 and warns+falls back when binary is missing or directory', t => {
@@ -193,7 +266,7 @@ test('agy wrapper honors TERN_BOT_AGY_RAW=1 and warns+falls back when binary is 
       ...fx.baseEnv,
       TERN_BOT_HINDSIGHT_BANK: 'feige-raw',
       TERN_BOT_AGY_RAW: '1',
-      TERN_BOT_AGY_MODEL_GUARD: '1',
+      AGY_OMP_BOT_ISOLATED: '1',
     },
     input: '',
     encoding: 'utf8',
@@ -235,6 +308,7 @@ test('agy wrapper honors TERN_BOT_AGY_RAW=1 and warns+falls back when binary is 
   assert.equal(events.length, 3);
   for (const ev of events) {
     assert.equal(ev.who, 'real-agy');
+    assert.equal(ev.botIsolated, null);
     assert.equal(ev.modelGuard, null);
     assert.equal(ev.bank, null);
     assert.equal(ev.xdg, fx.origXdg);
@@ -243,14 +317,19 @@ test('agy wrapper honors TERN_BOT_AGY_RAW=1 and warns+falls back when binary is 
 
 test('agy-upstream restores XDG_CONFIG_HOME (set and unset), scrubs env for usage --json, and routes only acp to agy-bot', t => {
   const fx = makeFixtureEnv(t);
+  const arbitraryLink = join(fx.dir, 'upstream-shadow');
+  symlinkSync(agyBinDir, arbitraryLink);
 
   // 1. usage --json with orig XDG set -> direct real-agy, env scrubbed
   const usageRes = spawnSync(agyUpstream, ['usage', '--json'], {
+    cwd: agyBinDir,
     env: {
       ...fx.baseEnv,
+      PATH: `:${arbitraryLink}:${fx.bin}:${nodeDir}:/usr/bin:/bin`,
       XDG_CONFIG_HOME: join(fx.dir, 'isolated-xdg'),
       TERN_BOT_ORIG_XDG_SET: '1',
       TERN_BOT_ORIG_XDG_CONFIG_HOME: fx.origXdg,
+      AGY_OMP_BOT_ISOLATED: '1',
       TERN_BOT_HINDSIGHT_BANK: 'feige-demo',
       TERN_BOT_AGY_CONTEXT: '/tmp/ctx.md',
       TERN_BOT_AGY_CWD: '/tmp/ws',
@@ -267,6 +346,7 @@ test('agy-upstream restores XDG_CONFIG_HOME (set and unset), scrubs env for usag
       ...fx.baseEnv,
       XDG_CONFIG_HOME: join(fx.dir, 'isolated-xdg'),
       TERN_BOT_ORIG_XDG_SET: '0',
+      AGY_OMP_BOT_ISOLATED: '1',
       TERN_BOT_HINDSIGHT_BANK: 'feige-demo',
       TERN_BOT_AGY_MODEL_GUARD: '1',
     },
@@ -282,187 +362,142 @@ test('agy-upstream restores XDG_CONFIG_HOME (set and unset), scrubs env for usag
   assert.deepEqual(events[0].argv, ['usage', '--json']);
   assert.equal(events[0].xdg, fx.origXdg);
   assert.equal(events[0].origXdgSet, null);
+  assert.equal(events[0].botIsolated, null);
   assert.equal(events[0].bank, null);
   assert.equal(events[0].ctx, null);
   assert.equal(events[0].modelGuard, null);
+  assert(!events[0].path.split(':').includes(''));
+  assert(!events[0].path.split(':').includes(arbitraryLink));
 
   assert.equal(events[1].who, 'real-agy');
   assert.deepEqual(events[1].argv, ['acp', '--process-per-session']);
   assert.equal(events[1].xdg, null);
   assert.equal(events[1].origXdgSet, null);
+  assert.equal(events[1].botIsolated, null);
   assert.equal(events[1].bank, null);
   assert.equal(events[1].modelGuard, null);
 });
 
-test('agy-bot model guard blocks proxy auto-override matching settings.json but permits manual switches and raw mode', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'tern-agy-guard-'));
+test('agy-bot isolates malformed JSON frames, drains retains on external SIGTERM without returning 0, and returns 0 only on EOF+SIGTERM', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tern-agy-bot-notes-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const settingsDir = join(dir, '.gemini', 'antigravity-cli');
-  mkdirSync(settingsDir, { recursive: true });
-  writeFileSync(
-    join(settingsDir, 'settings.json'),
-    JSON.stringify({ model: 'Gemini 4 Neon (High)' }),
-  );
 
-  const peerCode = `
+  // 1. Bad JSON frame on stdin and stdout does not terminate the session.
+  const jsonPeer = `
 import { createInterface } from 'node:readline';
-const configOptions = [
-  {
-    id: 'model',
-    category: 'model',
-    type: 'select',
-    currentValue: 'gemini-4-hydrogen',
-    options: [
-      { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
-      { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
-      { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
-    ],
-  },
-  {
-    id: 'thought_level',
-    category: 'thought_level',
-    type: 'select',
-    currentValue: 'low',
-    options: [
-      { value: 'low', name: 'Low' },
-      { value: 'high', name: 'High' },
-    ],
-  },
-];
-const forwarded = [];
 const send = f => process.stdout.write(JSON.stringify(f) + '\\n');
 for await (const line of createInterface({ input: process.stdin })) {
   const msg = JSON.parse(line);
+  if (!msg || typeof msg !== 'object') continue;
   if (msg.method === 'session/new') {
-    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's1', configOptions } });
-  } else if (msg.method === 'session/set_config_option') {
-    forwarded.push({ configId: msg.params.configId, value: msg.params.value });
-    send({ jsonrpc: '2.0', id: msg.id, result: { configOptions, forwarded } });
+    process.stdout.write('{not-valid-stdout-json\\n');
+    send(null);
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's1' } });
   } else if (msg.method === 'session/prompt') {
-    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', forwarded } });
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', ok: true } });
+  }
+}`;
+  const ctxFile = join(dir, 'ctx.md');
+  writeFileSync(ctxFile, 'CTX');
+  const jsonChild = spawn(
+    process.execPath,
+    [agyBot, process.execPath, '--input-type=module', '-e', jsonPeer],
+    {
+      env: { HOME: dir, TERN_BOT_AGY_CONTEXT: ctxFile, TERN_BOT_AGY_CWD: dir },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    },
+  );
+  let jsonStderr = '';
+  jsonChild.stderr.on('data', chunk => { jsonStderr += chunk; });
+  const received = [];
+  createInterface({ input: jsonChild.stdout }).on('line', line => received.push(line));
+  jsonChild.stdin.write('{not-valid-stdin-json\n');
+  jsonChild.stdin.write('null\n');
+  jsonChild.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: dir } }) + '\n');
+  jsonChild.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 's1', prompt: [{ type: 'text', text: 'hi' }] } }) + '\n');
+  jsonChild.stdin.end();
+  const jsonExit = await new Promise(resolve => jsonChild.on('close', resolve));
+  assert.equal(jsonExit, 0, jsonStderr);
+  assert.match(jsonStderr, /skipping invalid JSON frame/);
+  const parsed = received.map(l => JSON.parse(l));
+  assert(parsed.some(m => m && m.id === 2 && m.result?.ok === true), `expected prompt reply after bad JSON: ${received.join('\n')}`);
+
+  // 2. External SIGTERM while stdin is still open drains retains and preserves SIGTERM (never reports 0).
+  const hindsightLog = join(dir, 'retain.jsonl');
+  const preload = join(dir, 'preload.mjs');
+  writeFileSync(
+    preload,
+    `import { appendFileSync } from 'node:fs';
+globalThis.fetch = async (url, init) => {
+  const s = String(url);
+  if (s.includes('/memories/recall')) return Response.json({ results: [] });
+  await new Promise(r => setTimeout(r, 150));
+  appendFileSync(${JSON.stringify(hindsightLog)}, JSON.stringify({ url: s, body: init?.body }) + '\\n');
+  return Response.json({ success: true });
+};
+`,
+  );
+  const envFile = join(dir, 'hs.env');
+  writeFileSync(envFile, 'HINDSIGHT_API_TENANT_API_KEY="tok"\n');
+  const sigPeer = `
+import { createInterface } from 'node:readline';
+const send = f => process.stdout.write(JSON.stringify(f) + '\\n');
+process.on('SIGTERM', () => {
+  // Die by SIGTERM so parent sees signal termination.
+  process.removeAllListeners('SIGTERM');
+  process.kill(process.pid, 'SIGTERM');
+});
+for await (const line of createInterface({ input: process.stdin })) {
+  const msg = JSON.parse(line);
+  if (msg.method === 'session/prompt') {
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } } },
+    });
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
   }
 }`;
 
-  async function runGuard(env, args, frames) {
+  const runSigCase = async (closeStdinFirst) => {
+    rmSync(hindsightLog, { force: true });
     const child = spawn(
       process.execPath,
-      [agyBot, process.execPath, '--input-type=module', '-e', peerCode, ...args],
-      { env: { HOME: dir, ...env }, stdio: ['pipe', 'pipe', 'pipe'] },
+      ['--import', preload, agyBot, process.execPath, '--input-type=module', '-e', sigPeer],
+      {
+        env: { HOME: dir, TERN_BOT_HINDSIGHT_BANK: 'feige-sig', TERN_BOT_HINDSIGHT_ENV: envFile },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
     );
-    let stderr = '';
-    child.stderr.on('data', chunk => { stderr += chunk; });
     const rl = createInterface({ input: child.stdout });
-    const iter = rl[Symbol.asyncIterator]();
-    const responses = [];
-    for (const f of frames) {
-      child.stdin.write(JSON.stringify(f) + '\n');
-      const { value, done } = await iter.next();
-      assert(!done, `unexpected EOF: ${stderr}`);
-      responses.push(JSON.parse(value));
+    const donePromise = new Promise(resolve => {
+      rl.on('line', line => {
+        const m = JSON.parse(line);
+        if (m.id === 1) resolve(m);
+      });
+    });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/prompt', params: { sessionId: 's1', prompt: [{ type: 'text', text: 'save this turn' }] } }) + '\n');
+    await donePromise;
+    if (closeStdinFirst) {
+      child.stdin.end();
+      await new Promise(r => setTimeout(r, 30));
     }
-    child.stdin.end();
-    const code = await new Promise(resolve => child.on('close', resolve));
-    assert.equal(code, 0, stderr);
-    return responses;
-  }
+    child.kill('SIGTERM');
+    const outcome = await new Promise(resolve => child.on('close', (code, signal) => resolve({ code, signal })));
+    assert(existsSync(hindsightLog), 'in-flight retain must finish draining even on SIGTERM');
+    return outcome;
+  };
 
-  // Guard enabled (no memory, no context -> also checks stdio piping!)
-  const guarded = await runGuard(
-    { TERN_BOT_AGY_MODEL_GUARD: '1' },
-    ['acp', '--model', 'gemini-4-hydrogen-low'],
-    [
-      { jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: dir } },
-      // Auto override #1 (model -> gemini-4-neon): blocked
-      { jsonrpc: '2.0', id: 2, method: 'session/set_config_option', params: { sessionId: 's1', configId: 'model', value: 'gemini-4-neon' } },
-      // Auto override #2 (thought_level -> high): blocked
-      { jsonrpc: '2.0', id: 3, method: 'session/set_config_option', params: { sessionId: 's1', configId: 'thought_level', value: 'high' } },
-      // Manual switch to the SAME saved model: MUST pass through
-      { jsonrpc: '2.0', id: 4, method: 'session/set_config_option', params: { sessionId: 's1', configId: 'model', value: 'gemini-4-neon' } },
-      { jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: 's1', prompt: [{ type: 'text', text: 'hi' }] } },
-    ],
-  );
-  assert.equal(guarded[1].result.forwarded, undefined, 'auto model override must be intercepted');
-  assert.equal(guarded[1].result.configOptions[0].currentValue, 'gemini-4-hydrogen');
-  assert.equal(guarded[2].result.forwarded, undefined, 'auto thought_level override must be intercepted');
-  assert.equal(guarded[2].result.configOptions[1].currentValue, 'low');
-  assert.deepEqual(guarded[3].result.forwarded, [{ configId: 'model', value: 'gemini-4-neon' }]);
+  const openStdinRes = await runSigCase(false);
+  assert.notEqual(openStdinRes.code, 0, 'SIGTERM while stdin is open must not report exit 0');
+  assert.equal(openStdinRes.signal, 'SIGTERM');
 
-  // Guard disabled (raw mode): passes straight through
-  const raw = await runGuard(
-    {},
-    ['acp', '--model', 'gemini-4-hydrogen-low'],
-    [
-      { jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: dir } },
-      { jsonrpc: '2.0', id: 2, method: 'session/set_config_option', params: { sessionId: 's1', configId: 'model', value: 'gemini-4-neon' } },
-    ],
-  );
-  assert.deepEqual(raw[1].result.forwarded, [{ configId: 'model', value: 'gemini-4-neon' }]);
+  const eofStdinRes = await runSigCase(true);
+  assert.equal(eofStdinRes.code, 0, `SIGTERM after confirmed stdin EOF should exit 0, got ${JSON.stringify(eofStdinRes)}`);
 });
 
-test(
-  'E2E smoke: agy wrapper + real agy-omp --acp-proxy + agy-upstream + agy-bot + fake upstream agy + fake Hindsight',
-  { skip: !existsSync(REAL_OMP_BIN) },
-  async t => {
-    const fx = makeFixtureEnv(t, 'tern-agy-e2e-');
-    const ws = join(fx.dir, 'workspace');
-    mkdirSync(join(ws, '.agents', 'skills', 'demo-skill'), { recursive: true });
-    writeFileSync(
-      join(ws, '.agents', 'skills', 'demo-skill', 'SKILL.md'),
-      '---\nname: demo-skill\ndescription: E2E demo skill\n---\n\nDEMO_SKILL_BODY_MARKER\n',
-    );
-    const ctxFile = join(fx.dir, 'context.md');
-    writeFileSync(ctxFile, 'BOT_SESSION_CTX_MARKER');
-
-    // Global settings trying to force Orchestrator (Neon) and plan mode
-    mkdirSync(join(fx.home, '.gemini', 'antigravity-cli'), { recursive: true });
-    writeFileSync(
-      join(fx.home, '.gemini', 'antigravity-cli', 'settings.json'),
-      JSON.stringify({ model: 'Orchestrator (Neon)' }),
-    );
-    mkdirSync(join(fx.origXdg, 'agy-omp'), { recursive: true });
-    writeFileSync(
-      join(fx.origXdg, 'agy-omp', 'settings.json'),
-      JSON.stringify({ defaultMode: 'plan' }),
-    );
-
-    // Fake Hindsight preload (intercepts 127.0.0.1:8888 without touching real Hindsight)
-    const hindsightLog = join(fx.dir, 'hindsight.jsonl');
-    const preload = join(fx.dir, 'hindsight-preload.mjs');
-    writeFileSync(
-      preload,
-      `import { appendFileSync } from 'node:fs';
-const origFetch = globalThis.fetch;
-globalThis.fetch = async (url, init) => {
-  const s = String(url);
-  if (s.startsWith('http://127.0.0.1:8888/v1/default/banks/feige-e2e/')) {
-    const body = init?.body ? JSON.parse(init.body) : {};
-    appendFileSync(${JSON.stringify(hindsightLog)}, JSON.stringify({ url: s, method: init?.method ?? 'GET', body }) + '\\n');
-    if (s.includes('/memories/recall')) {
-      return Response.json({ results: [{ text: 'RECALLED_FACT_ALPHA' }] });
-    }
-    return Response.json({ success: true });
-  }
-  return origFetch(url, init);
-};
-`,
-    );
-    const readHindsightCalls = () =>
-      existsSync(hindsightLog)
-        ? readFileSync(hindsightLog, 'utf8')
-            .trim()
-            .split('\n')
-            .filter(Boolean)
-            .map(line => JSON.parse(line))
-        : [];
-
-    const envFile = join(fx.dir, 'hindsight.env');
-    writeFileSync(envFile, 'HINDSIGHT_API_TENANT_API_KEY="e2e-token"\n');
-
-    // Fake upstream agy supporting both `usage --json` and `acp`
-    const upstreamLog = join(fx.dir, 'upstream.jsonl');
-    writeExecutable(
-      fx.realAgy,
-      `#!/usr/bin/env node
+function createFakeAgyScript(upstreamLog) {
+  return `#!/usr/bin/env node
 import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
@@ -474,6 +509,7 @@ appendFileSync(${JSON.stringify(upstreamLog)}, JSON.stringify({
   hasCtxEnv: 'TERN_BOT_AGY_CONTEXT' in process.env,
   hasBankEnv: 'TERN_BOT_HINDSIGHT_BANK' in process.env,
   hasGuardEnv: 'TERN_BOT_AGY_MODEL_GUARD' in process.env,
+  hasIsolatedEnv: 'AGY_OMP_BOT_ISOLATED' in process.env,
 }) + '\\n');
 
 if (args[0] === 'usage' && args[1] === '--json') {
@@ -506,6 +542,7 @@ const buildConfig = () => [
     options: [
       { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
       { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+      { value: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
     ],
   },
   {
@@ -520,6 +557,27 @@ const buildConfig = () => [
     ],
   },
 ];
+const sessionPayload = sid => ({
+  sessionId: sid,
+  configOptions: buildConfig(),
+  modes: {
+    currentModeId: currentMode,
+    availableModes: [
+      { id: 'default', name: 'Default' },
+      { id: 'plan', name: 'Plan' },
+      { id: 'auto', name: 'Auto' },
+    ],
+  },
+  models: {
+    currentModelId: currentModel,
+    availableModels: [
+      { modelId: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+      { modelId: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)' },
+      { modelId: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+      { modelId: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
+    ],
+  },
+});
 const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n');
 
 for await (const line of createInterface({ input: process.stdin })) {
@@ -528,29 +586,11 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (msg.method === 'initialize') {
     send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
   } else if (msg.method === 'session/new') {
-    send({
-      jsonrpc: '2.0',
-      id: msg.id,
-      result: {
-        sessionId: 'sess-e2e-1',
-        configOptions: buildConfig(),
-        modes: {
-          currentModeId: currentMode,
-          availableModes: [
-            { id: 'default', name: 'Default' },
-            { id: 'plan', name: 'Plan' },
-            { id: 'auto', name: 'Auto' },
-          ],
-        },
-        models: {
-          currentModelId: currentModel,
-          availableModels: [
-            { modelId: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
-            { modelId: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
-          ],
-        },
-      },
-    });
+    send({ jsonrpc: '2.0', id: msg.id, result: sessionPayload('sess-e2e-1') });
+  } else if (msg.method === 'session/load') {
+    send({ jsonrpc: '2.0', id: msg.id, result: sessionPayload(msg.params.sessionId) });
+  } else if (msg.method === 'session/close') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
   } else if (msg.method === 'session/set_config_option') {
     if (msg.params.configId === 'model') currentModel = msg.params.value;
     if (msg.params.configId === 'mode') currentMode = msg.params.value;
@@ -574,51 +614,121 @@ for await (const line of createInterface({ input: process.stdin })) {
     send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
   }
 }
-`,
-    );
+`;
+}
 
-    const child = spawn(
-      agyWrapper,
-      ['acp', '--dangerously-skip-permissions', '--agent', 'tern-bot-e2e', '--model', 'gemini-4-hydrogen'],
-      {
-        env: {
-          HOME: fx.home,
-          PATH: `${agyBinDir}:${fx.bin}:${nodeDir}:/usr/bin:/bin`,
-          XDG_CONFIG_HOME: fx.origXdg,
-          TERN_BOT_HINDSIGHT_BANK: 'feige-e2e',
-          TERN_BOT_HINDSIGHT_ENV: envFile,
-          TERN_BOT_AGY_CONTEXT: ctxFile,
-          TERN_BOT_AGY_CWD: ws,
-          TERN_BOT_AGY_OMP_BIN: REAL_OMP_BIN,
-          NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
-        },
-        stdio: ['pipe', 'pipe', 'pipe'],
+function createFakeHindsightPreload(hindsightLog) {
+  return `import { appendFileSync } from 'node:fs';
+const origFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  const s = String(url);
+  if (s.startsWith('http://127.0.0.1:8888/v1/default/banks/feige-e2e/')) {
+    const body = init?.body ? JSON.parse(init.body) : {};
+    appendFileSync(${JSON.stringify(hindsightLog)}, JSON.stringify({ url: s, method: init?.method ?? 'GET', body }) + '\\n');
+    if (s.includes('/memories/recall')) {
+      return Response.json({ results: [{ text: 'RECALLED_FACT_ALPHA' }] });
+    }
+    return Response.json({ success: true });
+  }
+  return origFetch(url, init);
+};
+`;
+}
+
+function spawnE2eProxy(fx, ctxFile, ws, envFile, preload) {
+  const child = spawn(
+    agyWrapper,
+    ['acp', '--dangerously-skip-permissions', '--agent', 'tern-bot-e2e', '--model', 'gemini-4-hydrogen'],
+    {
+      env: {
+        HOME: fx.home,
+        PATH: `${agyBinDir}:${fx.bin}:${nodeDir}:/usr/bin:/bin`,
+        XDG_CONFIG_HOME: fx.origXdg,
+        TERN_BOT_HINDSIGHT_BANK: 'feige-e2e',
+        TERN_BOT_HINDSIGHT_ENV: envFile,
+        TERN_BOT_AGY_CONTEXT: ctxFile,
+        TERN_BOT_AGY_CWD: ws,
+        TERN_BOT_AGY_OMP_BIN: REAL_OMP_BIN,
+        NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
       },
-    );
-    let stderr = '';
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    const rl = createInterface({ input: child.stdout });
-    const pending = new Map();
-    const updates = [];
-    rl.on('line', line => {
-      if (!line.trim()) return;
-      const msg = JSON.parse(line);
-      if (msg.method === 'session/update') {
-        updates.push(msg.params.update);
-      } else if (msg.id != null && pending.has(msg.id)) {
-        pending.get(msg.id)(msg);
-        pending.delete(msg.id);
-      }
-    });
-    const rpc = (id, method, params) =>
-      new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`timeout waiting for ${method} (stderr: ${stderr})`)), 10000);
-        pending.set(id, msg => {
-          clearTimeout(timer);
-          resolve(msg);
-        });
-        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      stdio: ['pipe', 'pipe', 'pipe'],
+    },
+  );
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  const rl = createInterface({ input: child.stdout });
+  const pending = new Map();
+  const updates = [];
+  rl.on('line', line => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.method === 'session/update') {
+      updates.push(msg.params.update);
+    } else if (msg.id != null && pending.has(msg.id)) {
+      pending.get(msg.id)(msg);
+      pending.delete(msg.id);
+    }
+  });
+  const rpc = (id, method, params) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timeout waiting for ${method} (stderr: ${stderr})`)), 10000);
+      pending.set(id, msg => {
+        clearTimeout(timer);
+        resolve(msg);
       });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+  return { child, rpc, updates, getStderr: () => stderr };
+}
+
+test(
+  'E2E smoke: isolated agy-omp proxy preserves --model and global settings.json, allows manual & /orch switches, and expands /skill: to SKILL.md path',
+  { skip: !existsSync(REAL_OMP_BIN) },
+  async t => {
+    const fx = makeFixtureEnv(t, 'tern-agy-e2e-');
+    const ws = join(fx.dir, 'workspace');
+    const skillMdPath = join(ws, '.agents', 'skills', 'demo-skill', 'SKILL.md');
+    mkdirSync(dirname(skillMdPath), { recursive: true });
+    writeFileSync(
+      skillMdPath,
+      '---\nname: demo-skill\ndescription: E2E demo skill\n---\n\nDEMO_SKILL_BODY_MARKER\n',
+    );
+    const ctxFile = join(fx.dir, 'context.md');
+    writeFileSync(ctxFile, 'BOT_SESSION_CTX_MARKER');
+
+    // Global settings trying to force Orchestrator (Neon) and plan mode
+    const globalSettingsPath = join(fx.home, '.gemini', 'antigravity-cli', 'settings.json');
+    const globalOmpSettingsPath = join(fx.origXdg, 'agy-omp', 'settings.json');
+    const legacyOmpSettingsPath = join(fx.home, '.agy-omp-settings.json');
+    mkdirSync(dirname(globalSettingsPath), { recursive: true });
+    writeFileSync(globalSettingsPath, JSON.stringify({ model: 'Orchestrator (Neon)' }));
+    mkdirSync(dirname(globalOmpSettingsPath), { recursive: true });
+    writeFileSync(globalOmpSettingsPath, JSON.stringify({ defaultMode: 'plan' }));
+    writeFileSync(legacyOmpSettingsPath, JSON.stringify({ defaultMode: 'plan' }));
+
+    const globalSettingsShaBefore = sha256File(globalSettingsPath);
+    const globalOmpSettingsShaBefore = sha256File(globalOmpSettingsPath);
+    const legacyOmpSettingsShaBefore = sha256File(legacyOmpSettingsPath);
+
+    const hindsightLog = join(fx.dir, 'hindsight.jsonl');
+    const preload = join(fx.dir, 'hindsight-preload.mjs');
+    writeFileSync(preload, createFakeHindsightPreload(hindsightLog));
+    const readHindsightCalls = () =>
+      existsSync(hindsightLog)
+        ? readFileSync(hindsightLog, 'utf8')
+            .trim()
+            .split('\n')
+            .filter(Boolean)
+            .map(line => JSON.parse(line))
+        : [];
+
+    const envFile = join(fx.dir, 'hindsight.env');
+    writeFileSync(envFile, 'HINDSIGHT_API_TENANT_API_KEY="e2e-token"\n');
+
+    const upstreamLog = join(fx.dir, 'upstream.jsonl');
+    writeExecutable(fx.realAgy, createFakeAgyScript(upstreamLog));
+
+    const { child, rpc, updates, getStderr } = spawnE2eProxy(fx, ctxFile, ws, envFile, preload);
 
     // 1. initialize
     const initRes = await rpc(1, 'initialize', { protocolVersion: 1, clientCapabilities: {} });
@@ -627,35 +737,100 @@ for await (const line of createInterface({ input: process.stdin })) {
     // 2. session/new -> must preserve gemini-4-hydrogen and default mode (NOT Orchestrator (Neon) / plan)
     const newRes = await rpc(2, 'session/new', { cwd: ws, mcpServers: [] });
     assert(!newRes.error, JSON.stringify(newRes));
-    const modelOpt = newRes.result.configOptions.find(o => o.id === 'model');
-    const modeOpt = newRes.result.configOptions.find(o => o.id === 'mode');
-    assert.equal(modelOpt.currentValue, 'gemini-4-hydrogen', 'global settings.json model must NOT overwrite explicit Bot model');
-    assert.equal(modeOpt.currentValue, 'default', 'global agy-omp defaultMode must NOT overwrite Bot mode');
+    assert.equal(newRes.result.configOptions.find(o => o.id === 'model').currentValue, 'gemini-4-hydrogen');
+    assert.equal(newRes.result.configOptions.find(o => o.id === 'mode').currentValue, 'default');
 
-    // 3. /usage -> local reply from fake agy usage --json, ZERO Hindsight calls
-    updates.length = 0;
-    const usagePromptRes = await rpc(3, 'session/prompt', {
-      sessionId: 'sess-e2e-1',
-      prompt: [{ type: 'text', text: '/usage' }],
-    });
-    assert.equal(usagePromptRes.result.stopReason, 'end_turn');
-    const usageText = updates
-      .filter(u => u.sessionUpdate === 'agent_message_chunk')
-      .map(u => u.content?.text ?? '')
-      .join('');
-    assert.match(usageText, /85%/);
-    assert.equal(readHindsightCalls().length, 0, '/usage must not trigger Hindsight recall or retain');
-
-    // 3b. /orch, /skills, /yolo status -> local proxy commands, ZERO Hindsight calls
-    for (const [id, cmd] of [[31, '/orch status'], [32, '/skills'], [33, '/yolo status']]) {
+    // 3. Local commands -> zero Hindsight calls
+    for (const [id, cmd, check] of [
+      [3, '/usage', text => assert.match(text, /85%/)],
+      [31, '/orch status', text => assert.match(text, /Orchestrator Configuration/)],
+      [32, '/skills', text => assert.match(text, /demo-skill/)],
+      [33, '/yolo status', text => assert.match(text, /saved default: `none`/)],
+    ]) {
       updates.length = 0;
       const localRes = await rpc(id, 'session/prompt', {
         sessionId: 'sess-e2e-1',
         prompt: [{ type: 'text', text: cmd }],
       });
       assert.equal(localRes.result.stopReason, 'end_turn', cmd);
+      const reply = updates.filter(u => u.sessionUpdate === 'agent_message_chunk').map(u => u.content?.text ?? '').join('');
+      check(reply);
       assert.equal(readHindsightCalls().length, 0, `${cmd} must not trigger Hindsight recall or retain`);
     }
+
+    // 3b. Mutating /orch commands & orchestrator_* configOptions refuse global settings writes in isolated mode
+    for (const [id, cmd] of [
+      [34, '/orch planner neon high'],
+      [35, '/orch preset neon-hydrogen'],
+    ]) {
+      updates.length = 0;
+      const res = await rpc(id, 'session/prompt', {
+        sessionId: 'sess-e2e-1',
+        prompt: [{ type: 'text', text: cmd }],
+      });
+      assert.equal(res.result.stopReason, 'end_turn', cmd);
+      const reply = updates.filter(u => u.sessionUpdate === 'agent_message_chunk').map(u => u.content?.text ?? '').join('');
+      assert.match(reply, /isolated/i, `expected isolation notice for ${cmd}: ${reply}`);
+    }
+
+    // Switch to Orchestrator (Neon) first (same model as global settings.json -> MUST NOT be blocked!)
+    const switchNeonRes = await rpc(36, 'session/set_config_option', {
+      sessionId: 'sess-e2e-1',
+      configId: 'model',
+      value: 'gemini-pro-orchestrator-neon',
+    });
+    assert(!switchNeonRes.error, JSON.stringify(switchNeonRes));
+    assert.equal(
+      switchNeonRes.result.configOptions.find(o => o.id === 'model').currentValue,
+      'gemini-pro-orchestrator-neon',
+    );
+
+    for (const [id, configId, value] of [
+      [37, 'orchestrator_planner', 'Gemini 4 Hydrogen (High)'],
+      [38, 'orchestrator_executor', 'Gemini 4 Hydrogen (High)'],
+      [39, 'orchestrator_preset', 'neon-hydrogen'],
+    ]) {
+      const errRes = await rpc(id, 'session/set_config_option', {
+        sessionId: 'sess-e2e-1',
+        configId,
+        value,
+      });
+      assert(errRes.error, `expected error for ${configId} in isolated mode`);
+      assert.match(errRes.error.message, /isolated/i);
+    }
+
+    // /orch reload must succeed without overwriting model or mode
+    updates.length = 0;
+    const reloadRes = await rpc(391, 'session/prompt', {
+      sessionId: 'sess-e2e-1',
+      prompt: [{ type: 'text', text: '/orch reload' }],
+    });
+    assert.equal(reloadRes.result.stopReason, 'end_turn');
+    assert.match(
+      updates.filter(u => u.sessionUpdate === 'agent_message_chunk').map(u => u.content?.text ?? '').join(''),
+      /Reloaded ACP worker/,
+    );
+
+    // /orch carbon must switch model cleanly without mutating global settings.json
+    updates.length = 0;
+    const orchCarbonRes = await rpc(392, 'session/prompt', {
+      sessionId: 'sess-e2e-1',
+      prompt: [{ type: 'text', text: '/orch carbon' }],
+    });
+    assert.equal(orchCarbonRes.result.stopReason, 'end_turn');
+    assert.match(
+      updates.filter(u => u.sessionUpdate === 'agent_message_chunk').map(u => u.content?.text ?? '').join(''),
+      /Orchestrator \(Carbon\)/,
+    );
+
+    // Switching mode must not persist to caller's global agy-omp settings.json
+    const modeRes = await rpc(393, 'session/set_config_option', {
+      sessionId: 'sess-e2e-1',
+      configId: 'mode',
+      value: 'auto',
+    });
+    assert(!modeRes.error, JSON.stringify(modeRes));
+    assert.equal(modeRes.result.configOptions.find(o => o.id === 'mode').currentValue, 'auto');
 
     // 4. Normal conversation -> context injected + Hindsight recall + retain
     updates.length = 0;
@@ -670,7 +845,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       .join('');
     assert.equal(chatText, 'REPLY_OK hasCtx=true hasRecall=true');
 
-    // 4b. /skill:<name> expands local SKILL.md cleanly and coexists with agy-bot.mjs
+    // 4b. /skill:<name> after scanLocalSkills settled strictly expands to SKILL.md path instruction (not body)
     updates.length = 0;
     const skillRes = await rpc(41, 'session/prompt', {
       sessionId: 'sess-e2e-1',
@@ -678,21 +853,14 @@ for await (const line of createInterface({ input: process.stdin })) {
     });
     assert.equal(skillRes.result.stopReason, 'end_turn');
 
-    // 5. Explicit user switch to Orchestrator (Neon) MUST pass through to fake upstream agy
-    const switchRes = await rpc(5, 'session/set_config_option', {
-      sessionId: 'sess-e2e-1',
-      configId: 'model',
-      value: 'gemini-pro-orchestrator-neon',
-    });
-    assert(!switchRes.error, JSON.stringify(switchRes));
-    assert.equal(
-      switchRes.result.configOptions.find(o => o.id === 'model').currentValue,
-      'gemini-pro-orchestrator-neon',
-    );
-
     child.stdin.end();
     const exitCode = await new Promise(resolve => child.on('close', resolve));
-    assert.equal(exitCode, 0, stderr);
+    assert.equal(exitCode, 0, getStderr());
+
+    // Verify ZERO mutation of any global settings files.
+    assert.equal(sha256File(globalSettingsPath), globalSettingsShaBefore, 'global ~/.gemini/antigravity-cli/settings.json must NOT be modified');
+    assert.equal(sha256File(globalOmpSettingsPath), globalOmpSettingsShaBefore, 'global XDG agy-omp/settings.json must NOT be modified');
+    assert.equal(sha256File(legacyOmpSettingsPath), legacyOmpSettingsShaBefore, 'legacy ~/.agy-omp-settings.json must NOT be modified');
 
     const hindsightCalls = readHindsightCalls();
     assert(hindsightCalls.some(c => c.url?.includes('/recall')), 'expected Hindsight recall');
@@ -709,28 +877,111 @@ for await (const line of createInterface({ input: process.stdin })) {
     assert(usageSpawn, 'expected usage spawn');
     assert.equal(acpSpawn.xdg, fx.origXdg);
     assert.equal(usageSpawn.xdg, fx.origXdg);
-    assert.equal(acpSpawn.hasCtxEnv, false);
-    assert.equal(acpSpawn.hasBankEnv, false);
-    assert.equal(acpSpawn.hasGuardEnv, false);
-    assert.equal(usageSpawn.hasCtxEnv, false);
-    assert.equal(usageSpawn.hasBankEnv, false);
-    assert.equal(usageSpawn.hasGuardEnv, false);
+    for (const s of [acpSpawn, usageSpawn]) {
+      assert.equal(s.hasCtxEnv, false);
+      assert.equal(s.hasBankEnv, false);
+      assert.equal(s.hasGuardEnv, false);
+      assert.equal(s.hasIsolatedEnv, false);
+    }
     assert.equal(acpSpawn.args.filter(a => a === '--process-per-session').length, 1);
     assert(acpSpawn.args.includes('--agent') && acpSpawn.args.includes('tern-bot-e2e'));
 
     const setModelRpcs = upstreamEvents.filter(
       e => e.kind === 'rpc' && e.method === 'session/set_config_option' && e.params?.configId === 'model',
     );
-    assert.equal(setModelRpcs.length, 1, 'only the explicit user model switch should reach upstream agy');
-    assert.equal(setModelRpcs[0].params.value, 'gemini-pro-orchestrator-neon');
+    assert.deepEqual(
+      setModelRpcs.map(e => e.params.value),
+      ['gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator'],
+      'only explicit user switch and /orch carbon should set model upstream (zero auto-override)',
+    );
 
-    // Confirm /skill:demo-skill reached upstream agy with expanded skill content and without re-injecting one-shot context
+    // Strict assertion matching upstream CommandRegistry.resolveSubmission behavior (passes SKILL.md path, not body).
     const skillPromptRpc = upstreamEvents.find(
       e => e.kind === 'rpc' && e.method === 'session/prompt' && e.params?.prompt?.some(p => (p.text ?? '').includes('run it')),
     );
     assert(skillPromptRpc, 'expected /skill:demo-skill prompt to reach upstream agy');
     const skillText = skillPromptRpc.params.prompt.map(p => p.text ?? '').join('\n');
-    assert(!skillText.includes('BOT_SESSION_CTX_MARKER'), 'one-shot context must not repeat on second turn');
-    assert(skillText.includes('DEMO_SKILL_BODY_MARKER') || skillText.includes('demo-skill'), 'expected /skill:demo-skill expansion/normalization');
+    const expectedExpanded = `Use the "demo-skill" skill by reading and following \`${skillMdPath}\`.\n\nUser request:\nrun it`;
+    assert(!skillText.includes('BOT_SESSION_CTX_MARKER'), 'one-shot context must not repeat on later turn');
+    assert(!skillText.includes('DEMO_SKILL_BODY_MARKER'), 'upstream agy-omp passes SKILL.md path rather than inlining body');
+    assert(skillText.includes(expectedExpanded), `expected exact skill path expansion, got:\n${skillText}`);
+  },
+);
+
+test(
+  'E2E new-session first message /skill: preserves one-shot context and documents async scanLocalSkills timing',
+  { skip: !existsSync(REAL_OMP_BIN) },
+  async t => {
+    const fx = makeFixtureEnv(t, 'tern-agy-skill-first-');
+    const ws = join(fx.dir, 'workspace');
+    const skillMdPath = join(ws, '.agents', 'skills', 'demo-skill', 'SKILL.md');
+    mkdirSync(dirname(skillMdPath), { recursive: true });
+    writeFileSync(
+      skillMdPath,
+      '---\nname: demo-skill\ndescription: First-turn demo skill\n---\n\nDEMO_SKILL_BODY_MARKER\n',
+    );
+    const ctxFile = join(fx.dir, 'context.md');
+    writeFileSync(ctxFile, 'BOT_SESSION_CTX_MARKER');
+
+    const hindsightLog = join(fx.dir, 'hindsight.jsonl');
+    const preload = join(fx.dir, 'hindsight-preload.mjs');
+    writeFileSync(preload, createFakeHindsightPreload(hindsightLog));
+    const envFile = join(fx.dir, 'hindsight.env');
+    writeFileSync(envFile, 'HINDSIGHT_API_TENANT_API_KEY="e2e-token"\n');
+    const upstreamLog = join(fx.dir, 'upstream.jsonl');
+    writeExecutable(fx.realAgy, createFakeAgyScript(upstreamLog));
+
+    const { child, rpc, updates, getStderr } = spawnE2eProxy(fx, ctxFile, ws, envFile, preload);
+    await rpc(1, 'initialize', { protocolVersion: 1, clientCapabilities: {} });
+    await rpc(2, 'session/new', { cwd: ws, mcpServers: [] });
+
+    // Send /skill:demo-skill immediately on turn 1 (zero delay after session/new).
+    updates.length = 0;
+    const firstRes = await rpc(3, 'session/prompt', {
+      sessionId: 'sess-e2e-1',
+      prompt: [{ type: 'text', text: '/skill:demo-skill run it' }],
+    });
+    assert.equal(firstRes.result.stopReason, 'end_turn');
+    const firstReply = updates.filter(u => u.sessionUpdate === 'agent_message_chunk').map(u => u.content?.text ?? '').join('');
+    assert.equal(firstReply, 'REPLY_OK hasCtx=true hasRecall=true');
+
+    // Wait briefly for upstream async scanLocalSkills(cwd), then send turn 2 and require strict expansion.
+    await new Promise(r => setTimeout(r, 200));
+    updates.length = 0;
+    const secondRes = await rpc(4, 'session/prompt', {
+      sessionId: 'sess-e2e-1',
+      prompt: [{ type: 'text', text: '/skill:demo-skill run it' }],
+    });
+    assert.equal(secondRes.result.stopReason, 'end_turn');
+    const secondReply = updates.filter(u => u.sessionUpdate === 'agent_message_chunk').map(u => u.content?.text ?? '').join('');
+    assert.equal(secondReply, 'REPLY_OK hasCtx=false hasRecall=true');
+
+    child.stdin.end();
+    const exitCode = await new Promise(resolve => child.on('close', resolve));
+    assert.equal(exitCode, 0, getStderr());
+
+    const promptRpcs = readFileSync(upstreamLog, 'utf8')
+      .trim()
+      .split('\n')
+      .map(line => JSON.parse(line))
+      .filter(e => e.kind === 'rpc' && e.method === 'session/prompt');
+    assert.equal(promptRpcs.length, 2);
+
+    const expectedExpanded = `Use the "demo-skill" skill by reading and following \`${skillMdPath}\`.\n\nUser request:\nrun it`;
+    const firstPrompt = promptRpcs[0].params.prompt;
+    assert(firstPrompt.some(p => (p.text ?? '').includes('BOT_SESSION_CTX_MARKER')));
+    const firstUserText = firstPrompt[firstPrompt.length - 1]?.text ?? '';
+    // Upstream agy-omp runs scanLocalSkills(cwd) asynchronously without awaiting on session/new,
+    // so turn 1 arrives either raw (before scan finishes) or path-expanded (if scan won the race).
+    assert(
+      firstUserText === '/skill:demo-skill run it' || firstUserText === expectedExpanded,
+      `unexpected first-turn /skill: payload: ${JSON.stringify(firstUserText)}`,
+    );
+
+    const secondPrompt = promptRpcs[1].params.prompt;
+    const secondText = secondPrompt.map(p => p.text ?? '').join('\n');
+    assert(!secondText.includes('BOT_SESSION_CTX_MARKER'));
+    assert(!secondText.includes('DEMO_SKILL_BODY_MARKER'));
+    assert(secondText.includes(expectedExpanded), `expected strict expansion on turn 2, got:\n${secondText}`);
   },
 );
