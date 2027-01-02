@@ -52,6 +52,7 @@ EXEC_LABELS = {
     "unknown": "未知",
 }
 JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+SAFE_SID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 BLOCKER_ID = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 PI_SUFFIX = re.compile(r"-pi-[0-9]+$", re.IGNORECASE)
 MAX_JOB = 16 * 1024 * 1024
@@ -343,7 +344,7 @@ def validate_evidence_item(item, token):
 def sanitize(record, token):
     for key in ("prompt", "password", "credentials", "secret", "api_key", "authorization", "source_token"):
         record.pop(key, None)
-    for key in ("reply", "error", "actual_model", "reuse_fallback_reason"):
+    for key in ("reply", "error", "actual_model", "reuse_fallback_reason", "reopen_fallback_reason"):
         if isinstance(record.get(key), str):
             record[key] = safe_output(record[key], token)
 
@@ -499,6 +500,30 @@ def verify_review_models(review_task, impl_task, alias_map=None):
                 "impl_models": impl_models, "review_models": rev_models}
     return {"status": "ok", "code": None, "reasons": [],
             "impl_models": impl_models, "review_models": rev_models}
+
+
+def validate_resume_ref(ref):
+    if ref is None:
+        return None
+    require(isinstance(ref, dict) and valid_id(ref.get("job_id")) and integer(ref.get("index"), 1), "resume_of 无效")
+    return {"job_id": ref["job_id"], "index": int(ref["index"])}
+
+
+def valid_sid(value):
+    return isinstance(value, str) and SAFE_SID.fullmatch(value) is not None and ".." not in value
+
+
+def validate_reopened_from(ref):
+    if ref is None:
+        return None
+    require(
+        isinstance(ref, dict)
+        and valid_id(ref.get("job_id"))
+        and integer(ref.get("index"), 1)
+        and valid_sid(ref.get("sid")),
+        "reopened_from 无效",
+    )
+    return {"job_id": ref["job_id"], "index": int(ref["index"]), "sid": ref["sid"]}
 
 
 def validate_task_ref(ref, label, require_attempt=False):
@@ -1002,13 +1027,16 @@ class Store:
             require(isinstance(task, dict), "任务项必须是对象")
             require(nonempty(task.get("bot")) and nonempty(task.get("agent")), "任务缺少 bot 或 agent")
             require(nonempty(task.get("cwd")) and os.path.isabs(task["cwd"]), "cwd 须为绝对路径")
-            for key in ("model", "fallback_model", "version", "profile_id", "reuse_fallback_reason"):
+            for key in ("model", "fallback_model", "version", "profile_id", "reuse_fallback_reason",
+                        "reopen_fallback_reason"):
                 require(task.get(key) is None or nonempty(task[key]), f"{key} 须为非空字符串")
             for key in ("thinking", "explicit_thinking"):
                 if task.get(key) is not None:
                     require(isinstance(task[key], str) and task[key] in THINKING_CHOICES, f"{key} 无效")
             if "reused" in task:
                 require(type(task["reused"]) is bool, "reused 须为布尔值")
+            if "reopened" in task:
+                require(type(task["reopened"]) is bool, "reopened 须为布尔值")
             if task.get("reusable_pane_hint") is not None:
                 require(integer(task["reusable_pane_hint"], 0), "reusable_pane_hint 无效")
             if task.get("task_type") is not None:
@@ -1021,11 +1049,26 @@ class Store:
                 task["rework_of"] = validate_task_ref(task["rework_of"], "rework_of")
             if task.get("verify_of") is not None:
                 task["verify_of"] = validate_task_ref(task["verify_of"], "verify_of", require_attempt=True)
+            if task.get("resume_of") is not None:
+                task["resume_of"] = validate_resume_ref(task["resume_of"])
+                require(
+                    task.get("reuse_pane") is None and task.get("pane") is None,
+                    "不能同时指定 pane 与 resume_of",
+                )
+            if task.get("reopened_from") is not None:
+                task["reopened_from"] = validate_reopened_from(task["reopened_from"])
             require(task.get("state") == "queued" and task.get("done") is False and task.get("pane") is None,
                     "新任务须为未绑定分块的 queued 状态")
             self.check_task_paths(jid, index, task)
             sanitize(task, job["token"])
-            task.update(updated_at=now, done=False, can_retry=False, delivery_rev=0, reused=task.get("reused") is True)
+            task.update(
+                updated_at=now,
+                done=False,
+                can_retry=False,
+                delivery_rev=0,
+                reused=task.get("reused") is True,
+                reopened=task.get("reopened") is True,
+            )
         job.update(updated_at=now, done=False)
 
         with self.locked(create=True, exclusive=True) as directory:
@@ -1393,11 +1436,25 @@ class Store:
                 target = "lost"
             if "reused" in patch:
                 require(type(patch["reused"]) is bool, "reused 须为布尔值")
+            if "reopened" in patch:
+                require(type(patch["reopened"]) is bool, "reopened 须为布尔值")
             for key in ("thinking", "explicit_thinking"):
                 if patch.get(key) is not None:
                     require(isinstance(patch[key], str) and patch[key] in THINKING_CHOICES, f"{key} 无效")
             if patch.get("reuse_fallback_reason") is not None:
                 require(nonempty(patch["reuse_fallback_reason"]), "reuse_fallback_reason 须为非空字符串")
+            if patch.get("reopen_fallback_reason") is not None:
+                require(nonempty(patch["reopen_fallback_reason"]), "reopen_fallback_reason 须为非空字符串")
+            if "reopened_from" in patch:
+                if patch["reopened_from"] is None:
+                    patch.pop("reopened_from", None)
+                else:
+                    patch["reopened_from"] = validate_reopened_from(patch["reopened_from"])
+            if "resume_of" in patch:
+                require(
+                    patch["resume_of"] == task.get("resume_of"),
+                    "不能变更任务的 resume_of",
+                )
             if patch.get("reusable_pane_hint") is not None:
                 require(integer(patch["reusable_pane_hint"], 0), "reusable_pane_hint 无效")
             if "reuse_candidates" in patch:
@@ -1644,9 +1701,11 @@ class Store:
                                     "model_evidence_complete", "model_evidence_source", "model_evidence_gap",
                                     "host_init_model", "manual_model_switch", "recovered_mid_run",
                                     "reuse_pane", "reuse_fallback_reason", "reusable_pane_hint",
+                                    "reopen_fallback_reason",
                                     "delivery_rev", "human_accepted", "reply", "error"))
             visible.update(state=state, done=state in TERMINAL, artifact_exists=False,
                            reused=task.get("reused") is True,
+                           reopened=task.get("reopened") is True,
                            execution_label=EXEC_LABELS.get(state, "未知"))
             if isinstance(task.get("reuse_candidates"), list):
                 visible["reuse_candidates"] = sanitize_reuse_candidates(task["reuse_candidates"], token)
@@ -1658,6 +1717,21 @@ class Store:
                 rval = task.get(ref_key)
                 if isinstance(rval, dict) and valid_id(rval.get("job_id")) and integer(rval.get("index")):
                     visible[ref_key] = select(rval, ("job_id", "index", "version", "attempt"))
+            res_ref = task.get("resume_of")
+            if isinstance(res_ref, dict) and valid_id(res_ref.get("job_id")) and integer(res_ref.get("index")):
+                visible["resume_of"] = select(res_ref, ("job_id", "index"))
+            ro_from = task.get("reopened_from")
+            if (
+                isinstance(ro_from, dict)
+                and valid_id(ro_from.get("job_id"))
+                and integer(ro_from.get("index"))
+                and valid_sid(ro_from.get("sid"))
+            ):
+                visible["reopened_from"] = {
+                    "job_id": ro_from["job_id"],
+                    "index": int(ro_from["index"]),
+                    "sid": "[已脱敏]" if (nonempty(token) and ro_from["sid"] == token) else ro_from["sid"],
+                }
             eval_task = task
             sup_by = None
             direct_sup_by = None

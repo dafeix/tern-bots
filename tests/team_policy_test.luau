@@ -578,4 +578,288 @@ do
 	assert(not ok_p and type(err_p) == "string")
 end
 
+-- ============================================================================
+-- Closed-session reopen policy tests
+-- ============================================================================
+do
+	-- sid validation
+	assert(policy.is_valid_session_id("02825d8b-63a2-7fa2-9c94-24f18bab694e") == true, "valid uuid sid")
+	assert(policy.is_valid_session_id("persisted-id") == true, "valid simple sid")
+	for _, bad in
+		{
+			"",
+			"   ",
+			"sid with space",
+			"sid\nline",
+			"sid\0nul",
+			"../escape",
+			"a/b",
+			"a\\b",
+			".hidden",
+			"a..b",
+			123 :: any,
+			nil :: any,
+		}
+	do
+		assert(policy.is_valid_session_id(bad) == false, "invalid sid must be rejected: " .. tostring(bad))
+	end
+
+	-- task ref validation
+	assert(policy.is_valid_task_ref({ job_id = "job-1", index = 1 }) == true)
+	assert(policy.is_valid_task_ref({ job_id = "", index = 1 }) == false)
+	assert(policy.is_valid_task_ref({ job_id = "bad/id", index = 1 }) == false)
+	assert(policy.is_valid_task_ref({ job_id = "job-1", index = 0 }) == false)
+	assert(policy.is_valid_task_ref({ job_id = "job-1", index = 1.5 }) == false)
+	assert(policy.is_valid_task_ref("job-1#1") == false)
+
+	-- cwd normalization
+	assert(policy.normalize_cwd("/repo/") == "/repo")
+	assert(policy.normalize_cwd("/repo//sub/./x/../") == "/repo/sub")
+	assert(policy.normalize_cwd("/") == "/")
+	assert(policy.normalize_cwd("/repo\n") == nil)
+
+	-- agent recoverability
+	assert(policy.is_reopenable_agent("omp") == true)
+	assert(policy.is_reopenable_agent("pi") == true)
+	assert(policy.is_reopenable_agent("claude") == true)
+	assert(policy.is_reopenable_agent("codex") == true)
+	local agy_ok, agy_why = policy.is_reopenable_agent("agy")
+	assert(not agy_ok and string.find(agy_why or "", "agy", 1, true) ~= nil, "agy must be rejected")
+
+	local function make_hist(overrides: any?): policy.ReopenCandidate
+		local task_rec: any = {
+			bot = "铁柱",
+			cwd = "/repo/",
+			agent = "omp",
+			sid = "02825d8b-63a2-7fa2-9c94-24f18bab694e",
+			task_type = "implement",
+			done = true,
+			state = "succeeded",
+			model = "gw/impl-model",
+			actual_model = "gw/impl-model",
+			thinking = "medium",
+			read_only_intent = false,
+			read_only = false,
+			read_only_enforcement = "none",
+			effective_mcp_policy = "inherit",
+			auto_fallback_enabled = false,
+			auto_chain = {},
+			profile_id = "prof-1",
+		}
+		local cand: policy.ReopenCandidate = {
+			job_id = "impl-v1",
+			index = 1,
+			task = task_rec,
+			source = "linked_task",
+			done = task_rec.done,
+			state = task_rec.state,
+			session_exists = true,
+		}
+		if overrides then
+			if overrides.job_id then cand.job_id = overrides.job_id end
+			if overrides.index then cand.index = overrides.index end
+			if overrides.done ~= nil then cand.done = overrides.done end
+			if overrides.state ~= nil then cand.state = overrides.state end
+			if overrides.sid_in_use ~= nil then cand.sid_in_use = overrides.sid_in_use end
+			if overrides.sid_in_use_reason ~= nil then cand.sid_in_use_reason = overrides.sid_in_use_reason end
+			if overrides.session_exists ~= nil then cand.session_exists = overrides.session_exists end
+			if overrides.session_check_reason ~= nil then cand.session_check_reason = overrides.session_check_reason end
+			if overrides.task then
+				for k, v in overrides.task do
+					if v == "__NIL__" then
+						task_rec[k] = nil
+					else
+						task_rec[k] = v
+					end
+				end
+			end
+		end
+		return cand
+	end
+
+	local base_ro_req: any = {
+		bot = "铁柱",
+		cwd = "/repo",
+		agent = "omp",
+		task_type = "implement",
+		expected_model = "gw/impl-model",
+		expected_thinking = "medium",
+		readOnly = false,
+		read_only_intent = false,
+		read_only_enforcement = "none",
+		effective_mcp_policy = "inherit",
+		auto_fallback_enabled = false,
+		auto_chain = {},
+		profile_id = "prof-1",
+	}
+
+	-- Happy path (with normalized cwd /repo/ == /repo)
+	local ok_h, why_h = policy.can_reopen_session(make_hist(), base_ro_req)
+	assert(ok_h == true and why_h == nil, "matching omp task must reopen: " .. tostring(why_h))
+
+	-- b1: Terminal state & active/live sid concurrency guards (both explicit and auto).
+	for _, non_term in
+		{
+			{ done = false, state = "working" },
+			{ done = true, state = "working" },
+			{ done = false, state = "succeeded" },
+			{ done = false, state = "queued" },
+			{ done = false, state = "pending" },
+		}
+	do
+		local ok_nt, why_nt =
+			policy.can_reopen_session(make_hist({ done = non_term.done, state = non_term.state }), base_ro_req)
+		assert(not ok_nt and string.find(why_nt or "", "未到终态", 1, true) ~= nil, "non-terminal must reject")
+		local exp_nt = policy.select_reopen_candidate(
+			{ bot = "铁柱", task_type = "implement", resume_of = { job_id = "impl-v1", index = 1 } },
+			base_ro_req,
+			{ make_hist({ done = non_term.done, state = non_term.state }) }
+		)
+		assert(not exp_nt.reopen and string.find(exp_nt.reason or "", "未到终态", 1, true) ~= nil)
+	end
+
+	local ok_in_use, why_in_use = policy.can_reopen_session(
+		make_hist({ sid_in_use = true, sid_in_use_reason = "活跃分块 #201 占用" }),
+		base_ro_req
+	)
+	assert(not ok_in_use and string.find(why_in_use or "", "201", 1, true) ~= nil, "sid_in_use must reject")
+
+	local live_sid_req = table.clone(base_ro_req)
+	live_sid_req.active_sids = { ["02825d8b-63a2-7fa2-9c94-24f18bab694e"] = true }
+	local ok_live_sid, why_live_sid = policy.can_reopen_session(make_hist(), live_sid_req)
+	assert(not ok_live_sid and string.find(why_live_sid or "", "占用", 1, true) ~= nil, "active_sids must reject")
+	local exp_live_sid = policy.select_reopen_candidate(
+		{ bot = "铁柱", task_type = "implement", resume_of = { job_id = "impl-v1", index = 1 } },
+		live_sid_req,
+		{ make_hist() }
+	)
+	assert(not exp_live_sid.reopen and string.find(exp_live_sid.reason or "", "占用", 1, true) ~= nil)
+
+	-- Missing / invalid sid
+	local ok_nosid = policy.can_reopen_session(make_hist({ task = { sid = "__NIL__" } }), base_ro_req)
+	assert(not ok_nosid)
+	local ok_badsid = policy.can_reopen_session(make_hist({ task = { sid = "../bad" } }), base_ro_req)
+	assert(not ok_badsid)
+
+	-- bot / cwd / agent / agy mismatch
+	assert(not policy.can_reopen_session(make_hist({ task = { bot = "翠花" } }), base_ro_req))
+	assert(not policy.can_reopen_session(make_hist({ task = { cwd = "/other" } }), base_ro_req))
+	assert(not policy.can_reopen_session(make_hist({ task = { agent = "claude" } }), base_ro_req))
+	local agy_req = table.clone(base_ro_req)
+	agy_req.agent = "agy"
+	local ok_agy_reopen, why_agy = policy.can_reopen_session(make_hist({ task = { agent = "agy" } }), agy_req)
+	assert(not ok_agy_reopen and string.find(why_agy or "", "agy", 1, true) ~= nil)
+
+	-- Security & routing parity
+	assert(
+		not policy.can_reopen_session(make_hist({ task = { read_only_intent = true, read_only = true } }), base_ro_req)
+	)
+	assert(not policy.can_reopen_session(make_hist({ task = { read_only_enforcement = "soft_only" } }), base_ro_req))
+	assert(not policy.can_reopen_session(make_hist({ task = { thinking = "low" } }), base_ro_req))
+	assert(not policy.can_reopen_session(make_hist({ task = { thinking = "__NIL__" } }), base_ro_req))
+	assert(not policy.can_reopen_session(make_hist({ task = { actual_model = "gw/other-model" } }), base_ro_req))
+	assert(not policy.can_reopen_session(make_hist({ task = { profile_id = "prof-2" } }), base_ro_req))
+	assert(not policy.can_reopen_session(make_hist({ task = { profile_id = "__NIL__" } }), base_ro_req))
+	assert(not policy.can_reopen_session(make_hist({ task = { effective_mcp_policy = "disabled" } }), base_ro_req))
+	assert(not policy.can_reopen_session(make_hist({ task = { auto_fallback_enabled = true } }), base_ro_req))
+	assert(not policy.can_reopen_session(make_hist({ task = { auto_chain = { "gw/fb" } } }), base_ro_req))
+
+	local explicit_model_req = table.clone(base_ro_req)
+	explicit_model_req.model = "gw/override-model"
+	assert(not policy.can_reopen_session(make_hist(), explicit_model_req))
+
+	-- Missing OMP/Pi session file MUST reject; claude/codex nil is allowed, false rejects.
+	assert(not policy.can_reopen_session(make_hist({ session_exists = false }), base_ro_req))
+	local omp_unknown_sess = make_hist()
+	omp_unknown_sess.session_exists = nil
+	assert(not policy.can_reopen_session(omp_unknown_sess, base_ro_req))
+	local claude_req = table.clone(base_ro_req)
+	claude_req.agent = "claude"
+	claude_req.expected_thinking = nil
+	local claude_cand = make_hist({ task = { agent = "claude", thinking = "__NIL__" } })
+	claude_cand.session_exists = nil
+	assert(policy.can_reopen_session(claude_cand, claude_req) == true)
+	assert(
+		not policy.can_reopen_session(
+			make_hist({ task = { agent = "claude", thinking = "__NIL__" }, session_exists = false }),
+			claude_req
+		)
+	)
+
+	-- Lineage anti-privilege-escalation
+	local rev_req = table.clone(base_ro_req)
+	rev_req.task_type = "review"
+	rev_req.review_of = { job_id = "impl-v1", index = 1 }
+	assert(not policy.can_reopen_session(make_hist(), rev_req), "review must never reopen implementer")
+	local ver_req = table.clone(base_ro_req)
+	ver_req.task_type = "verify"
+	ver_req.verify_of = { job_id = "rev-v1", index = 1, attempt = 1 }
+	assert(not policy.can_reopen_session(make_hist(), ver_req), "verify must never reopen implementer")
+	assert(
+		not policy.can_reopen_session(make_hist({ task = { task_type = "review" } }), ver_req),
+		"verify must never reopen review"
+	)
+
+	-- select_reopen_candidate: mutual exclusion, review isolation, explicit resume_of on 2nd-round review
+	local both_sel = policy.select_reopen_candidate(
+		{ pane = 10, resume_of = { job_id = "impl-v1", index = 1 } },
+		base_ro_req,
+		{ make_hist() }
+	)
+	assert(not both_sel.reopen and string.find(both_sel.reason or "", "不能同时指定", 1, true) ~= nil)
+
+	local iso_sel = policy.select_reopen_candidate(
+		{ bot = "铁柱", task_type = "review", review_of = { job_id = "impl-v1", index = 1 } },
+		rev_req,
+		{ make_hist({ job_id = "rev-v0", task = { task_type = "review" } }) }
+	)
+	assert(not iso_sel.reopen and iso_sel.source == "review_isolated")
+
+	local exp_rev_sel = policy.select_reopen_candidate({
+		bot = "铁柱",
+		task_type = "review",
+		review_of = { job_id = "impl-v2", index = 1 },
+		resume_of = { job_id = "rev-v1", index = 1 },
+	}, rev_req, { make_hist({ job_id = "rev-v1", task = { task_type = "review" } }) })
+	assert(exp_rev_sel.reopen == true and exp_rev_sel.source == "explicit_resume" and exp_rev_sel.reopened_from ~= nil)
+	assert(exp_rev_sel.reopened_from.job_id == "rev-v1" and exp_rev_sel.reopened_from.index == 1)
+
+	-- Prompt byte-for-byte parity between cold start and reopened=true
+	local ro_cold = policy.format_dispatch_prompt("审查本次变更", {
+		reused = false,
+		reopened = false,
+		read_only_intent = true,
+		job_id = "rev-2",
+		index = 1,
+		task_type = "review",
+		version = "v2",
+		review_of = { job_id = "impl-v2", index = 1, version = "v2" },
+	})
+	local ro_reopen = policy.format_dispatch_prompt("审查本次变更", {
+		reused = false,
+		reopened = true,
+		read_only_intent = true,
+		job_id = "rev-2",
+		index = 1,
+		task_type = "review",
+		version = "v2",
+		review_of = { job_id = "impl-v2", index = 1, version = "v2" },
+	})
+	assert(ro_reopen == ro_cold, "reopened read-only review prompt must match cold start byte-for-byte")
+
+	local rw_cold = policy.format_dispatch_prompt("返修 b1", {
+		reused = false,
+		reopened = false,
+		read_only_intent = false,
+		output_file = "/tmp/out.md",
+	})
+	local rw_reopen = policy.format_dispatch_prompt("返修 b1", {
+		reused = false,
+		reopened = true,
+		read_only_intent = false,
+		output_file = "/tmp/out.md",
+	})
+	assert(rw_reopen == rw_cold, "reopened writable prompt must match cold start byte-for-byte")
+end
+
 print("PASS team session selection, ownership, wait, expiry, manual restore, pinning, batch isolation, P0-1 policy")

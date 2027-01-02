@@ -932,13 +932,23 @@ local function start_bot(
 	end
 	if err then error(err) end
 	local route_override = if launch then launch.route else nil
+	local effective_session_id: string? = if type(session_id) == "string" and session_id ~= ""
+		then session_id
+		elseif launch and type(launch.reopen_sid) == "string" and launch.reopen_sid ~= "" then launch.reopen_sid
+		else nil
+	local eff_route = route_override
+		or bots.resolve_route(config, raw_config, launch, launch and launch.use_backup == true, eff_profile_id)
+	local effective_resume_agent: string? = if resume_agent ~= nil
+		then resume_agent
+		elseif effective_session_id ~= nil then eff_route.agent
+		else nil
 	local cmd, sid, agent, launched_model, launched_thinking = bots.build_command(
 		name,
-		session_id,
+		effective_session_id,
 		prompt,
 		reply_file,
 		tsid,
-		resume_agent,
+		effective_resume_agent,
 		target_cwd,
 		launch and launch.model,
 		launch and launch.use_backup,
@@ -974,8 +984,6 @@ local function start_bot(
 		if tab then background_tabs[tab] = true end
 	end
 	register_live_pane(pane, name)
-	local eff_route = route_override
-		or bots.resolve_route(config, raw_config, launch, launch and launch.use_backup == true, eff_profile_id)
 	local meta = {
 		identity = if launch and launch.identity then launch.identity else bots.new_session_id(),
 		window = cx:window_key(),
@@ -984,7 +992,9 @@ local function start_bot(
 		cwd = target_cwd,
 		sid = sid,
 		dispatch = background == true,
-		resumed = session_id ~= nil,
+		resumed = effective_session_id ~= nil,
+		reopened = launch ~= nil and launch.reopened == true,
+		reopened_from = launch and launch.reopened_from,
 		job_id = launch and launch.job_id,
 		launched_model = launched_model,
 		launched_thinking = launched_thinking,
@@ -1383,6 +1393,48 @@ local function select_reuse_for_task(
 	}, candidates, preferred_panes, batch_reserved, excluded_panes, linked_job_ids, preferred_job_by_pane)
 end
 
+local function select_reopen_for_task(
+	cx: WindowCx,
+	task: any,
+	cfg: any,
+	route: any,
+	eff_profile_id: string?,
+	explicit_model: string?,
+	reopen_cands: { policy.ReopenCandidate },
+	excluded_refs: { [string]: boolean }?
+): policy.ReopenSelection
+	local target_cwd = task.cwd or bots.dir(task.bot)
+	local live_sids: { [string]: boolean } = {}
+	for _, e in collect_live_bots(cx) do
+		if type(e.sid) == "string" and e.sid ~= "" then live_sids[e.sid] = true end
+		local meta = owner(e.pane)
+		if type(meta) == "table" and type(meta.sid) == "string" and meta.sid ~= "" then live_sids[meta.sid] = true end
+	end
+	return policy.select_reopen_candidate(task, {
+		bot = task.bot,
+		cwd = target_cwd,
+		agent = route.agent,
+		readOnly = cfg.readOnly == true,
+		read_only_intent = route.read_only_intent == true,
+		read_only_enforcement = route.read_only_enforcement,
+		require_hard_readonly = task.require_hard_readonly == true,
+		profile_id = eff_profile_id,
+		expected_model = route.model,
+		model = explicit_model,
+		expected_thinking = route.thinking,
+		thinking = task.explicit_thinking or task.thinking,
+		auto_fallback_enabled = route.auto_fallback_enabled,
+		auto_chain = route.auto_chain,
+		effective_mcp_policy = route.effective_mcp_policy,
+		task_type = task.task_type,
+		review_of = task.review_of,
+		verify_of = task.verify_of,
+		rework_of = task.rework_of,
+		independent_review = task.independent_review,
+		active_sids = live_sids,
+	}, reopen_cands, excluded_refs)
+end
+
 local append_intercom_log: (entry: { [string]: any }) -> ()
 
 jobs.init({
@@ -1462,15 +1514,33 @@ jobs.init({
 			preferred_job_by_pane
 		)
 	end,
+	session_exists = function(bot_name, sid, agent, tsid) return bots.session_exists(bot_name, sid, agent, tsid) end,
+	select_reopen = function(cx, t, launch_cfg, reopen_cands, excluded_refs)
+		if not launch_cfg then return nil end
+		return select_reopen_for_task(
+			cx,
+			t,
+			launch_cfg.config,
+			launch_cfg.route,
+			launch_cfg.profile_id,
+			t.explicit_model,
+			reopen_cands,
+			excluded_refs
+		)
+	end,
 	start = function(cx, t, prompt, anchor, tr, launch_cfg)
 		local pane, sid
 		local reused = t.reuse_pane ~= nil
+		local reopened = t.reopened == true and type(t.reopen_sid) == "string" and t.reopen_sid ~= ""
 		local launch_opts = {
 			identity = t.identity,
 			model = t.model,
 			explicit_model = t.explicit_model,
 			thinking = t.thinking,
 			explicit_thinking = t.explicit_thinking,
+			reopen_sid = if reopened then t.reopen_sid else nil,
+			reopened = reopened,
+			reopened_from = if reopened then t.reopened_from else nil,
 			job_id = tr.id,
 			route_profile = t.route_profile,
 			profile_id = t.profile_id,
@@ -1486,7 +1556,19 @@ jobs.init({
 		if reused then
 			pane, _, sid = reuse_bot(cx, t.reuse_pane, t.bot, prompt, t.cwd, anchor, launch_opts, tr)
 		else
-			pane, _, sid = start_bot(cx, t.bot, prompt, t.cwd, nil, anchor, t.reply_file, nil, true, launch_opts, tr)
+			pane, _, sid = start_bot(
+				cx,
+				t.bot,
+				prompt,
+				t.cwd,
+				nil,
+				anchor,
+				t.reply_file,
+				if reopened then t.agent else nil,
+				true,
+				launch_opts,
+				tr
+			)
 		end
 		park_dispatch(
 			cx,
@@ -2101,6 +2183,11 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 						0
 					)
 				end
+				if task.resume_of ~= nil then
+					local ok_ref, ref_err = policy.is_valid_task_ref(task.resume_of)
+					if not ok_ref then error("resume_of 无效：" .. tostring(ref_err), 0) end
+					if task.pane ~= nil then error("不能同时指定 pane 与 resume_of：" .. task.bot, 0) end
+				end
 				if
 					task.cwd ~= nil
 					and (
@@ -2168,6 +2255,26 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 					linked_jobs,
 					pref_job_by_pane
 				)
+				local check_task_ctx = table.clone(task)
+				check_task_ctx.agent = route.agent
+				check_task_ctx.cwd = task.cwd or bots.dir(task.bot)
+				local reopen_cands, excluded_refs =
+					jobs._resolve_reopen_candidates(check_task_ctx, current_session_id(cx), nil)
+				local reopen_sel = select_reopen_for_task(
+					cx,
+					check_task_ctx,
+					cfg,
+					route,
+					eff_pid,
+					task.model,
+					reopen_cands,
+					excluded_refs
+				)
+				if task.resume_of ~= nil and not reopen_sel.reopen then
+					allowed = false
+					if code == nil then code = "REOPEN_REJECTED" end
+					table.insert(reasons, reopen_sel.reason or "目标历史会话不可原地续聊")
+				end
 				if not allowed then all_allowed = false end
 				table.insert(checks, {
 					index = i,
@@ -2186,6 +2293,16 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 					reusable_pane_hint = if #sel.hints > 0 then sel.hints[1].pane else nil,
 					reuse_candidates = tern.json.array(sel.hints),
 					reuse_fallback_reason = sel.reason,
+					reopen_eligible = reopen_sel.eligible,
+					reopen_candidate = if reopen_sel.reopened_from
+						then {
+							job_id = reopen_sel.reopened_from.job_id,
+							index = reopen_sel.reopened_from.index,
+							sid = reopen_sel.reopened_from.sid,
+							source = reopen_sel.source,
+						}
+						else nil,
+					reopen_fallback_reason = reopen_sel.reason,
 					candidate_routes = tern.json.array(cands),
 				})
 			end
@@ -2307,6 +2424,7 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 			error("notify_parent 须为布尔值", 0)
 		end
 		local seen_reuse_panes: { [number]: boolean } = {}
+		local seen_resume_refs: { [string]: boolean } = {}
 		for _, task in tasks do
 			if type(task) ~= "table" or type(task.bot) ~= "string" or not bots.is_bot(task.bot) then
 				error("任务须指定已存在的 Bot：" .. tostring(type(task) == "table" and task.bot or task), 0)
@@ -2323,6 +2441,16 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 			end
 			if task.keep_pane ~= nil and type(task.keep_pane) ~= "boolean" then
 				error("任务 keep_pane 须为布尔值：" .. task.bot, 0)
+			end
+			if task.resume_of ~= nil then
+				local ok_ref, ref_err = policy.is_valid_task_ref(task.resume_of)
+				if not ok_ref then error("resume_of 无效：" .. tostring(ref_err), 0) end
+				if task.pane ~= nil then error("不能同时指定 pane 与 resume_of：" .. task.bot, 0) end
+				local rkey = policy.task_ref_key(task.resume_of.job_id, task.resume_of.index)
+				if seen_resume_refs[rkey] then
+					error("同一批次不能将多个任务续聊到同一个历史任务 " .. rkey, 0)
+				end
+				seen_resume_refs[rkey] = true
 			end
 			if task.pane ~= nil then
 				if type(task.pane) ~= "number" or math.floor(task.pane) ~= task.pane or task.pane <= 0 then
@@ -2383,6 +2511,13 @@ local function handle_cli_request(cx: WindowCx, req_dir: string, token: string, 
 				local started, err = pcall(function()
 					if not policy.model(task.model) or task.fallback_model then
 						error("同步任务仅支持单次 model；备用模型请用异步派单")
+					end
+					if task.resume_of ~= nil then
+						result.code = "SYNC_RESUME_UNSUPPORTED"
+						error(
+							"resume_of 原地续聊须使用 --async 走可信任务账本，同步模式不保存可续聊的会话记录",
+							0
+						)
 					end
 					if
 						task.task_type == "review"

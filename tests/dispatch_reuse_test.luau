@@ -557,7 +557,8 @@ local ok_e2e, err_e2e = pcall(function()
 				}
 			end,
 		},
-		timer = function()
+		timer = function(ms: number, fn: ((any) -> ())?)
+			if ms == 1 and type(fn) == "function" then fn(fake_cx) end
 			return { cancel = function() end }
 		end,
 		now = function() return os.time() * 1000 end,
@@ -570,8 +571,10 @@ local ok_e2e, err_e2e = pcall(function()
 
 	local live_cands: { policy.ReuseCandidate } = {}
 	local pane_seq = 100
-	local start_calls: { { pane: number, reused: boolean, prompt: string, bot: string } } = {}
+	local start_calls: { { pane: number, reused: boolean, reopened: boolean, reopen_sid: string?, prompt: string, bot: string } } =
+		{}
 	local fail_next_reuse_before_attempt: string? = nil
+	local existing_sids: { [string]: boolean } = {}
 
 	jobs.init({
 		session = function() return 1 end,
@@ -579,6 +582,12 @@ local ok_e2e, err_e2e = pcall(function()
 		anchor = function() return true end,
 		matches = function() return true end,
 		saved = function() end,
+		session_exists = function(bot_name, sid, agent, _tsid)
+			if agent ~= "omp" and agent ~= "pi" then return true, nil end
+			if existing_sids[bot_name .. ":" .. sid] == true then return true, nil end
+			return false,
+				"未在会话目录找到 sid=" .. tostring(sid) .. " 的历史会话文件，已安全回退新开"
+		end,
 		select_reuse = function(
 			_cx,
 			t,
@@ -614,14 +623,29 @@ local ok_e2e, err_e2e = pcall(function()
 				end
 				tr.attempted = true
 				tr.pane = t.reuse_pane
-				table.insert(start_calls, { pane = t.reuse_pane, reused = true, prompt = prompt, bot = t.bot })
+				table.insert(start_calls, {
+					pane = t.reuse_pane,
+					reused = true,
+					reopened = false,
+					reopen_sid = nil,
+					prompt = prompt,
+					bot = t.bot,
+				})
 				return "sid-reuse-" .. tostring(t.reuse_pane)
 			end
 			pane_seq += 1
 			tr.attempted = true
 			tr.pane = pane_seq
-			table.insert(start_calls, { pane = pane_seq, reused = false, prompt = prompt, bot = t.bot })
-			return "sid-new-" .. tostring(pane_seq)
+			local is_reopen = t.reopened == true and type(t.reopen_sid) == "string" and t.reopen_sid ~= ""
+			table.insert(start_calls, {
+				pane = pane_seq,
+				reused = false,
+				reopened = is_reopen,
+				reopen_sid = if is_reopen then t.reopen_sid else nil,
+				prompt = prompt,
+				bot = t.bot,
+			})
+			return if is_reopen then t.reopen_sid else "sid-new-" .. tostring(pane_seq)
 		end,
 	})
 
@@ -1167,6 +1191,669 @@ local ok_e2e, err_e2e = pcall(function()
 	assert(st_th.tasks[1].thinking == "high", "persisted task must retain thinking=high")
 	assert(st_th.tasks[1].reused == false)
 	assert(string.find(st_th.tasks[1].reuse_fallback_reason or "", "thinking", 1, true) ~= nil)
+
+	-- ============================================================================
+	-- 4. Closed-session reopen E2E tests (auto 2nd-level + explicit resume_of)
+	-- ============================================================================
+	local impl_sid = "02825d8b-0001-7000-8000-000000000001"
+	local rev_sid = "02825d8b-0002-7000-8000-000000000002"
+	local ver_sid = "02825d8b-0003-7000-8000-000000000003"
+	existing_sids["铁柱:" .. impl_sid] = true
+	existing_sids["翠花:" .. rev_sid] = true
+	existing_sids["验证员:" .. ver_sid] = true
+
+	seed_job("impl-reopen-src", {
+		job_id = "impl-reopen-src",
+		token = "tok-impl-rs",
+		window = "win-1",
+		session = 1,
+		created_at = 2100,
+		updated_at = 2100,
+		done = true,
+		tasks = {
+			{
+				bot = "铁柱",
+				agent = "omp",
+				cwd = repo_dir,
+				model = "gw/impl-model",
+				actual_model = "gw/impl-model",
+				model_chain = { "gw/impl-model" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				read_only_intent = false,
+				read_only = false,
+				read_only_enforcement = "none",
+				effective_mcp_policy = "inherit",
+				auto_fallback_enabled = false,
+				auto_chain = {},
+				profile_id = "__none__",
+				task_type = "implement",
+				version = "v1",
+				state = "succeeded",
+				done = true,
+				pane = 901,
+				sid = impl_sid,
+				updated_at = 2100,
+			},
+		},
+	})
+	seed_job("rev-reopen-src", {
+		job_id = "rev-reopen-src",
+		token = "tok-rev-rs",
+		window = "win-1",
+		session = 1,
+		created_at = 2110,
+		updated_at = 2110,
+		done = true,
+		tasks = {
+			{
+				bot = "翠花",
+				agent = "omp",
+				cwd = repo_dir,
+				model = "gw/rev-model",
+				actual_model = "gw/rev-model",
+				model_chain = { "gw/rev-model" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				read_only_intent = true,
+				read_only = true,
+				read_only_enforcement = "tool_restricted",
+				effective_mcp_policy = "disabled",
+				effective_tools = { "read", "grep", "find", "ls" },
+				auto_fallback_enabled = false,
+				auto_chain = {},
+				profile_id = "__none__",
+				task_type = "review",
+				version = "v1",
+				review_of = { job_id = "impl-reopen-src", index = 1, version = "v1" },
+				state = "succeeded",
+				done = true,
+				pane = 902,
+				sid = rev_sid,
+				delivery_rev = 1,
+				delivery_status = "review_blocked",
+				delivery = {
+					status = "review_blocked",
+					check_type = "static_review",
+					version = "v1",
+					source = { kind = "bot", name = "翠花", role = "review", job_id = "rev-reopen-src", index = 1 },
+					blockers = { { id = "b1", severity = "medium", status = "open", summary = "fix reopen" } },
+					evidence = { { label = "e1", ref = "rev-reopen-src#1" } },
+					requires_runtime_test = true,
+					runtime_test_done = false,
+					recorded_at = 2110,
+					revision = 1,
+				},
+				updated_at = 2110,
+			},
+		},
+	})
+	seed_job("ver-reopen-src", {
+		job_id = "ver-reopen-src",
+		token = "tok-ver-rs",
+		window = "win-1",
+		session = 1,
+		created_at = 2120,
+		updated_at = 2120,
+		done = true,
+		tasks = {
+			{
+				bot = "验证员",
+				agent = "omp",
+				cwd = repo_dir,
+				model = "gw/ver-model",
+				actual_model = "gw/ver-model",
+				model_chain = { "gw/ver-model" },
+				model_evidence_source = "runner_chain",
+				model_evidence_complete = true,
+				read_only_intent = true,
+				read_only = true,
+				read_only_enforcement = "tool_restricted",
+				effective_mcp_policy = "disabled",
+				effective_tools = { "read", "grep", "find", "ls" },
+				auto_fallback_enabled = false,
+				auto_chain = {},
+				profile_id = "__none__",
+				task_type = "verify",
+				version = "v1",
+				review_of = { job_id = "impl-v1", index = 1, version = "v1" },
+				verify_of = { job_id = "rev-pass", index = 1, version = "v1", attempt = 1 },
+				state = "succeeded",
+				done = true,
+				pane = 903,
+				sid = ver_sid,
+				updated_at = 2120,
+			},
+		},
+	})
+
+	-- 4a. Live pane alive -> priority reused=true, reopened=false (even when closed impl-reopen-src exists).
+	live_cands = {
+		make_cand({
+			live = { pane = 901, cwd = repo_dir, state = "idle", state_ts = 2200, launched_model = "gw/impl-model" },
+			meta = {
+				bot = "铁柱",
+				dispatch = true,
+				profile_id = "__none__",
+				launched_model = "gw/impl-model",
+				effective_mcp_policy = "inherit",
+				auto_fallback_enabled = false,
+				auto_chain = {},
+				task_type = "implement",
+				job_id = "impl-reopen-src",
+				policy = { agent = "omp", readOnly = false, model = "gw/impl-model" },
+			},
+		}),
+	}
+	local r4a = launch_sync({
+		job_id = "rwk-live-first",
+		tasks = {
+			{
+				bot = "铁柱",
+				cwd = repo_dir,
+				prompt = "返修 b1（热分块存活）",
+				task_type = "implement",
+				version = "v2",
+				rework_of = { job_id = "rev-reopen-src", index = 1, version = "v1" },
+			},
+		},
+	})
+	assert(r4a.results[1].reused == true and r4a.results[1].reopened == false, "live pane must win over reopen")
+
+	-- 4b. No live pane -> rework_of auto triggers reopened=true with original impl_sid and cold-identical prompt!
+	live_cands = {}
+	local r4b = launch_sync({
+		job_id = "rwk-auto-reopen",
+		tasks = {
+			{
+				bot = "铁柱",
+				cwd = repo_dir,
+				prompt = "返修 b1（原分块已关闭）",
+				task_type = "implement",
+				version = "v2",
+				rework_of = { job_id = "rev-reopen-src", index = 1, version = "v1" },
+			},
+		},
+	})
+	assert(r4b.results[1].reused == false and r4b.results[1].reopened == true, "rework_of must auto reopen closed impl")
+	assert(start_calls[#start_calls].reopened == true and start_calls[#start_calls].reopen_sid == impl_sid)
+	assert(
+		string.find(start_calls[#start_calls].prompt, "【异步派单】", 1, true) ~= nil,
+		"reopened prompt must match cold start"
+	)
+	local st4b = status_of("rwk-auto-reopen")
+	assert(st4b.tasks[1].reopened == true)
+	assert(
+		st4b.tasks[1].reopened_from.job_id == "impl-reopen-src"
+			and st4b.tasks[1].reopened_from.index == 1
+			and st4b.tasks[1].reopened_from.sid == impl_sid,
+		"reopened_from persisted and exposed"
+	)
+	-- Simulate rwk-auto-reopen reaching terminal state and closing its pane before next independent scenario.
+	jobs._clear_tracks_for_test()
+	do
+		local j = serde.decode("json", fs.readFile(jobs_dir .. "/rwk-auto-reopen.json"))
+		j.done = true
+		j.tasks[1].done = true
+		j.tasks[1].state = "succeeded"
+		fs.writeFile(jobs_dir .. "/rwk-auto-reopen.json", serde.encode("json", j))
+	end
+
+	-- 4c. No live pane -> verify_of auto triggers reopened=true using prior verify task ver_sid (never impl/review).
+	local r4c = launch_sync({
+		job_id = "ver-auto-reopen",
+		tasks = {
+			{
+				bot = "验证员",
+				cwd = repo_dir,
+				prompt = "实测验收 v1（原分块已关闭）",
+				task_type = "verify",
+				version = "v1",
+				review_of = { job_id = "impl-v1", index = 1, version = "v1" },
+				verify_of = { job_id = "rev-pass", index = 1, version = "v1", attempt = 1 },
+			},
+		},
+	})
+	assert(
+		r4c.results[1].reused == false and r4c.results[1].reopened == true,
+		"verify_of must auto reopen prior verify session: " .. serde.encode("json", r4c)
+	)
+	assert(start_calls[#start_calls].reopen_sid == ver_sid, "verify_of must reopen verify sid, never impl/review")
+	assert(string.find(start_calls[#start_calls].prompt, EXACT_RO_CONTRACT, 1, true) ~= nil)
+	assert(string.find(start_calls[#start_calls].prompt, "不含密钥/凭据", 1, true) ~= nil)
+
+	-- 4d. review_of first round MUST NOT auto-reopen even with valid closed reviewer session.
+	local r4d = launch_sync({
+		job_id = "rev-no-auto-reopen",
+		tasks = {
+			{
+				bot = "翠花",
+				cwd = repo_dir,
+				prompt = "首轮独立审查 v1（不自动 reopen）",
+				task_type = "review",
+				version = "v1",
+				review_of = { job_id = "impl-reopen-src", index = 1, version = "v1" },
+			},
+		},
+	})
+	assert(
+		r4d.results[1].reused == false and r4d.results[1].reopened == false,
+		"review first round must not auto reopen"
+	)
+	assert(start_calls[#start_calls].reopened == false and start_calls[#start_calls].reopen_sid == nil)
+	assert(string.find(r4d.results[1].reopen_fallback_reason or "", "独立审查首轮", 1, true) ~= nil)
+
+	-- 4e. Explicit resume_of on 2nd-round review succeeds and keeps exact cold-start readonly prompt!
+	local r4e = launch_sync({
+		job_id = "rev-explicit-resume",
+		tasks = {
+			{
+				bot = "翠花",
+				cwd = repo_dir,
+				prompt = "二轮复审 v1",
+				task_type = "review",
+				version = "v1",
+				review_of = { job_id = "impl-reopen-src", index = 1, version = "v1" },
+				resume_of = { job_id = "rev-reopen-src", index = 1 },
+			},
+		},
+	})
+	assert(
+		r4e.results[1].reopened == true and start_calls[#start_calls].reopen_sid == rev_sid,
+		"explicit resume_of on 2nd-round review must succeed: " .. serde.encode("json", r4e)
+	)
+	local expected_rev_prompt = policy.format_dispatch_prompt("二轮复审 v1", {
+		reused = false,
+		reopened = false,
+		read_only_intent = true,
+		job_id = "rev-explicit-resume",
+		index = 1,
+		task_type = "review",
+		version = "v1",
+		review_of = { job_id = "impl-reopen-src", index = 1, version = "v1" },
+		open_blockers_note = jobs._format_open_blockers_note({
+			task_type = "review",
+			cwd = repo_dir,
+			review_of = { job_id = "impl-reopen-src", index = 1, version = "v1" },
+		}, "rev-explicit-resume"),
+	})
+	assert(
+		start_calls[#start_calls].prompt == expected_rev_prompt,
+		"reopened review prompt must equal cold start byte-for-byte"
+	)
+
+	-- 4f. Explicit resume_of targeting implementer MUST fail-closed for review task.
+	local r4f = launch_sync({
+		job_id = "rev-bad-resume-impl",
+		tasks = {
+			{
+				bot = "翠花",
+				cwd = repo_dir,
+				prompt = "越权续聊实现者",
+				task_type = "review",
+				version = "v1",
+				review_of = { job_id = "impl-reopen-src", index = 1, version = "v1" },
+				resume_of = { job_id = "impl-reopen-src", index = 1 },
+			},
+		},
+	})
+	assert(
+		r4f.results[1].state == "failed" and r4f.results[1].reopened == false,
+		"review resuming impl must fail-closed"
+	)
+	assert(r4f.results[1].not_started == true)
+
+	-- 4g. Simultaneous pane + resume_of MUST be rejected by jobs.launch.
+	local ok_both = pcall(
+		function()
+			launch_sync({
+				job_id = "both-pane-resume",
+				tasks = {
+					{
+						bot = "铁柱",
+						cwd = repo_dir,
+						prompt = "冲突参数",
+						pane = 201,
+						resume_of = { job_id = "impl-reopen-src", index = 1 },
+					},
+				},
+			})
+		end
+	)
+	assert(not ok_both, "pane + resume_of must be rejected")
+
+	-- 4h. Auto-reopen fallback when session file is missing -> cold start with reopen_fallback_reason.
+	existing_sids["铁柱:" .. impl_sid] = false
+	local r4h = launch_sync({
+		job_id = "rwk-missing-sess",
+		tasks = {
+			{
+				bot = "铁柱",
+				cwd = repo_dir,
+				prompt = "返修 b1（会话文件已删）",
+				task_type = "implement",
+				version = "v2",
+				rework_of = { job_id = "rev-reopen-src", index = 1, version = "v1" },
+			},
+		},
+	})
+	assert(r4h.results[1].reopened == false and r4h.results[1].reused == false, "missing session file must fall back")
+	assert(string.find(r4h.results[1].reopen_fallback_reason or "", "未在会话目录找到", 1, true) ~= nil)
+	local st4h = status_of("rwk-missing-sess")
+	assert(st4h.tasks[1].reopened == false and type(st4h.tasks[1].reopen_fallback_reason) == "string")
+
+	-- 4i. Same-batch collision guard: two rework tasks in one batch must NOT both reopen the same impl_sid.
+	existing_sids["铁柱:" .. impl_sid] = true
+	local r4i = launch_sync({
+		job_id = "rwk-batch-collide",
+		tasks = {
+			{
+				bot = "铁柱",
+				cwd = repo_dir,
+				prompt = "并发返修 1",
+				task_type = "implement",
+				version = "v2",
+				rework_of = { job_id = "rev-reopen-src", index = 1, version = "v1" },
+			},
+			{
+				bot = "铁柱",
+				cwd = repo_dir,
+				prompt = "并发返修 2",
+				task_type = "implement",
+				version = "v2",
+				rework_of = { job_id = "rev-reopen-src", index = 1, version = "v1" },
+			},
+		},
+	})
+	local reopen_count = (if r4i.results[1].reopened then 1 else 0) + (if r4i.results[2].reopened then 1 else 0)
+	assert(reopen_count == 1, "only one task in batch may reopen the same sid, got " .. tostring(reopen_count))
+
+	-- Reset in-memory tracks and mark r4i tasks terminal for round-2 b1 regression scenarios.
+	jobs._clear_tracks_for_test()
+	do
+		local j = serde.decode("json", fs.readFile(jobs_dir .. "/rwk-batch-collide.json"))
+		j.done = true
+		for _, task_rec in j.tasks do
+			task_rec.done = true
+			task_rec.state = "succeeded"
+		end
+		fs.writeFile(jobs_dir .. "/rwk-batch-collide.json", serde.encode("json", j))
+	end
+	for _, jid in { "ver-auto-reopen", "rev-explicit-resume" } do
+		local p = jobs_dir .. "/" .. jid .. ".json"
+		if fs.isFile(p) then
+			local j = serde.decode("json", fs.readFile(p))
+			j.done = true
+			for _, task_rec in j.tasks do
+				task_rec.done = true
+				task_rec.state = "succeeded"
+			end
+			fs.writeFile(p, serde.encode("json", j))
+		end
+	end
+
+	-- 4j (b1-a): non-terminal source task (working, done=false) rejected for BOTH explicit resume_of and auto rework_of.
+	local nt_sid = "02825d8b-000a-7000-8000-000000000010"
+	existing_sids["铁柱:" .. nt_sid] = true
+	seed_job("impl-nonterm", {
+		job_id = "impl-nonterm",
+		token = "tok-impl-nt",
+		window = "win-1",
+		session = 1,
+		created_at = 2500,
+		updated_at = 2500,
+		done = false,
+		tasks = {
+			{
+				bot = "铁柱",
+				agent = "omp",
+				cwd = repo_dir,
+				model = "gw/impl-model",
+				actual_model = "gw/impl-model",
+				read_only_intent = false,
+				read_only = false,
+				read_only_enforcement = "none",
+				effective_mcp_policy = "inherit",
+				auto_fallback_enabled = false,
+				auto_chain = {},
+				profile_id = "__none__",
+				task_type = "implement",
+				version = "v1",
+				state = "working",
+				done = false,
+				pane = 910,
+				sid = nt_sid,
+				updated_at = 2500,
+			},
+		},
+	})
+	seed_job("rev-nonterm-src", {
+		job_id = "rev-nonterm-src",
+		token = "tok-rev-nt",
+		window = "win-1",
+		session = 1,
+		created_at = 2510,
+		updated_at = 2510,
+		done = true,
+		tasks = {
+			{
+				bot = "翠花",
+				agent = "omp",
+				cwd = repo_dir,
+				model = "gw/rev-model",
+				actual_model = "gw/rev-model",
+				task_type = "review",
+				version = "v1",
+				review_of = { job_id = "impl-nonterm", index = 1, version = "v1" },
+				state = "succeeded",
+				done = true,
+				pane = 911,
+				sid = rev_sid,
+				delivery_rev = 1,
+				delivery_status = "review_blocked",
+				delivery = {
+					status = "review_blocked",
+					check_type = "static_review",
+					version = "v1",
+					source = { kind = "bot", name = "翠花", role = "review", job_id = "rev-nonterm-src", index = 1 },
+					blockers = { { id = "b1", severity = "medium", status = "open", summary = "nonterm" } },
+					evidence = { { label = "e1", ref = "rev-nonterm-src#1" } },
+					requires_runtime_test = true,
+					runtime_test_done = false,
+					recorded_at = 2510,
+					revision = 1,
+				},
+				updated_at = 2510,
+			},
+		},
+	})
+	local r4j_exp = launch_sync({
+		job_id = "rwk-nt-explicit",
+		tasks = {
+			{
+				bot = "铁柱",
+				cwd = repo_dir,
+				prompt = "显式续聊非终态源任务",
+				task_type = "implement",
+				resume_of = { job_id = "impl-nonterm", index = 1 },
+			},
+		},
+	})
+	assert(r4j_exp.results[1].state == "failed" and r4j_exp.results[1].reopened == false)
+	assert(string.find(r4j_exp.results[1].reopen_fallback_reason or "", "未到终态", 1, true) ~= nil)
+
+	local r4j_auto = launch_sync({
+		job_id = "rwk-nt-auto",
+		tasks = {
+			{
+				bot = "铁柱",
+				cwd = repo_dir,
+				prompt = "自动返修非终态源任务",
+				task_type = "implement",
+				version = "v2",
+				rework_of = { job_id = "rev-nonterm-src", index = 1, version = "v1" },
+			},
+		},
+	})
+	assert(r4j_auto.results[1].reopened == false and r4j_auto.results[1].reused == false)
+	assert(string.find(r4j_auto.results[1].reopen_fallback_reason or "", "未到终态", 1, true) ~= nil)
+	jobs._clear_tracks_for_test()
+	do
+		local j = serde.decode("json", fs.readFile(jobs_dir .. "/rwk-nt-auto.json"))
+		j.done = true
+		j.tasks[1].done = true
+		j.tasks[1].state = "succeeded"
+		fs.writeFile(jobs_dir .. "/rwk-nt-auto.json", serde.encode("json", j))
+	end
+
+	-- 4k (b1-b): terminal source task, but sid is still held by a live pane (e.g. keep_pane=true / working).
+	-- Simulate window.luau's live_sids guard via active_sids in policy.select_reopen_candidate AND via tracks in team-jobs.
+	jobs._set_track_for_test(920, { id = "live-holder", index = 1, sid = impl_sid, terminal = false })
+	local r4k_blocked = launch_sync({
+		job_id = "rwk-live-sid-block",
+		tasks = {
+			{
+				bot = "铁柱",
+				cwd = repo_dir,
+				prompt = "源分块仍活着持有 sid",
+				task_type = "implement",
+				version = "v2",
+				rework_of = { job_id = "rev-reopen-src", index = 1, version = "v1" },
+			},
+		},
+	})
+	assert(r4k_blocked.results[1].reopened == false, "must not reopen while live pane holds sid")
+	assert(string.find(r4k_blocked.results[1].reopen_fallback_reason or "", "占用", 1, true) ~= nil)
+	-- Once the live pane closes, reopen succeeds cleanly.
+	jobs._clear_tracks_for_test()
+	do
+		local j = serde.decode("json", fs.readFile(jobs_dir .. "/rwk-live-sid-block.json"))
+		j.done = true
+		j.tasks[1].done = true
+		j.tasks[1].state = "succeeded"
+		fs.writeFile(jobs_dir .. "/rwk-live-sid-block.json", serde.encode("json", j))
+	end
+	local r4k_ok = launch_sync({
+		job_id = "rwk-after-close-ok",
+		tasks = {
+			{
+				bot = "铁柱",
+				cwd = repo_dir,
+				prompt = "源分块关闭后安全续聊",
+				task_type = "implement",
+				version = "v2",
+				rework_of = { job_id = "rev-reopen-src", index = 1, version = "v1" },
+			},
+		},
+	})
+	assert(r4k_ok.results[1].reopened == true and start_calls[#start_calls].reopen_sid == impl_sid)
+	jobs._clear_tracks_for_test()
+	do
+		local j = serde.decode("json", fs.readFile(jobs_dir .. "/rwk-after-close-ok.json"))
+		j.done = true
+		j.tasks[1].done = true
+		j.tasks[1].state = "succeeded"
+		fs.writeFile(jobs_dir .. "/rwk-after-close-ok.json", serde.encode("json", j))
+	end
+
+	-- 4l (b1-c): cross-batch non-terminal job on disk occupying the same sid blocks reopen with reason.
+	seed_job("other-batch-active", {
+		job_id = "other-batch-active",
+		token = "tok-other-act",
+		window = "win-1",
+		session = 1,
+		created_at = 2600,
+		updated_at = 2600,
+		done = false,
+		tasks = {
+			{
+				bot = "铁柱",
+				agent = "omp",
+				cwd = repo_dir,
+				task_type = "implement",
+				state = "working",
+				done = false,
+				pane = 930,
+				sid = impl_sid,
+				updated_at = 2600,
+			},
+		},
+	})
+	local r4l = launch_sync({
+		job_id = "rwk-xbatch-block",
+		tasks = {
+			{
+				bot = "铁柱",
+				cwd = repo_dir,
+				prompt = "跨批次占用同 sid",
+				task_type = "implement",
+				version = "v2",
+				rework_of = { job_id = "rev-reopen-src", index = 1, version = "v1" },
+			},
+		},
+	})
+	assert(r4l.results[1].reopened == false, "cross-batch non-terminal task must block reopen")
+	assert(string.find(r4l.results[1].reopen_fallback_reason or "", "other-batch-active", 1, true) ~= nil)
+	local st4l = status_of("rwk-xbatch-block")
+	assert(st4l.tasks[1].reopened == false and type(st4l.tasks[1].reopen_fallback_reason) == "string")
+
+	-- 4m (b1-d): auto verify_of scan skips newer non-terminal verify task and safely reopens older terminal verify task.
+	local ver_run_sid = "02825d8b-000d-7000-8000-000000000013"
+	existing_sids["验证员:" .. ver_run_sid] = true
+	seed_job("ver-newer-running", {
+		job_id = "ver-newer-running",
+		token = "tok-ver-run",
+		window = "win-1",
+		session = 1,
+		created_at = 9999,
+		updated_at = 9999,
+		done = false,
+		tasks = {
+			{
+				bot = "验证员",
+				agent = "omp",
+				cwd = repo_dir,
+				model = "gw/ver-model",
+				actual_model = "gw/ver-model",
+				read_only_intent = true,
+				read_only = true,
+				read_only_enforcement = "tool_restricted",
+				effective_mcp_policy = "disabled",
+				effective_tools = { "read", "grep", "find", "ls" },
+				auto_fallback_enabled = false,
+				auto_chain = {},
+				profile_id = "__none__",
+				task_type = "verify",
+				version = "v1",
+				review_of = { job_id = "impl-v1", index = 1, version = "v1" },
+				verify_of = { job_id = "rev-pass", index = 1, version = "v1", attempt = 1 },
+				state = "working",
+				done = false,
+				pane = 940,
+				sid = ver_run_sid,
+				updated_at = 9999,
+			},
+		},
+	})
+	jobs._clear_tracks_for_test()
+	local r4m = launch_sync({
+		job_id = "ver-skip-running",
+		tasks = {
+			{
+				bot = "验证员",
+				cwd = repo_dir,
+				prompt = "实测验收跳过运行中任务",
+				task_type = "verify",
+				version = "v1",
+				review_of = { job_id = "impl-v1", index = 1, version = "v1" },
+				verify_of = { job_id = "rev-pass", index = 1, version = "v1", attempt = 1 },
+			},
+		},
+	})
+	assert(
+		r4m.results[1].reopened == true and start_calls[#start_calls].reopen_sid == ver_sid,
+		"auto verify_of must skip non-terminal verify task and reopen terminal ver_sid"
+	)
 end)
 
 fs.removeDir(tmp_root)

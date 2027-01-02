@@ -1014,6 +1014,7 @@ export type ReuseSelection = {
 
 export type PromptOptions = {
 	reused: boolean?,
+	reopened: boolean?,
 	read_only_intent: boolean?,
 	output_file: string?,
 	job_id: string?,
@@ -1025,6 +1026,108 @@ export type PromptOptions = {
 	open_blockers_note: string?,
 	sync: boolean?,
 }
+
+export type ReopenRef = {
+	job_id: string,
+	index: number,
+	sid: string,
+}
+
+export type ReopenCandidate = {
+	job_id: string,
+	index: number,
+	task: any,
+	source: string?, -- "explicit_resume" | "linked_task"
+	done: boolean?,
+	state: string?,
+	sid_in_use: boolean?,
+	sid_in_use_reason: string?,
+	session_exists: boolean?,
+	session_check_reason: string?,
+	policy_match: boolean?,
+	policy_reason: string?,
+}
+
+local TERMINAL_TASK_STATES: { [string]: boolean } = {
+	succeeded = true,
+	failed = true,
+	timeout = true,
+	lost = true,
+}
+
+function policy.is_terminal_task_state(state: any): boolean
+	return type(state) == "string" and TERMINAL_TASK_STATES[state] == true
+end
+
+export type ReopenSelection = {
+	eligible: boolean,
+	reopen: boolean,
+	candidate: ReopenCandidate?,
+	sid: string?,
+	reopened_from: ReopenRef?,
+	source: string?, -- "explicit_resume" | "linked_task" | "review_isolated" | nil
+	reason: string?,
+}
+
+policy.REOPENABLE_AGENTS = {
+	omp = true,
+	pi = true,
+	claude = true,
+	codex = true,
+} :: { [string]: boolean }
+
+function policy.is_valid_session_id(sid: any): boolean
+	if type(sid) ~= "string" then return false end
+	if #sid == 0 or #sid > 128 then return false end
+	if string.find(sid, "[%s%c/\\]") ~= nil then return false end
+	if string.find(sid, "..", 1, true) ~= nil then return false end
+	return string.match(sid, "^[%w][%w_.-]*$") ~= nil
+end
+
+function policy.is_valid_task_ref(ref: any): (boolean, string?)
+	if type(ref) ~= "table" then return false, "须为包含 job_id 与 index 的对象" end
+	local jid = ref.job_id
+	local idx = ref.index
+	if type(jid) ~= "string" or jid == "" or #jid > 128 or string.match(jid, "^[%w_-]+$") == nil then
+		return false, "job_id 须为非空合法字符串"
+	end
+	if type(idx) ~= "number" or idx < 1 or math.floor(idx) ~= idx then return false, "index 须为正整数" end
+	return true, nil
+end
+
+function policy.task_ref_key(job_id: string, index: number): string return job_id .. "#" .. tostring(index) end
+
+function policy.normalize_cwd(cwd: any): string?
+	if type(cwd) ~= "string" or cwd == "" then return nil end
+	if string.find(cwd, "[%c]") ~= nil then return nil end
+	local is_abs = string.sub(cwd, 1, 1) == "/"
+	local parts: { string } = {}
+	for seg in string.gmatch(cwd, "[^/]+") do
+		if seg == "." then
+			continue
+		elseif seg == ".." then
+			if #parts > 0 and parts[#parts] ~= ".." then
+				table.remove(parts)
+			elseif not is_abs then
+				table.insert(parts, "..")
+			end
+		else
+			table.insert(parts, seg)
+		end
+	end
+	local joined = table.concat(parts, "/")
+	if is_abs then return "/" .. joined end
+	return if joined ~= "" then joined else "."
+end
+
+function policy.is_reopenable_agent(agent: any): (boolean, string?)
+	if type(agent) ~= "string" or agent == "" then return false, "缺少有效 Agent 类型" end
+	if agent == "agy" then
+		return false, "Agent（agy）暂未稳定采集可信 conversation_id，已安全回退新开"
+	end
+	if policy.REOPENABLE_AGENTS[agent] == true then return true, nil end
+	return false, "Agent（" .. agent .. "）不支持按 sid 原地续聊"
+end
 
 function policy.is_review_isolation(task: any): boolean
 	if type(task) ~= "table" then return false end
@@ -1359,12 +1462,393 @@ function policy.select_reuse_candidate(
 	}
 end
 
--- Formats the dispatch prompt wrapper cleanly for both cold-start and hot-reused sessions.
--- When reused=true, compacts repetitive boilerplate while strictly preserving all safety
--- boundaries (read-only intent, no-artifact / output_file constraint, completion marker,
--- delivery receipt schema/refs/open blockers, and the verbatim task body).
+-- Checks whether a closed historical task can be safely reopened in-place by its saved sid.
+-- Strictly guards sid validity, bot/cwd/agent/security/routing/thinking/model parity,
+-- role/lineage anti-privilege-escalation, and underlying session file existence.
+function policy.can_reopen_session(cand: ReopenCandidate, req: any): (boolean, string?)
+	if type(cand) ~= "table" or type(cand.task) ~= "table" then
+		return false, "找不到可续聊的历史任务记录"
+	end
+	local ok_ref, ref_err = policy.is_valid_task_ref({ job_id = cand.job_id, index = cand.index })
+	if not ok_ref then return false, "目标历史任务引用无效：" .. tostring(ref_err) end
+	if type(req) ~= "table" then return false, "缺少续聊校验参数" end
+
+	local target = cand.task
+	local ref_key = policy.task_ref_key(cand.job_id, cand.index)
+
+	local sid = target.sid
+	if sid == nil or (type(sid) == "string" and trim(sid) == "") then
+		return false, "目标历史任务（" .. ref_key .. "）未保存可用 sid，无法原地续聊"
+	end
+	if not policy.is_valid_session_id(sid) then
+		return false, "目标历史任务（" .. ref_key .. "）sid 非法，已拒绝续聊"
+	end
+
+	-- Guard against concurrent double-write to the same session JSONL file (applies to both
+	-- explicit resume_of and automatic rework_of/verify_of fallback without exception).
+	local eff_done = if cand.done ~= nil then cand.done else target.done
+	local eff_state = if cand.state ~= nil then cand.state else target.state
+	if eff_done ~= true or not policy.is_terminal_task_state(eff_state) then
+		return false,
+			"源任务（"
+				.. ref_key
+				.. "）未到终态（state="
+				.. tostring(eff_state or "未知")
+				.. ", done="
+				.. tostring(eff_done)
+				.. "），禁止并发续聊"
+	end
+	if cand.sid_in_use == true then
+		return false,
+			cand.sid_in_use_reason
+				or (
+					"同一会话（sid="
+					.. tostring(sid)
+					.. "）仍被活跃分块或未结束任务占用，禁止并发续聊"
+				)
+	end
+	if type(req.active_sids) == "table" and req.active_sids[sid] == true then
+		return false,
+			"同一会话（sid="
+				.. tostring(sid)
+				.. "）仍被活跃分块或未结束任务占用，禁止并发续聊"
+	end
+
+	if target.bot ~= req.bot then
+		return false,
+			"目标历史任务属于 "
+				.. tostring(target.bot)
+				.. "，与本次目标 "
+				.. tostring(req.bot)
+				.. " 不一致"
+	end
+
+	local target_cwd = policy.normalize_cwd(target.cwd)
+	local req_cwd = policy.normalize_cwd(req.cwd)
+	if not target_cwd or not req_cwd or target_cwd ~= req_cwd then
+		return false, "目标历史任务工作目录（" .. tostring(target.cwd) .. "）与本次目录不一致"
+	end
+
+	if target.agent ~= req.agent then
+		return false,
+			"目标历史任务 Agent（"
+				.. tostring(target.agent)
+				.. "）与当前配置（"
+				.. tostring(req.agent)
+				.. "）不一致"
+	end
+	local agent_ok, agent_why = policy.is_reopenable_agent(req.agent)
+	if not agent_ok then return false, agent_why end
+	if target.sid_untrusted == true then return false, "目标历史任务 sid 未经可信采集，已拒绝续聊" end
+
+	-- Lineage and role anti-privilege-escalation checks.
+	local excluded_refs = if type(req.excluded_refs) == "table" then req.excluded_refs else nil
+	if excluded_refs and excluded_refs[ref_key] == true then
+		return false, "目标历史任务（" .. ref_key .. "）属于隔离对象，严禁续聊"
+	end
+	local req_type = if type(req.task_type) == "string" and req.task_type ~= "" then req.task_type else nil
+	local target_type = if type(target.task_type) == "string" and target.task_type ~= "" then target.task_type else nil
+	local is_verify = req_type == "verify" or req.verify_of ~= nil
+	local is_review = not is_verify and (req_type == "review" or req.review_of ~= nil or req.independent_review == true)
+	local is_rework = not is_verify and not is_review and req.rework_of ~= nil
+	if
+		(is_verify or is_review)
+		and type(req.review_of) == "table"
+		and req.review_of.job_id == cand.job_id
+		and (tonumber(req.review_of.index) or 1) == cand.index
+	then
+		return false, "审查/验收严禁续聊 review_of 关联的实现任务（" .. ref_key .. "）"
+	end
+	if is_verify then
+		if target_type == "implement" then
+			return false, "实测验收严禁续聊实现者的历史任务（" .. ref_key .. "）"
+		end
+		if target_type ~= nil and target_type ~= "verify" then
+			return false,
+				"实测验收仅允许续聊同角色（verify）历史任务（当前：" .. target_type .. "）"
+		end
+	elseif is_review then
+		if target_type == "implement" then
+			return false, "独立审查严禁续聊实现者的历史任务（" .. ref_key .. "）"
+		end
+		if target_type ~= nil and target_type ~= "review" then
+			return false,
+				"独立审查仅允许续聊同角色（review）历史任务（当前：" .. target_type .. "）"
+		end
+	elseif is_rework then
+		local expected_type = req_type or "implement"
+		if target_type ~= nil and target_type ~= expected_type then
+			return false,
+				"返修任务仅允许续聊同角色（"
+					.. expected_type
+					.. "）历史任务（当前："
+					.. target_type
+					.. "）"
+		end
+	end
+
+	-- Security & routing parity checks (aligned with can_reuse_pane).
+	local target_ro = target.read_only_intent == true or target.read_only == true
+	local req_ro = req.read_only_intent == true or req.readOnly == true
+	if target_ro ~= req_ro then return false, "目标历史任务只读权限与本次任务不一致" end
+	local target_enf = if type(target.read_only_enforcement) == "string" and target.read_only_enforcement ~= ""
+		then target.read_only_enforcement
+		else nil
+	local req_enf = if type(req.read_only_enforcement) == "string" and req.read_only_enforcement ~= ""
+		then req.read_only_enforcement
+		else nil
+	if (target_enf ~= nil or req_enf ~= nil) and target_enf ~= req_enf then
+		return false,
+			"目标历史任务只读强制级别（"
+				.. tostring(target_enf or "未知")
+				.. "）与本次（"
+				.. tostring(req_enf or "未知")
+				.. "）不一致"
+	end
+	if req.require_hard_readonly == true then
+		local ro =
+			policy.readonly_status(target.agent, target_ro, true, target.effective_tools, target.effective_mcp_policy)
+		if not ro.allowed then return false, ro.reason or "目标历史任务不满足工具只读限制" end
+	end
+	if req.auto_fallback_enabled ~= nil and target.auto_fallback_enabled ~= nil then
+		if target.auto_fallback_enabled ~= req.auto_fallback_enabled then
+			return false, "目标历史任务自动回退开关已变更"
+		end
+	end
+	if req.auto_chain ~= nil and target.auto_chain ~= nil then
+		if policy.chain_signature(target.auto_chain) ~= policy.chain_signature(req.auto_chain) then
+			return false, "目标历史任务自动备用链与本次路线不一致"
+		end
+	end
+	if req.effective_mcp_policy ~= nil and target.effective_mcp_policy ~= nil then
+		if target.effective_mcp_policy ~= req.effective_mcp_policy then
+			return false, "目标历史任务 MCP 策略与本次路线不一致"
+		end
+	end
+	local req_pid = if type(req.profile_id) == "string" and req.profile_id ~= "" then req.profile_id else nil
+	local target_pid = if type(target.profile_id) == "string" and target.profile_id ~= ""
+		then target.profile_id
+		else nil
+	if req_pid ~= target_pid then
+		return false,
+			"目标历史任务沿用旧预设路线（"
+				.. tostring(target_pid or "无预设")
+				.. "），与本次预设（"
+				.. tostring(req_pid or "无预设")
+				.. "）不一致"
+	end
+
+	local active_model = if type(target.actual_model) == "string" and target.actual_model ~= ""
+		then target.actual_model
+		elseif type(target.model) == "string" and target.model ~= "" then target.model
+		else nil
+	if req.model ~= nil and req.model ~= "" then
+		if active_model ~= req.model then
+			return false, "目标历史任务模型（" .. tostring(active_model) .. "）与本次指定模型不一致"
+		end
+	elseif req.expected_model ~= nil and req.expected_model ~= "" and active_model ~= req.expected_model then
+		return false,
+			"目标历史任务沿用旧路由模型（"
+				.. tostring(active_model)
+				.. "），与当前生效模型（"
+				.. tostring(req.expected_model)
+				.. "）不一致"
+	end
+
+	local cur_thinking = if type(target.thinking) == "string" and target.thinking ~= "" then target.thinking else nil
+	local req_thinking = if type(req.thinking) == "string" and req.thinking ~= ""
+		then req.thinking
+		elseif type(req.expected_thinking) == "string" and req.expected_thinking ~= "" then req.expected_thinking
+		else nil
+	if (req.agent == "omp" or cur_thinking ~= nil or req_thinking ~= nil) and cur_thinking ~= req_thinking then
+		return false,
+			"目标历史任务 thinking（"
+				.. tostring(cur_thinking or "默认")
+				.. "）与本次生效 thinking（"
+				.. tostring(req_thinking or "默认")
+				.. "）不一致"
+	end
+
+	if cand.policy_match == false then return false, cand.policy_reason or "目标历史任务配置策略已变更" end
+
+	-- Underlying session existence guard (mandatory for omp/pi).
+	if req.agent == "omp" or req.agent == "pi" then
+		if cand.session_exists ~= true then
+			return false,
+				cand.session_check_reason
+					or (
+						"未在会话目录找到 sid="
+						.. tostring(sid)
+						.. " 的历史会话文件，已安全回退新开"
+					)
+		end
+	elseif cand.session_exists == false then
+		return false, cand.session_check_reason or "目标历史会话不存在，无法原地续聊"
+	end
+
+	return true, nil
+end
+
+-- Selects a safe closed-session reopen candidate either explicitly via resume_of
+-- or automatically as a 2nd-level fallback for rework_of / verify_of.
+-- Independent review_of first rounds NEVER auto-reopen.
+function policy.select_reopen_candidate(
+	task: any,
+	req: any,
+	candidates: { ReopenCandidate },
+	excluded_refs: { [string]: boolean }?
+): ReopenSelection
+	if type(task) == "table" and task.pane ~= nil then
+		if task.resume_of ~= nil then
+			return {
+				eligible = false,
+				reopen = false,
+				candidate = nil,
+				sid = nil,
+				reopened_from = nil,
+				source = nil,
+				reason = "不能同时指定 pane 与 resume_of",
+			}
+		end
+		return {
+			eligible = false,
+			reopen = false,
+			candidate = nil,
+			sid = nil,
+			reopened_from = nil,
+			source = nil,
+			reason = nil,
+		}
+	end
+
+	local cand_req = if type(req) == "table" then table.clone(req) else {}
+	if type(task) == "table" then
+		if cand_req.task_type == nil then cand_req.task_type = task.task_type end
+		if cand_req.review_of == nil then cand_req.review_of = task.review_of end
+		if cand_req.verify_of == nil then cand_req.verify_of = task.verify_of end
+		if cand_req.rework_of == nil then cand_req.rework_of = task.rework_of end
+		if cand_req.independent_review == nil then cand_req.independent_review = task.independent_review end
+	end
+	if excluded_refs ~= nil then cand_req.excluded_refs = excluded_refs end
+
+	-- Explicit resume_of (allowed even for 2nd/3rd-round review when all policy & lineage checks pass).
+	if type(task) == "table" and task.resume_of ~= nil then
+		local ok_ref, ref_err = policy.is_valid_task_ref(task.resume_of)
+		if not ok_ref then
+			return {
+				eligible = false,
+				reopen = false,
+				candidate = nil,
+				sid = nil,
+				reopened_from = nil,
+				source = "explicit_resume",
+				reason = "resume_of 无效：" .. tostring(ref_err),
+			}
+		end
+		local want_jid: string = task.resume_of.job_id
+		local want_idx: number = task.resume_of.index
+		local target_cand: ReopenCandidate? = nil
+		for _, c in candidates do
+			if type(c) == "table" and c.job_id == want_jid and c.index == want_idx then
+				target_cand = c
+				break
+			end
+		end
+		if not target_cand then
+			return {
+				eligible = false,
+				reopen = false,
+				candidate = nil,
+				sid = nil,
+				reopened_from = nil,
+				source = "explicit_resume",
+				reason = "找不到 resume_of 指定的历史任务：" .. policy.task_ref_key(want_jid, want_idx),
+			}
+		end
+		local ok, why = policy.can_reopen_session(target_cand, cand_req)
+		if not ok then
+			return {
+				eligible = false,
+				reopen = false,
+				candidate = nil,
+				sid = nil,
+				reopened_from = nil,
+				source = "explicit_resume",
+				reason = why,
+			}
+		end
+		local sid: string = target_cand.task.sid
+		return {
+			eligible = true,
+			reopen = true,
+			candidate = target_cand,
+			sid = sid,
+			reopened_from = { job_id = target_cand.job_id, index = target_cand.index, sid = sid },
+			source = "explicit_resume",
+			reason = nil,
+		}
+	end
+
+	-- Iron rule: independent review first round NEVER auto-reopens.
+	if policy.is_review_isolation(task) then
+		return {
+			eligible = false,
+			reopen = false,
+			candidate = nil,
+			sid = nil,
+			reopened_from = nil,
+			source = "review_isolated",
+			reason = "独立审查首轮不自动续聊（保持干净独立上下文）",
+		}
+	end
+
+	if type(task) ~= "table" or (task.rework_of == nil and task.verify_of == nil) then
+		return {
+			eligible = false,
+			reopen = false,
+			candidate = nil,
+			sid = nil,
+			reopened_from = nil,
+			source = nil,
+			reason = nil,
+		}
+	end
+
+	local first_reason: string? = nil
+	for _, c in candidates do
+		if type(c) ~= "table" then continue end
+		local ok, why = policy.can_reopen_session(c, cand_req)
+		if ok then
+			local sid: string = c.task.sid
+			return {
+				eligible = true,
+				reopen = true,
+				candidate = c,
+				sid = sid,
+				reopened_from = { job_id = c.job_id, index = c.index, sid = sid },
+				source = c.source or "linked_task",
+				reason = nil,
+			}
+		end
+		first_reason = first_reason or why
+	end
+
+	return {
+		eligible = true,
+		reopen = false,
+		candidate = nil,
+		sid = nil,
+		reopened_from = nil,
+		source = nil,
+		reason = first_reason or "未找到满足策略与会话存在性的历史任务可原地续聊",
+	}
+end
+
+-- Formats the dispatch prompt wrapper cleanly for cold-start, hot-reused, and reopened sessions.
+-- When reused=true (and not reopened), compacts repetitive boilerplate while strictly preserving all safety
+-- boundaries. When reopened=true, emits the EXACT same prompt wording as cold-start.
 function policy.format_dispatch_prompt(base_prompt: string, opts: PromptOptions): string
-	local reused = opts.reused == true
+	local reused = opts.reused == true and opts.reopened ~= true
 	local out = base_prompt
 	local readonly_contract =
 		"\n\n【只读派单契约】禁止创建、修改、删除任何文件或执行写入操作；直接回复完整结论，无需写文件。"

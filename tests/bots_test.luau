@@ -1152,4 +1152,30 @@ test("M5 zero-exit mid-batch read failure and stdout truncation keep unread sess
 	assert(ok, err)
 end)
 
+test("session_exists checks exact OMP/Pi session files and rejects traversal", function()
+	local omp_dir = HOME .. "/sessions/s-42"
+	local pi_dir = omp_dir .. "/pi"
+	mock.directories[omp_dir] = {
+		"2026-12-27T00-31-06-661Z_02825d8b-63a2-7fa2-9c94-24f18bab694e.jsonl",
+		"2026-12-27T00-31-06-661Z_prefix-other.jsonl",
+	}
+	mock.directories[pi_dir] = {
+		"2026-12-27T01-00-00-000Z_11111111-2222-7333-8444-555555555555.jsonl",
+	}
+	local ok_omp = bots.session_exists("test", "02825d8b-63a2-7fa2-9c94-24f18bab694e", "omp", 42)
+	assert(ok_omp == true)
+	local miss_omp, why_omp = bots.session_exists("test", "99999999-2222-7333-8444-555555555555", "omp", 42)
+	assert(not miss_omp and why_omp ~= nil)
+	local partial_omp = bots.session_exists("test", "other", "omp", 42)
+	assert(not partial_omp, "suffix must match after underscore exactly")
+	local bad_sid = bots.session_exists("test", "../escape", "omp", 42)
+	assert(not bad_sid, "traversal sid must be rejected")
+	local ok_pi = bots.session_exists("test", "11111111-2222-7333-8444-555555555555", "pi", 42)
+	assert(ok_pi == true)
+	local miss_pi = bots.session_exists("test", "02825d8b-63a2-7fa2-9c94-24f18bab694e", "pi", 42)
+	assert(not miss_pi, "omp session file must not satisfy pi lookup")
+	local ok_claude = bots.session_exists("test", "02825d8b-63a2-7fa2-9c94-24f18bab694e", "claude", 42)
+	assert(ok_claude == true)
+end)
+
 print(string.format("%d tests passed", passed))

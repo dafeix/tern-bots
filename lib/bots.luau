@@ -1741,6 +1741,32 @@ function bots.sessions_dir(name: string, tern_session_id: number?): string
 	return base
 end
 
+-- Verifies that an OMP/Pi session JSONL file for `sid` exists under the bot's session directory.
+-- Uses exact suffix matching (`_<sid>.jsonl`) after validating `sid` to avoid traversal or prefix collisions.
+function bots.session_exists(name: string, sid: string, agent: string, tern_session_id: number?): (boolean, string?)
+	if not policy.is_valid_session_id(sid) then return false, "目标 sid 格式非法，已拒绝续聊" end
+	if agent ~= "omp" and agent ~= "pi" then return true, nil end
+	local base = bots.sessions_dir(name, tern_session_id)
+	local dir = if agent == "pi" then base .. "/pi" else base
+	local ok_list, entries = pcall(tern.fs.list, dir)
+	if not ok_list or type(entries) ~= "table" then
+		return false, "无法读取会话目录（" .. dir .. "），已安全回退新开"
+	end
+	local suffix = "_" .. sid .. ".jsonl"
+	local suffix_len = #suffix
+	for _, entry in entries do
+		if
+			type(entry) == "string"
+			and #entry > suffix_len
+			and string.sub(entry, -suffix_len) == suffix
+			and string.match(entry, "^%d%d%d%d%-") ~= nil
+		then
+			return true, nil
+		end
+	end
+	return false, "未在会话目录找到 sid=" .. sid .. " 的历史会话文件，已安全回退新开"
+end
+
 -- Lowercase UUID (v7-shaped) for `omp --session-id` / `pi --session-id`.
 function bots.new_session_id(): string
 	local function hex(n: number): string

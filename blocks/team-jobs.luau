@@ -361,10 +361,360 @@ local function resolve_linked_panes(
 	return preferred, excluded, linked_jobs, preferred_job_by_pane
 end
 
+local function check_reopen_session_exists(bot_name: string, sid: any, agent: any, tsid: number?): (boolean?, string?)
+	if not policy.is_valid_session_id(sid) then return false, "原任务未保存合法 sid" end
+	if agent ~= "omp" and agent ~= "pi" then return nil, nil end
+	if ctx and type(ctx.session_exists) == "function" then return ctx.session_exists(bot_name, sid, agent, tsid) end
+	return bots.session_exists(bot_name, sid, agent, tsid)
+end
+
+local function collect_active_sids(
+	target_sids: { [string]: boolean },
+	current_id: string?,
+	current_index: number?
+): ({ [string]: boolean }, { [string]: string })
+	local active: { [string]: boolean } = {}
+	local reasons: { [string]: string } = {}
+	-- 1. In-memory active task tracks (covers panes launched before disk flush completes).
+	for pane, tr in tracks do
+		if type(tr) ~= "table" or tr.terminal then continue end
+		if current_id and tr.id == current_id and current_index ~= nil and tr.index == current_index then continue end
+		local t_sid = if type(tr.sid) == "string" and tr.sid ~= ""
+			then tr.sid
+			elseif type(tr.reopen_sid) == "string" and tr.reopen_sid ~= "" then tr.reopen_sid
+			else nil
+		if t_sid then
+			active[t_sid] = true
+			if not reasons[t_sid] then
+				reasons[t_sid] = "同一会话（sid="
+					.. t_sid
+					.. "）仍被活跃任务 "
+					.. tostring(tr.id or "?")
+					.. "#"
+					.. tostring(tr.index or "?")
+					.. "（pane #"
+					.. tostring(pane)
+					.. "）占用"
+			end
+		end
+	end
+	-- 2. Cross-batch non-terminal tasks persisted under .jobs/.
+	local pending_sids: { string } = {}
+	for sid, wanted in target_sids do
+		if wanted == true and not active[sid] then table.insert(pending_sids, sid) end
+	end
+	if #pending_sids > 0 then
+		local ok_list, listed = pcall(tern.fs.list, root)
+		if ok_list and type(listed) == "table" then
+			for _, name in listed do
+				if type(name) ~= "string" or not name:match("^[%w_-]+%.json$") or name:match("%-pi%-%d+%.json$") then
+					continue
+				end
+				local jid = string.sub(name, 1, -6)
+				local raw = read_raw(root .. name, JOB_FILE_MAX_BYTES)
+				if not raw then continue end
+				local matched = false
+				for _, sid in pending_sids do
+					if not active[sid] and string.find(raw, sid, 1, true) ~= nil then
+						matched = true
+						break
+					end
+				end
+				if not matched then continue end
+				local ok_dec, job_data = pcall(tern.json.decode, raw)
+				if
+					not ok_dec
+					or type(job_data) ~= "table"
+					or job_data.job_id ~= jid
+					or type(job_data.tasks) ~= "table"
+				then
+					continue
+				end
+				for idx, pt in job_data.tasks do
+					if type(pt) ~= "table" then continue end
+					if current_id and jid == current_id and current_index ~= nil and idx == current_index then
+						continue
+					end
+					if pt.done == true and policy.is_terminal_task_state(pt.state) then continue end
+					local refs: { string } = {}
+					if type(pt.sid) == "string" and pt.sid ~= "" then table.insert(refs, pt.sid) end
+					if
+						type(pt.reopened_from) == "table"
+						and type(pt.reopened_from.sid) == "string"
+						and pt.reopened_from.sid ~= ""
+					then
+						table.insert(refs, pt.reopened_from.sid)
+					end
+					for _, s in refs do
+						if target_sids[s] == true and not active[s] then
+							active[s] = true
+							reasons[s] = "同一会话（sid="
+								.. s
+								.. "）仍被未结束任务 "
+								.. jid
+								.. "#"
+								.. tostring(idx)
+								.. "（state="
+								.. tostring(pt.state or "未知")
+								.. "）占用"
+						end
+					end
+				end
+			end
+		end
+	end
+	return active, reasons
+end
+
+local function make_reopen_cand(
+	jid: string,
+	idx: number,
+	task_rec: any,
+	source: string,
+	target_agent: string?,
+	tsid: number?
+): policy.ReopenCandidate
+	local eff_agent = if type(target_agent) == "string" and target_agent ~= "" then target_agent else task_rec.agent
+	local s_exists: boolean? = nil
+	local s_reason: string? = nil
+	if type(task_rec.bot) == "string" and task_rec.bot ~= "" and eff_agent == task_rec.agent then
+		s_exists, s_reason = check_reopen_session_exists(task_rec.bot, task_rec.sid, eff_agent, tsid)
+	end
+	return {
+		job_id = jid,
+		index = idx,
+		task = task_rec,
+		source = source,
+		done = task_rec.done == true,
+		state = if type(task_rec.state) == "string" then task_rec.state else nil,
+		session_exists = s_exists,
+		session_check_reason = s_reason,
+	}
+end
+
+-- Collects implementer refs along review_of / rework_of / verify_of chains to prevent
+-- review or verify tasks from ever reopening an implementer session.
+local function collect_excluded_impl_refs(t: any, excluded: { [string]: boolean })
+	local visited: { [string]: boolean } = {}
+	local function walk_impl_ref(ref: any, depth: number)
+		if depth > 12 or type(ref) ~= "table" then return end
+		local ok_ref = policy.is_valid_task_ref(ref)
+		if not ok_ref then return end
+		local jid: string = ref.job_id
+		local idx: number = ref.index
+		local key = policy.task_ref_key(jid, idx)
+		excluded[key] = true
+		if visited[key] then return end
+		visited[key] = true
+		local _, impl_task = jobs.lookup(jid, idx)
+		if type(impl_task) ~= "table" then return end
+		if type(impl_task.rework_of) == "table" then
+			local ok_rwk = policy.is_valid_task_ref(impl_task.rework_of)
+			if ok_rwk then
+				local r_jid: string = impl_task.rework_of.job_id
+				local r_idx: number = impl_task.rework_of.index
+				local _, prev_rev = jobs.lookup(r_jid, r_idx)
+				if type(prev_rev) == "table" then
+					if prev_rev.task_type == "implement" then
+						walk_impl_ref(impl_task.rework_of, depth + 1)
+					elseif type(prev_rev.review_of) == "table" then
+						walk_impl_ref(prev_rev.review_of, depth + 1)
+					end
+				end
+			end
+		end
+	end
+	if type(t.review_of) == "table" then walk_impl_ref(t.review_of, 1) end
+	if type(t.verify_of) == "table" and policy.is_valid_task_ref(t.verify_of) then
+		local _, rev_task = jobs.lookup(t.verify_of.job_id, t.verify_of.index)
+		if type(rev_task) == "table" then
+			if rev_task.task_type == "implement" then
+				walk_impl_ref(t.verify_of, 1)
+			elseif type(rev_task.review_of) == "table" then
+				walk_impl_ref(rev_task.review_of, 1)
+			end
+		end
+	end
+end
+
+-- Resolves closed-session reopen candidates and excluded implementer refs for a task.
+-- * Explicit resume_of looks up only that exact (job_id, index).
+-- * Auto rework_of walks explicit rework_of -> review_of implementer lineage (never unrelated features).
+-- * Auto verify_of checks direct verify_of and performs a bounded scan for matching same-bot verify tasks.
+-- * Independent review_of first rounds (without explicit resume_of) return no candidates.
+local function annotate_active_sids(candidates: { policy.ReopenCandidate }, current_id: string?, current_index: number?)
+	local target_sids: { [string]: boolean } = {}
+	for _, c in candidates do
+		if type(c.task) == "table" and type(c.task.sid) == "string" and c.task.sid ~= "" then
+			target_sids[c.task.sid] = true
+		end
+	end
+	local active_sids, active_reasons = collect_active_sids(target_sids, current_id, current_index)
+	for _, c in candidates do
+		local sid = if type(c.task) == "table" then c.task.sid else nil
+		if type(sid) == "string" and active_sids[sid] == true then
+			c.sid_in_use = true
+			c.sid_in_use_reason = active_reasons[sid]
+		end
+	end
+end
+
+local function resolve_reopen_candidates(
+	t: any,
+	tsid: number?,
+	current_id: string?,
+	current_index: number?
+): ({ policy.ReopenCandidate }, { [string]: boolean })
+	local candidates: { policy.ReopenCandidate } = {}
+	local excluded: { [string]: boolean } = {}
+	if type(t) ~= "table" then return candidates, excluded end
+
+	local is_verify = t.task_type == "verify" or t.verify_of ~= nil
+	local is_review = policy.is_review_isolation(t)
+	if is_verify or is_review then collect_excluded_impl_refs(t, excluded) end
+
+	-- Explicit resume_of: only check the exact referenced task.
+	if t.resume_of ~= nil then
+		if policy.is_valid_task_ref(t.resume_of) then
+			local jid: string = t.resume_of.job_id
+			local idx: number = t.resume_of.index
+			local _, target_task = jobs.lookup(jid, idx)
+			if type(target_task) == "table" then
+				table.insert(candidates, make_reopen_cand(jid, idx, target_task, "explicit_resume", t.agent, tsid))
+			end
+		end
+		annotate_active_sids(candidates, current_id, current_index)
+		return candidates, excluded
+	end
+
+	-- Iron rule: independent review first rounds NEVER auto-reopen.
+	if is_review then return candidates, excluded end
+
+	local seen_ref: { [string]: boolean } = {}
+	local function add_cand(jid: string, idx: number, rec: any, source: string)
+		if current_id and jid == current_id then return end
+		local key = policy.task_ref_key(jid, idx)
+		if seen_ref[key] then return end
+		seen_ref[key] = true
+		table.insert(candidates, make_reopen_cand(jid, idx, rec, source, t.agent, tsid))
+	end
+
+	if type(t.rework_of) == "table" and policy.is_valid_task_ref(t.rework_of) then
+		local visited: { [string]: boolean } = {}
+		local function walk_rework(ref: any, depth: number)
+			if depth > 8 or not policy.is_valid_task_ref(ref) then return end
+			local jid: string = ref.job_id
+			local idx: number = ref.index
+			local key = policy.task_ref_key(jid, idx)
+			if visited[key] then return end
+			visited[key] = true
+			local _, src_task = jobs.lookup(jid, idx)
+			if type(src_task) ~= "table" then return end
+			if
+				src_task.bot == t.bot
+				and (src_task.task_type == nil or src_task.task_type == (t.task_type or "implement"))
+			then
+				add_cand(jid, idx, src_task, "linked_task")
+			end
+			if type(src_task.review_of) == "table" and policy.is_valid_task_ref(src_task.review_of) then
+				local i_jid: string = src_task.review_of.job_id
+				local i_idx: number = src_task.review_of.index
+				local _, impl_task = jobs.lookup(i_jid, i_idx)
+				if type(impl_task) == "table" then
+					if impl_task.bot == t.bot then add_cand(i_jid, i_idx, impl_task, "linked_task") end
+					if type(impl_task.rework_of) == "table" then walk_rework(impl_task.rework_of, depth + 1) end
+				end
+			elseif type(src_task.rework_of) == "table" then
+				walk_rework(src_task.rework_of, depth + 1)
+			end
+		end
+		walk_rework(t.rework_of, 1)
+	end
+
+	if type(t.verify_of) == "table" and policy.is_valid_task_ref(t.verify_of) then
+		local v_jid: string = t.verify_of.job_id
+		local v_idx: number = t.verify_of.index
+		local _, rev_task = jobs.lookup(v_jid, v_idx)
+		if type(rev_task) == "table" and rev_task.bot == t.bot and rev_task.task_type == "verify" then
+			add_cand(v_jid, v_idx, rev_task, "linked_task")
+		end
+		-- Bounded scan for prior same-bot, same-cwd verify tasks (lineage first, then newest).
+		local norm_cwd = policy.normalize_cwd(t.cwd)
+		local want_impl_jid = if type(t.review_of) == "table" and type(t.review_of.job_id) == "string"
+			then t.review_of.job_id
+			elseif
+				type(rev_task) == "table"
+				and type(rev_task.review_of) == "table"
+				and type(rev_task.review_of.job_id) == "string"
+			then rev_task.review_of.job_id
+			else nil
+		local ok_list, listed = pcall(tern.fs.list, root)
+		if ok_list and type(listed) == "table" and type(t.bot) == "string" and t.bot ~= "" then
+			local scan_deadline = os.clock() + BLOCKER_SCAN_BATCH_BUDGET_SEC
+			local found: { { jid: string, idx: number, task: any, lineage: boolean, ts: number } } = {}
+			local scanned = 0
+			for _, name in listed do
+				if scanned >= 64 or os.clock() >= scan_deadline then break end
+				if type(name) ~= "string" or not name:match("^[%w_-]+%.json$") or name:match("%-pi%-%d+%.json$") then
+					continue
+				end
+				local jid = string.sub(name, 1, -6)
+				if current_id and jid == current_id then continue end
+				scanned += 1
+				local raw = read_raw(root .. name, JOB_FILE_MAX_BYTES)
+				if not raw then continue end
+				if string.find(raw, '"verify"', 1, true) == nil or string.find(raw, t.bot, 1, true) == nil then
+					continue
+				end
+				local ok_dec, job_data = pcall(tern.json.decode, raw)
+				if
+					not ok_dec
+					or type(job_data) ~= "table"
+					or job_data.job_id ~= jid
+					or type(job_data.tasks) ~= "table"
+				then
+					continue
+				end
+				for idx, pt in job_data.tasks do
+					if type(pt) ~= "table" or pt.task_type ~= "verify" or pt.bot ~= t.bot then continue end
+					if norm_cwd and policy.normalize_cwd(pt.cwd) ~= norm_cwd then continue end
+					-- Skip non-terminal verify tasks so auto verify_of never reopens an in-flight session.
+					if pt.done ~= true or not policy.is_terminal_task_state(pt.state) then continue end
+					local key = policy.task_ref_key(jid, idx)
+					if seen_ref[key] or excluded[key] then continue end
+					local is_lineage = (
+						want_impl_jid ~= nil
+						and type(pt.review_of) == "table"
+						and pt.review_of.job_id == want_impl_jid
+					) or (type(pt.verify_of) == "table" and pt.verify_of.job_id == v_jid)
+					local ts = tonumber(pt.updated_at)
+						or tonumber(job_data.updated_at)
+						or tonumber(job_data.created_at)
+						or 0
+					table.insert(found, { jid = jid, idx = idx, task = pt, lineage = is_lineage, ts = ts })
+				end
+			end
+			table.sort(found, function(a, b)
+				if a.lineage ~= b.lineage then return a.lineage end
+				if a.ts ~= b.ts then return a.ts > b.ts end
+				if a.jid ~= b.jid then return a.jid > b.jid end
+				return a.idx < b.idx
+			end)
+			for _, item in found do
+				add_cand(item.jid, item.idx, item.task, "linked_task")
+			end
+		end
+	end
+
+	annotate_active_sids(candidates, current_id, current_index)
+	return candidates, excluded
+end
+
 jobs._sanitize_blocker_summary = sanitize_blocker_summary
 jobs._collect_open_blockers_for_review = collect_open_blockers_for_review
 jobs._format_open_blockers_note = format_open_blockers_note
 jobs._resolve_linked_panes = resolve_linked_panes
+jobs._resolve_reopen_candidates = resolve_reopen_candidates
 
 local function store(op: string, payload: any, cb: (any, any, string?) -> ())
 	local ok, run_err = pcall(function()
@@ -1265,6 +1615,7 @@ function jobs.recover(cx: any)
 					token = job.token,
 					deadline = job.deadline,
 					pane = t.pane,
+					sid = t.sid,
 					bot = t.bot,
 					identity = t.identity,
 					output_file = t.output_file,
@@ -1436,6 +1787,11 @@ function jobs.launch(
 	for i, task in request.tasks do
 		if not policy.model(task.model) or not policy.model(task.fallback_model) then error("模型名称无效") end
 		if not policy.thinking(task.thinking) then error("thinking 无效") end
+		if task.resume_of ~= nil then
+			local ok_ref, ref_err = policy.is_valid_task_ref(task.resume_of)
+			if not ok_ref then error("resume_of 无效：" .. tostring(ref_err)) end
+			if task.pane ~= nil then error("不能同时指定 pane 与 resume_of：" .. tostring(task.bot)) end
+		end
 		local req_profile = task.route_profile or request.route_profile
 		if req_profile ~= nil and type(req_profile) ~= "string" then error("route_profile 须为字符串") end
 		local config, err, raw_config, eff_profile_id = bots.read_json_for_profile(task.bot, req_profile)
@@ -1502,7 +1858,9 @@ function jobs.launch(
 			thinking = route.thinking,
 			explicit_thinking = task.thinking,
 			reuse_pane = task.pane,
+			resume_of = task.resume_of,
 			reused = false,
+			reopened = false,
 			agent = agent,
 			keep_pane = task.keep_pane == true,
 			read_only = pf.read_only_intent and pf.read_only_enforcement == "tool_restricted",
@@ -1558,6 +1916,7 @@ function jobs.launch(
 			end
 		end
 		local batch_reserved: { [number]: boolean } = {}
+		local batch_reserved_sids: { [string]: boolean } = {}
 		for _, task_rec in job.tasks do
 			if type(task_rec.reuse_pane) == "number" then batch_reserved[task_rec.reuse_pane] = true end
 		end
@@ -1585,8 +1944,10 @@ function jobs.launch(
 					not_started = true,
 					can_retry = true,
 					reused = tr.reused == true,
+					reopened = tr.reopened == true,
 				}
 				if tr.reuse_fallback_reason then fail_patch.reuse_fallback_reason = tr.reuse_fallback_reason end
+				if tr.reopen_fallback_reason then fail_patch.reopen_fallback_reason = tr.reopen_fallback_reason end
 				transition(tr, fail_patch)
 			end
 		end
@@ -1606,12 +1967,14 @@ function jobs.launch(
 				error("配置异常、权限或自动回退路线已变更")
 			end
 			local explicit_pane = t.reuse_pane
+			local explicit_resume = t.resume_of
 			local auto_reuse = false
 			local selected_pane: number? = explicit_pane
 			local fallback_reason: string? = nil
+			local reopen_fallback_reason: string? = nil
 			local reuse_hints: { any } = {}
 			local preferred_panes, excluded_panes, linked_jobs, preferred_job_by_pane = resolve_linked_panes(t)
-			if explicit_pane == nil and type(ctx.select_reuse) == "function" then
+			if explicit_pane == nil and explicit_resume == nil and type(ctx.select_reuse) == "function" then
 				local sel = ctx.select_reuse(
 					run_cx,
 					t,
@@ -1632,15 +1995,16 @@ function jobs.launch(
 						fallback_reason = sel.reason
 					end
 				end
-			elseif explicit_pane == nil and policy.is_review_isolation(t) then
+			elseif explicit_pane == nil and explicit_resume == nil and policy.is_review_isolation(t) then
 				fallback_reason = "独立审查首轮不自动复用（保持干净独立上下文）"
 			end
 			tr.reuse_fallback_reason = fallback_reason
 			t.reuse_fallback_reason = fallback_reason
 
-			local function make_prompt(is_reused: boolean): string
+			local function make_prompt(is_reused: boolean, is_reopened: boolean?): string
 				return policy.format_dispatch_prompt(request.tasks[i].prompt, {
 					reused = is_reused,
+					reopened = is_reopened == true,
 					read_only_intent = t.read_only_intent,
 					output_file = t.output_file,
 					job_id = id,
@@ -1653,13 +2017,96 @@ function jobs.launch(
 				})
 			end
 
+			local function run_reopen_select(): policy.ReopenSelection
+				local reopen_cands, excluded_refs = resolve_reopen_candidates(t, job.session, id, i)
+				if type(ctx.select_reopen) == "function" then
+					local custom_sel = ctx.select_reopen(run_cx, t, lc, reopen_cands, excluded_refs)
+					if type(custom_sel) ~= "table" then
+						return {
+							eligible = false,
+							reopen = false,
+							candidate = nil,
+							sid = nil,
+							reopened_from = nil,
+							source = nil,
+							reason = "未取得有效的续聊选择结果",
+						}
+					end
+					return custom_sel
+				end
+				local lc_route = if lc then lc.route else nil
+				local lc_cfg = if lc then lc.config else nil
+				return policy.select_reopen_candidate(t, {
+					bot = t.bot,
+					cwd = t.cwd,
+					agent = if lc_route then lc_route.agent else t.agent,
+					readOnly = if lc_cfg then lc_cfg.readOnly == true else t.read_only_intent == true,
+					read_only_intent = t.read_only_intent == true,
+					read_only_enforcement = t.read_only_enforcement,
+					require_hard_readonly = t.require_hard_readonly == true,
+					profile_id = t.profile_id,
+					expected_model = if lc_route then lc_route.model else t.model,
+					model = t.explicit_model,
+					expected_thinking = if lc_route then lc_route.thinking else t.thinking,
+					thinking = t.explicit_thinking,
+					auto_fallback_enabled = if lc_route
+						then lc_route.auto_fallback_enabled
+						else t.auto_fallback_enabled,
+					auto_chain = if lc_route then lc_route.auto_chain else t.auto_chain,
+					effective_mcp_policy = if lc_route then lc_route.effective_mcp_policy else t.effective_mcp_policy,
+					task_type = t.task_type,
+					review_of = t.review_of,
+					verify_of = t.verify_of,
+					rework_of = t.rework_of,
+				}, reopen_cands, excluded_refs)
+			end
+
 			local did_reuse = false
+			local did_reopen = false
+			local reopened_from: policy.ReopenRef? = nil
 			local sid
-			if selected_pane ~= nil then
+			if explicit_resume ~= nil then
+				local rsel = run_reopen_select()
+				if not rsel.reopen or type(rsel.sid) ~= "string" then
+					reopen_fallback_reason = rsel.reason or "resume_of 指定的历史任务不可原地续聊"
+					tr.reopen_fallback_reason = reopen_fallback_reason
+					t.reopen_fallback_reason = reopen_fallback_reason
+					error(reopen_fallback_reason, 0)
+				end
+				local sid_key = t.bot .. "\0" .. rsel.sid
+				if batch_reserved_sids[sid_key] then
+					reopen_fallback_reason = "同一批次不能将多个任务续聊到同一个会话 sid"
+					tr.reopen_fallback_reason = reopen_fallback_reason
+					t.reopen_fallback_reason = reopen_fallback_reason
+					error(reopen_fallback_reason, 0)
+				end
+				batch_reserved_sids[sid_key] = true
+				local t_reopen = table.clone(t)
+				t_reopen.reopen_sid = rsel.sid
+				t_reopen.reopened = true
+				t_reopen.reopened_from = rsel.reopened_from
+				tr.reopen_sid = rsel.sid
+				local ok_reopen, res_sid = pcall(
+					function() return ctx.start(run_cx, t_reopen, make_prompt(false, true), request.anchor, tr, lc) end
+				)
+				if not ok_reopen then
+					if not tr.attempted then
+						batch_reserved_sids[sid_key] = nil
+						tr.reopen_sid = nil
+						reopen_fallback_reason = tostring(res_sid)
+						tr.reopen_fallback_reason = reopen_fallback_reason
+						t.reopen_fallback_reason = reopen_fallback_reason
+					end
+					error(res_sid, 0)
+				end
+				did_reopen = true
+				reopened_from = rsel.reopened_from
+				sid = res_sid
+			elseif selected_pane ~= nil then
 				local t_try = table.clone(t)
 				t_try.reuse_pane = selected_pane
 				local ok_reuse, res_sid = pcall(
-					function() return ctx.start(run_cx, t_try, make_prompt(true), request.anchor, tr, lc) end
+					function() return ctx.start(run_cx, t_try, make_prompt(true, false), request.anchor, tr, lc) end
 				)
 				if ok_reuse then
 					did_reuse = true
@@ -1669,18 +2116,67 @@ function jobs.launch(
 					tr.pane = nil
 					fallback_reason = tostring(res_sid)
 					t.reuse_pane = nil
-					sid = ctx.start(run_cx, t, make_prompt(false), request.anchor, tr, lc)
 					did_reuse = false
 				else
 					error(res_sid, 0)
 				end
-			else
-				sid = ctx.start(run_cx, t, make_prompt(false), request.anchor, tr, lc)
 			end
+
+			if not did_reuse and not did_reopen then
+				-- 2nd-level fallback: auto reopen closed session ONLY for rework_of / verify_of.
+				-- Independent review_of first round NEVER auto-reopens.
+				if policy.is_review_isolation(t) then
+					reopen_fallback_reason = "独立审查首轮不自动续聊（保持干净独立上下文）"
+				elseif t.rework_of ~= nil or t.verify_of ~= nil then
+					local rsel = run_reopen_select()
+					if rsel.reopen and type(rsel.sid) == "string" then
+						local sid_key = t.bot .. "\0" .. rsel.sid
+						if batch_reserved_sids[sid_key] then
+							reopen_fallback_reason = "目标历史会话 sid 已被同批其他任务占用"
+						else
+							batch_reserved_sids[sid_key] = true
+							local t_reopen = table.clone(t)
+							t_reopen.reopen_sid = rsel.sid
+							t_reopen.reopened = true
+							t_reopen.reopened_from = rsel.reopened_from
+							tr.reopen_sid = rsel.sid
+							local ok_reopen, res_sid = pcall(
+								function()
+									return ctx.start(run_cx, t_reopen, make_prompt(false, true), request.anchor, tr, lc)
+								end
+							)
+							if ok_reopen then
+								did_reopen = true
+								reopened_from = rsel.reopened_from
+								reopen_fallback_reason = nil
+								sid = res_sid
+							elseif not tr.attempted then
+								batch_reserved_sids[sid_key] = nil
+								tr.reopen_sid = nil
+								tr.pane = nil
+								reopen_fallback_reason = tostring(res_sid)
+							else
+								error(res_sid, 0)
+							end
+						end
+					elseif type(rsel.reason) == "string" and rsel.reason ~= "" then
+						reopen_fallback_reason = rsel.reason
+					end
+				end
+				if not did_reopen then sid = ctx.start(run_cx, t, make_prompt(false, false), request.anchor, tr, lc) end
+			end
+
 			tr.reused = did_reuse
+			tr.reopened = did_reopen
+			tr.reopened_from = reopened_from
 			tr.reuse_fallback_reason = fallback_reason
+			tr.reopen_fallback_reason = reopen_fallback_reason
+			tr.sid = sid
 			t.reused = did_reuse
+			t.reopened = did_reopen
+			t.reopened_from = reopened_from
 			t.reuse_fallback_reason = fallback_reason
+			t.reopen_fallback_reason = reopen_fallback_reason
 			t.pane = tr.pane
 			tracks[tr.pane] = tr
 			local start_patch: any = {
@@ -1689,8 +2185,11 @@ function jobs.launch(
 				sid = sid,
 				started_at = os.time(),
 				reused = did_reuse,
+				reopened = did_reopen,
 			}
+			if reopened_from then start_patch.reopened_from = reopened_from end
 			if fallback_reason then start_patch.reuse_fallback_reason = fallback_reason end
+			if reopen_fallback_reason then start_patch.reopen_fallback_reason = reopen_fallback_reason end
 			if did_reuse and selected_pane ~= nil then start_patch.reuse_pane = selected_pane end
 			if #reuse_hints > 0 then
 				t.reusable_pane_hint = reuse_hints[1].pane
@@ -1721,7 +2220,10 @@ function jobs.launch(
 				requires_runtime_test = t.requires_runtime_test == true,
 				auto_fallback_enabled = t.auto_fallback_enabled == true,
 				reused = false,
+				reopened = false,
+				reopened_from = nil,
 				reuse_fallback_reason = nil,
+				reopen_fallback_reason = nil,
 				model_chain = {},
 				host_observed_models = {},
 				host_init_model = nil,

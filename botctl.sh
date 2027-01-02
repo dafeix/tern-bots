@@ -33,10 +33,11 @@ peers / say / ask / log / close / gc:
   说明：交付结论仅由可信宿主终态回执或人工确认界面写入，不保留 CLI 自证写入入口。
 
 tasks.json:
-  {"timeout":秒(10-3600，默认115),"async":false,"route_profile":"可选一次性预设ID","tasks":[{"bot":"名字","cwd":"/绝对目录","prompt":"…","pane":可选复用分块ID,"keep_pane":false,"model":"可选","fallback_model":"可选","thinking":"可选","task_type":"chat|implement|review|verify","version":"可选版本","require_hard_readonly":false,"review_of":{"job_id":"…","index":1,"version":"…"},"rework_of":{"job_id":"…","index":1,"version":"…"},"verify_of":{"job_id":"…","index":1,"version":"…","attempt":1}}]}
-  传 pane 可显式复用同 Bot/同目录/同策略的空闲热分块（保留上下文）；省略时，rework_of/verify_of 会自动尝试安全复用关联或同策略空闲分块，不满足则回退新开并记录 reuse_fallback_reason。
-  review_of 首轮严格保持独立干净上下文，不自动复用（可通过 check 查看只读 reusable_pane_hint / reuse_candidates 后按需显式传 pane）。
-  返回结果与任务记录均含 reused (boolean) 与可选 reuse_fallback_reason，命中复用时自动精简固定派单样板并保留安全边界。
+  {"timeout":秒(10-3600，默认115),"async":false,"route_profile":"可选一次性预设ID","tasks":[{"bot":"名字","cwd":"/绝对目录","prompt":"…","pane":可选复用分块ID,"resume_of":{"job_id":"…","index":1},"keep_pane":false,"model":"可选","fallback_model":"可选","thinking":"可选","task_type":"chat|implement|review|verify","version":"可选版本","require_hard_readonly":false,"review_of":{"job_id":"…","index":1,"version":"…"},"rework_of":{"job_id":"…","index":1,"version":"…"},"verify_of":{"job_id":"…","index":1,"version":"…","attempt":1}}]}
+  传 pane 可显式复用同 Bot/同目录/同策略的空闲热分块（保留上下文）；传 resume_of 可显式按已保存 sid 原地续聊已关闭的历史任务（须 --async，不能与 pane 同传，不兼容/缺 sid/无会话文件时 fail-closed 报错拒绝）。
+  省略 pane 与 resume_of 时，rework_of/verify_of 优先热复用关联或同策略空闲分块；热复用未命中时自动二级兜底尝试原地续聊同角色历史会话（reopened=true），不满足策略或会话文件不存在则安全回退新开并记录 reuse_fallback_reason / reopen_fallback_reason。
+  review_of 首轮严格保持独立干净上下文，不自动复用也不自动 reopen（复审第 2/3 轮可显式传 resume_of 续聊上一轮同角色复审会话，且严禁续聊实现者会话）。
+  返回结果与任务记录含 reused/reopened (boolean)、可选 reopened_from ({job_id,index,sid}) 与 reuse_fallback_reason/reopen_fallback_reason；热复用时精简固定样板，原地续聊（reopened=true）与冷启动保持逐字一致的安全边界、只读契约与回执 schema。
   派单成功且结果已保存后，自动关闭仍在后台停靠的分块（重载不失忆）；keep_pane:true 保留分块。
   status 读取成功返回 0（不代表任务成功）；wait 返回 0 成功、3 批次已结束但有非成功项、124 本次等待超时。
   父 Bot 回收大结果时推荐优先传 --compact（须存在安全可读 output_file 才会摘要，保留结论/阻塞/commit/tern-delivery 回执并附 output_file 句柄；不满足则 fail-open 原样透传）；--full 或省略参数始终返回完整原文。

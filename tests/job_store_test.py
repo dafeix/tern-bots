@@ -2029,6 +2029,82 @@ cp "$2" "${2%/*}/result.json"
             bad_job["tasks"][0]["thinking"] = bad
             self.expect(self.helper("create", bad_job), 1)
 
+    def test_resume_of_and_reopened_persistence(self):
+        # Reject invalid resume_of structures and pane+resume_of mutual exclusion.
+        for idx, bad_ref in enumerate((
+            "job-1#1",
+            {},
+            {"job_id": "", "index": 1},
+            {"job_id": "bad/id", "index": 1},
+            {"job_id": "job-1", "index": 0},
+            {"job_id": "job-1", "index": -1},
+            {"job_id": "job-1", "index": 1.5},
+            {"job_id": "job-1", "index": True},
+        )):
+            bad_job = self.job(f"res-bad-{idx}")
+            bad_job["tasks"][0]["resume_of"] = bad_ref
+            self.expect(self.helper("create", bad_job), 1)
+
+        both_job = self.job("res-both")
+        both_job["tasks"][0]["resume_of"] = {"job_id": "prev-1", "index": 1}
+        both_job["tasks"][0]["reuse_pane"] = 20
+        self.expect(self.helper("create", both_job), 1)
+
+        bad_rf = self.job("res-bad-rf")
+        bad_rf["tasks"][0]["reopened_from"] = {"job_id": "prev-1", "index": 1, "sid": "../escape"}
+        self.expect(self.helper("create", bad_rf), 1)
+
+        # Persist resume_of, reopened, reopened_from, reopen_fallback_reason and expose via public_view.
+        ok_job = self.job("res-ok")
+        ok_job["tasks"][0]["resume_of"] = {"job_id": "prev-1", "index": 1}
+        self.expect(self.helper("create", ok_job))
+        self.expect(self.change(
+            "launch",
+            ok_job,
+            pane=77,
+            reopened=True,
+            reopened_from={"job_id": "prev-1", "index": 1, "sid": "02825d8b-63a2-7fa2-9c94-24f18bab694e"},
+        ))
+        view = self.expect(self.cli("status", "res-ok"))
+        vt = view["tasks"][0]
+        self.assertEqual(vt["resume_of"], {"job_id": "prev-1", "index": 1})
+        self.assertTrue(vt["reopened"])
+        self.assertEqual(vt["reopened_from"], {
+            "job_id": "prev-1",
+            "index": 1,
+            "sid": "02825d8b-63a2-7fa2-9c94-24f18bab694e",
+        })
+
+        # Fallback reason scrubs tokens.
+        fb_job = self.job("res-fb")
+        fb_job["token"] = "secret-reopen-tok"
+        self.expect(self.helper("create", fb_job))
+        self.expect(self.change(
+            "launch",
+            fb_job,
+            pane=78,
+            reopened=False,
+            reopen_fallback_reason="missing file with token secret-reopen-tok",
+        ))
+        fb_view = self.expect(self.cli("status", "res-fb"))
+        ft = fb_view["tasks"][0]
+        self.assertFalse(ft["reopened"])
+        self.assertNotIn("secret-reopen-tok", ft["reopen_fallback_reason"])
+
+        # Token masquerading as sid is redacted in public_view.
+        tok_sid_job = self.job("res-tok-sid")
+        tok_sid_job["token"] = "toksid-12345"
+        self.expect(self.helper("create", tok_sid_job))
+        self.expect(self.change(
+            "launch",
+            tok_sid_job,
+            pane=79,
+            reopened=True,
+            reopened_from={"job_id": "prev-1", "index": 1, "sid": "toksid-12345"},
+        ))
+        ts_view = self.expect(self.cli("status", "res-tok-sid"))
+        self.assertEqual(ts_view["tasks"][0]["reopened_from"]["sid"], "[已脱敏]")
+
 
 if __name__ == "__main__":
     unittest.main()
