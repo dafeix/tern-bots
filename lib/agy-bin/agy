@@ -1,11 +1,124 @@
 #!/bin/bash
 # Only shadow agy for Tern's built-in ACP launch, never for the agent's tools.
 set -eu
-here=$(dirname "$0")
-case ":$PATH:" in
-  *":$here:"*) PATH=":$PATH:"; PATH=${PATH/":$here:"/:}; export PATH=${PATH:1:${#PATH}-2} ;;
-esac
-if [[ ${1-} == acp && -n ${TERN_BOT_HINDSIGHT_BANK-} ]]; then
-  exec node "$here/../agy-bot.mjs" agy "$@"
+
+raw_here=$(dirname -- "$0")
+here=$(cd -- "$raw_here" && pwd -P)
+
+strip_dir_from_path() {
+  local raw_dir=$1 real_dir=$2 old_path=${3-} out="" part norm first=1 dir_base resolved=""
+  dir_base=$(basename -- "$real_dir")
+  if [[ -z $old_path ]]; then
+    printf '%s' ""
+    return 0
+  fi
+  local IFS=:
+  local -a parts=()
+  read -r -a parts <<< "${old_path}:"
+  for part in ${parts[@]+"${parts[@]}"}; do
+    norm=${part%/}
+    if [[ $part == "$raw_dir" || $part == "$real_dir" || ( -n $norm && ( $norm == "$raw_dir" || $norm == "$real_dir" ) ) ]]; then
+      continue
+    fi
+    if [[ -n $norm && $(basename -- "$norm") == "$dir_base" && -d $norm ]]; then
+      resolved=$(cd -- "$norm" 2>/dev/null && pwd -P || true)
+      if [[ $resolved == "$real_dir" ]]; then
+        continue
+      fi
+    fi
+    if (( first )); then
+      out=$part
+      first=0
+    else
+      out="$out:$part"
+    fi
+  done
+  printf '%s' "$out"
+}
+
+PATH=$(strip_dir_from_path "$raw_here" "$here" "${PATH-}")
+export PATH
+
+if ! real_agy=$(command -v agy); then
+  printf 'tern-bots: agy not found in PATH\n' >&2
+  exit 127
 fi
-exec agy "$@"
+
+if [[ ${1-} != acp || -z ${TERN_BOT_HINDSIGHT_BANK-} ]]; then
+  exec "$real_agy" "$@"
+fi
+
+if [[ ${TERN_BOT_AGY_RAW-} == 1 ]]; then
+  unset TERN_BOT_AGY_MODEL_GUARD
+  exec node "$here/../agy-bot.mjs" "$real_agy" "$@"
+fi
+
+omp_bin=${TERN_BOT_AGY_OMP_BIN:-"$HOME/.local/share/tern-bots/agy-omp/dist/agy-omp-darwin-arm64"}
+if [[ ! -f $omp_bin || ! -x $omp_bin ]]; then
+  printf 'tern-bots: agy-omp binary not found or not executable: %s; falling back to direct agy-bot.mjs\n' "$omp_bin" >&2
+  unset TERN_BOT_AGY_MODEL_GUARD
+  exec node "$here/../agy-bot.mjs" "$real_agy" "$@"
+fi
+
+# Strip leading `acp` and duplicate `--process-per-session` flags (agy-acp-omp prepends both).
+shift
+proxy_args=()
+expect_value=0
+after_dd=0
+for arg in "$@"; do
+  if (( after_dd )); then
+    proxy_args+=("$arg")
+    continue
+  fi
+  if (( expect_value )); then
+    proxy_args+=("$arg")
+    expect_value=0
+    continue
+  fi
+  case "$arg" in
+    --)
+      proxy_args+=("$arg")
+      after_dd=1
+      ;;
+    --process-per-session)
+      continue
+      ;;
+    -i|--prompt|--agent|--model|--conversation|--add-dir|--mode|--cwd|--resume|-r)
+      proxy_args+=("$arg")
+      expect_value=1
+      ;;
+    *)
+      proxy_args+=("$arg")
+      ;;
+  esac
+done
+
+# Isolate agy-acp-omp's defaultMode settings without affecting agy, Hindsight, or user config.
+# Writing `{}` prevents agy-omp from falling back to legacy ~/.agy-omp-settings.json.
+if [[ ${XDG_CONFIG_HOME+x} == x ]]; then
+  export TERN_BOT_ORIG_XDG_SET=1
+  export TERN_BOT_ORIG_XDG_CONFIG_HOME=$XDG_CONFIG_HOME
+else
+  export TERN_BOT_ORIG_XDG_SET=0
+  unset TERN_BOT_ORIG_XDG_CONFIG_HOME
+fi
+omp_xdg=${TERN_BOT_AGY_XDG_DIR:-"$HOME/.local/share/tern-bots/agy-omp-bot-xdg"}
+if mkdir -p "$omp_xdg/agy-omp" 2>/dev/null && chmod 700 "$omp_xdg" "$omp_xdg/agy-omp" 2>/dev/null; then
+  tmp_settings="$omp_xdg/agy-omp/settings.json.tmp.$$"
+  if printf '{}\n' > "$tmp_settings" && mv -f "$tmp_settings" "$omp_xdg/agy-omp/settings.json"; then
+    export XDG_CONFIG_HOME=$omp_xdg
+  else
+    rm -f "$tmp_settings" 2>/dev/null || true
+    printf 'tern-bots: failed to initialize isolated XDG config for agy-omp at %s; falling back to direct agy-bot.mjs\n' "$omp_xdg" >&2
+    unset TERN_BOT_ORIG_XDG_SET TERN_BOT_ORIG_XDG_CONFIG_HOME TERN_BOT_AGY_MODEL_GUARD
+    exec node "$here/../agy-bot.mjs" "$real_agy" acp "$@"
+  fi
+else
+  printf 'tern-bots: failed to create isolated XDG dir for agy-omp at %s; falling back to direct agy-bot.mjs\n' "$omp_xdg" >&2
+  unset TERN_BOT_ORIG_XDG_SET TERN_BOT_ORIG_XDG_CONFIG_HOME TERN_BOT_AGY_MODEL_GUARD
+  exec node "$here/../agy-bot.mjs" "$real_agy" acp "$@"
+fi
+
+export AGY_BIN="$here/agy-upstream"
+export TERN_BOT_AGY_MODEL_GUARD=1
+exec "$omp_bin" --acp-proxy ${proxy_args[@]+"${proxy_args[@]}"}

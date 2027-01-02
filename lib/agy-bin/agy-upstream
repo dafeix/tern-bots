@@ -1,0 +1,63 @@
+#!/bin/bash
+# Upstream target for agy-acp-omp: route only `agy acp` through agy-bot.mjs,
+# and exec non-ACP commands (e.g. `usage --json`) directly on the real agy CLI.
+set -eu
+
+raw_here=$(dirname -- "$0")
+here=$(cd -- "$raw_here" && pwd -P)
+
+strip_dir_from_path() {
+  local raw_dir=$1 real_dir=$2 old_path=${3-} out="" part norm first=1 dir_base resolved=""
+  dir_base=$(basename -- "$real_dir")
+  if [[ -z $old_path ]]; then
+    printf '%s' ""
+    return 0
+  fi
+  local IFS=:
+  local -a parts=()
+  read -r -a parts <<< "${old_path}:"
+  for part in ${parts[@]+"${parts[@]}"}; do
+    norm=${part%/}
+    if [[ $part == "$raw_dir" || $part == "$real_dir" || ( -n $norm && ( $norm == "$raw_dir" || $norm == "$real_dir" ) ) ]]; then
+      continue
+    fi
+    if [[ -n $norm && $(basename -- "$norm") == "$dir_base" && -d $norm ]]; then
+      resolved=$(cd -- "$norm" 2>/dev/null && pwd -P || true)
+      if [[ $resolved == "$real_dir" ]]; then
+        continue
+      fi
+    fi
+    if (( first )); then
+      out=$part
+      first=0
+    else
+      out="$out:$part"
+    fi
+  done
+  printf '%s' "$out"
+}
+
+PATH=$(strip_dir_from_path "$raw_here" "$here" "${PATH-}")
+export PATH
+
+# Restore caller's original XDG_CONFIG_HOME before entering agy-bot.mjs or real agy.
+if [[ ${TERN_BOT_ORIG_XDG_SET-} == 1 ]]; then
+  export XDG_CONFIG_HOME=${TERN_BOT_ORIG_XDG_CONFIG_HOME-}
+elif [[ ${TERN_BOT_ORIG_XDG_SET-} == 0 ]]; then
+  unset XDG_CONFIG_HOME
+fi
+unset TERN_BOT_ORIG_XDG_SET TERN_BOT_ORIG_XDG_CONFIG_HOME
+
+if ! real_agy=$(command -v agy); then
+  printf 'tern-bots: real agy binary not found in PATH\n' >&2
+  exit 127
+fi
+
+if [[ ${1-} == acp ]]; then
+  exec node "$here/../agy-bot.mjs" "$real_agy" "$@"
+fi
+
+unset TERN_BOT_AGY_MODEL_GUARD TERN_BOT_AGY_MODEL TERN_BOT_AGY_CONTEXT TERN_BOT_AGY_CWD
+unset TERN_BOT_AGY_OMP_BIN TERN_BOT_AGY_RAW TERN_BOT_AGY_XDG_DIR
+unset TERN_BOT_HINDSIGHT_BANK TERN_BOT_HINDSIGHT_MISSION TERN_BOT_HINDSIGHT_ENV HINDSIGHT_API_TOKEN
+exec "$real_agy" "$@"

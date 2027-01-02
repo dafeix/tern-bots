@@ -26,7 +26,7 @@ printf '\n==> StyLua\n'
 stylua --check "${luau_files[@]}"
 
 printf '\n==> ShellCheck\n'
-shellcheck ./*.sh lib/*.sh scripts/*.sh
+shellcheck ./*.sh lib/*.sh scripts/*.sh lib/agy-bin/agy lib/agy-bin/agy-upstream
 
 printf '\n==> Lune tests\n'
 for test_file in tests/*_test.luau; do
