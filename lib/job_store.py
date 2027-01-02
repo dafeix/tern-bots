@@ -62,7 +62,7 @@ COMPACT_HEAD_LINES = 5
 COMPACT_TAIL_LINES = 4
 COMPACT_MAX_KEY_LINES = 16
 COMPACT_LINE_MAX_CHARS = 400
-TERN_DELIVERY_BLOCK = re.compile(r"```tern-delivery[ \t]*\r?\n.*?\r?\n```", re.S)
+TERN_DELIVERY_HEADER = re.compile(r"```tern-delivery[ \t]*\r?\n")
 COMPACT_CRITICAL_LINE = re.compile(
     r"(?i)(?:阻塞|中风险|高风险|失败|(?<![A-Za-z])error(?![A-Za-z])|exception|traceback|fatal|review_blocked)"
 )
@@ -110,10 +110,18 @@ def compact_text(text):
         blocks = []
         body_parts = []
         pos = 0
-        for match in TERN_DELIVERY_BLOCK.finditer(text):
+        while True:
+            match = TERN_DELIVERY_HEADER.search(text, pos)
+            if match is None:
+                break
+            # The header newline cannot double as the closing fence newline; unclosed fence fails open.
+            close = text.find("\n```", match.end())
+            if close < 0:
+                return text, False, orig_bytes, orig_lines
             body_parts.append(text[pos:match.start()])
-            blocks.append(match.group(0))
-            pos = match.end()
+            end = close + 4
+            blocks.append(text[match.start():end])
+            pos = end
         body_parts.append(text[pos:])
         body = "\n".join(part for part in body_parts if part)
         lines = body.splitlines()

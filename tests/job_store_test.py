@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -1517,11 +1518,29 @@ cp "$2" "${2%/*}/result.json"
         # Unexpected exception inside compact_text fails open without crashing or truncating.
         long_text = "\n".join(f"第 {i} 行内容较长用于测试异常降级。" for i in range(40))
         broken = mock.Mock()
-        broken.finditer.side_effect = RuntimeError("boom")
-        with mock.patch.object(job_store, "TERN_DELIVERY_BLOCK", broken):
+        broken.search.side_effect = RuntimeError("boom")
+        with mock.patch.object(job_store, "TERN_DELIVERY_HEADER", broken):
             got, got_trunc, _, _ = job_store.compact_text(long_text)
         self.assertFalse(got_trunc)
         self.assertEqual(got, long_text)
+
+    def test_compact_unclosed_delivery_fences_linear_fail_open(self):
+        # Regression for M1 ReDoS: thousands of unclosed fences must finish linearly and fail open.
+        payload = "x```tern-delivery\n" * 3000
+        start = time.monotonic()
+        got, got_trunc, orig_bytes, orig_lines = job_store.compact_text(payload)
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 1.0)
+        self.assertFalse(got_trunc)
+        self.assertEqual(got, payload)
+        self.assertEqual(orig_bytes, len(payload.encode("utf-8")))
+        self.assertEqual(orig_lines, 3000)
+
+        # Header newline must not double as closing fence newline.
+        header_only = "结论：头行后紧跟围栏。\n" + ("x\n" * 30) + "```tern-delivery\n```"
+        got_h, trunc_h, _, _ = job_store.compact_text(header_only)
+        self.assertFalse(trunc_h)
+        self.assertEqual(got_h, header_only)
 
     def test_compact_fail_open_without_readable_output_file(self):
         long_reply = "\n".join(f"日志行 {i:02d}：长回复内容用于验证无落盘句柄时 fail-open 透传。" for i in range(45))
