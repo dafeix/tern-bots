@@ -391,6 +391,152 @@ appendFileSync(process.env.TEST_LOG, JSON.stringify({ who: 'nonzero-exit', argv:
   }
 });
 
+test('agy wrapper times out hanging isolation probe and falls back to direct agy-bot.mjs', t => {
+  const fx = makeFixtureEnv(t, 'tern-agy-probe-timeout-');
+  const hangingOmp = join(fx.dir, 'omp-hanging');
+  writeExecutable(
+    hangingOmp,
+    `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+appendFileSync(process.env.TEST_LOG, JSON.stringify({ who: 'hanging-omp', argv: process.argv.slice(2) }) + '\\n');
+setTimeout(() => {}, 10000);
+`,
+  );
+
+  const startedAt = Date.now();
+  const res = spawnSync(agyWrapper, ['acp', '--agent', 'tern-bot-timeout'], {
+    env: {
+      ...fx.baseEnv,
+      TERN_BOT_HINDSIGHT_BANK: 'feige-timeout',
+      TERN_BOT_AGY_OMP_BIN: hangingOmp,
+      TERN_BOT_AGY_PROBE_TIMEOUT_MS: '300',
+      AGY_OMP_BOT_ISOLATED: '1',
+    },
+    input: '',
+    encoding: 'utf8',
+    timeout: 3000,
+  });
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(res.error, undefined, `wrapper hung instead of timing out probe: ${res.error}`);
+  assert.equal(res.status, 0, res.stderr);
+  assert(elapsedMs < 2500, `probe timeout took too long: ${elapsedMs}ms`);
+  assert.match(res.stderr, /timed out/i, `expected timeout warning, got: ${res.stderr}`);
+  assert.match(res.stderr, /falling back/i, `expected fallback notice, got: ${res.stderr}`);
+
+  const events = fx.readEvents();
+  const realAgyEvents = events.filter(e => e.who === 'real-agy');
+  const proxyEvents = events.filter(e => e.who === 'hanging-omp');
+  assert.equal(realAgyEvents.length, 1);
+  assert.equal(realAgyEvents[0].botIsolated, null);
+  assert.equal(realAgyEvents[0].bank, null);
+  assert.equal(realAgyEvents[0].xdg, fx.origXdg);
+  assert.equal(proxyEvents.length, 1);
+  assert.deepEqual(proxyEvents[0].argv, ['--acp-proxy', '--bot-isolated-check']);
+});
+
+test(
+  'real agy-omp binary treats only standalone --bot-isolated-check as probe, not -i --bot-isolated-check',
+  { skip: !existsSync(REAL_OMP_BIN) },
+  async t => {
+    const fx = makeFixtureEnv(t, 'tern-agy-probe-strict-');
+    const upstreamLog = join(fx.dir, 'upstream.jsonl');
+    const fakeUpstream = join(fx.dir, 'fake-upstream');
+    writeExecutable(
+      fakeUpstream,
+      createFakeAgyScript(upstreamLog).replace(
+        'const send = ',
+        "process.on('SIGTERM', () => process.exit(0));\nconst send = ",
+      ),
+    );
+
+    const tempXdg = join(fx.dir, 'omp-xdg');
+    mkdirSync(join(tempXdg, 'agy-omp'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(tempXdg, 'agy-omp', 'settings.json'), '{}\n');
+
+    // Standalone --bot-isolated-check must still act as capability probe.
+    const probeRes = spawnSync(REAL_OMP_BIN, ['--acp-proxy', '--bot-isolated-check'], {
+      env: {
+        HOME: fx.home,
+        PATH: `${fx.bin}:${nodeDir}:/usr/bin:/bin`,
+        XDG_CONFIG_HOME: tempXdg,
+        AGY_BIN: '/usr/bin/false',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    assert.equal(probeRes.status, 0, probeRes.stderr);
+    assert.equal(probeRes.stdout, 'AGY_OMP_BOT_ISOLATED=1\n');
+    assert.equal(existsSync(upstreamLog), false, 'probe must not spawn upstream agy');
+
+    // Extra arg (-i --bot-isolated-check) must NOT trigger probe short-circuit.
+    const child = spawn(REAL_OMP_BIN, ['--acp-proxy', '-i', '--bot-isolated-check'], {
+      env: {
+        HOME: fx.home,
+        PATH: `${fx.bin}:${nodeDir}:/usr/bin:/bin`,
+        XDG_CONFIG_HOME: tempXdg,
+        AGY_BIN: fakeUpstream,
+        AGY_OMP_BOT_ISOLATED: '1',
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const rawLines = [];
+    const pending = new Map();
+    createInterface({ input: child.stdout }).on('line', line => {
+      rawLines.push(line);
+      if (!line.trim()) return;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (msg && msg.id != null && pending.has(msg.id)) {
+        pending.get(msg.id)(msg);
+        pending.delete(msg.id);
+      }
+    });
+    const rpc = (id, method, params) =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`timeout waiting for ${method} (stdout: ${rawLines.join('\\n')}, stderr: ${stderr})`)), 5000);
+        pending.set(id, msg => {
+          clearTimeout(timer);
+          resolve(msg);
+        });
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      });
+
+    const initRes = await rpc(1, 'initialize', { protocolVersion: 1, clientCapabilities: {} });
+    assert(!initRes.error, JSON.stringify(initRes));
+    const newRes = await rpc(2, 'session/new', { cwd: fx.dir, mcpServers: [] });
+    assert(!newRes.error, JSON.stringify(newRes));
+    assert.equal(newRes.result.sessionId, 'sess-e2e-1');
+
+    child.stdin.end();
+    const exitCode = await new Promise(resolve => child.on('close', resolve));
+    assert.equal(exitCode, 0, stderr);
+    assert(
+      !rawLines.some(l => l.includes('AGY_OMP_BOT_ISOLATED=1')),
+      `unexpected probe output in ACP stream: ${rawLines.join('\\n')}`,
+    );
+
+    const spawns = readFileSync(upstreamLog, 'utf8')
+      .trim()
+      .split('\n')
+      .map(line => JSON.parse(line))
+      .filter(e => e.kind === 'spawn');
+    assert.equal(spawns.length, 1);
+    assert(spawns[0].args.includes('-i'), `expected -i in upstream args: ${JSON.stringify(spawns[0].args)}`);
+    assert(
+      spawns[0].args.includes('--bot-isolated-check'),
+      `expected --bot-isolated-check in upstream args: ${JSON.stringify(spawns[0].args)}`,
+    );
+  },
+);
+
 test('agy-bot passthrough branch (no context, no Hindsight) returns 0 on EOF+SIGTERM and preserves SIGTERM without EOF', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tern-agy-bot-passthrough-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

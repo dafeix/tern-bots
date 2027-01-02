@@ -111,7 +111,7 @@ index 616c3e9..1de6f33 100644
  }
  
  export async function runAcpProxy(argv: string[] = process.argv.slice(2)): Promise<void> {
-+  if (argv.includes("--bot-isolated-check")) {
++  if (argv.length === 1 && argv[0] === "--bot-isolated-check") {
 +    process.stdout.write("AGY_OMP_BOT_ISOLATED=1\n");
 +    return;
 +  }
