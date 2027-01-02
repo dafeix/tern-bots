@@ -64,14 +64,19 @@ bash botctl.sh check < tasks.json
 
 ### Bot 长期记忆
 
-AGY 使用 Tern 的内置 ACP 聊天，请在设置中开启「以 ACP 聊天打开 Agent 命令」。关闭后运行的是原生终端界面，无法通过 ACP 接入记忆。Bot 启动 AGY 时默认经 `lib/agy-bin/agy` 串联 `~/.local/share/tern-bots/agy-omp/dist/agy-omp-darwin-arm64 --acp-proxy` 与 `lib/agy-bin/agy-upstream` 再进入 `lib/agy-bot.mjs` 与原生 `agy acp`：入口会创建一次性私有 `0700` 临时 `XDG_CONFIG_HOME`（退出自动清理，不修改外部目录）并注入 `AGY_OMP_BOT_ISOLATED=1`，由代理侧根治跳过自动覆盖显式 `--model` / `defaultMode` 并禁止修改全局 `~/.gemini/antigravity-cli/settings.json`（含 `persistActiveModelName` 与 `/orch` / `orchestrator_*` 写盘）。构建或升级 `~/.local/share/tern-bots/agy-omp`（基于上游 `4214746a618ccb7a1976142d3edafd7838e75587`）时应用本仓库补丁：
+AGY 使用 Tern 的内置 ACP 聊天，请在设置中开启「以 ACP 聊天打开 Agent 命令」。关闭后运行的是原生终端界面，无法通过 ACP 接入记忆。Bot 启动 AGY 时默认经 `lib/agy-bin/agy` 串联 `~/.local/share/tern-bots/agy-omp/dist/agy-omp-darwin-arm64 --acp-proxy` 与 `lib/agy-bin/agy-upstream` 再进入 `lib/agy-bot.mjs` 与原生 `agy acp`：入口会创建一次性私有 `0700` 临时 `XDG_CONFIG_HOME`（退出自动清理，不修改外部目录）并注入 `AGY_OMP_BOT_ISOLATED=1`，由代理侧根治跳过自动覆盖显式 `--model` / `defaultMode` 并禁止修改全局 `~/.gemini/antigravity-cli/settings.json`（含 `persistActiveModelName` 与 `/orch` / `orchestrator_*` 写盘）。
+
+新机器首次部署不能只装上游原版 `agy-omp`（启动前 5s 自检探针 `--bot-isolated-check` 若未检测到 `AGY_OMP_BOT_ISOLATED=1` 隔离补丁，会告警并自动回退直连原 `agy-bot.mjs` 链路）。按以下 4 步固定上游 `4214746a618ccb7a1976142d3edafd7838e75587`、应用本仓库补丁并编译：
 
 ```sh
+brew install bun
+git clone https://github.com/LinhDangDev/agy-acp-tern.git "$HOME/.local/share/tern-bots/agy-omp"
+git -C "$HOME/.local/share/tern-bots/agy-omp" checkout 4214746a618ccb7a1976142d3edafd7838e75587
 git -C "$HOME/.local/share/tern-bots/agy-omp" apply /path/to/tern-bots/patches/agy-omp-bot-isolated.patch
-cd "$HOME/.local/share/tern-bots/agy-omp" && bun run typecheck && bun test && bun run build && bun run smoke:release
+cd "$HOME/.local/share/tern-bots/agy-omp" && bun install --ignore-scripts --frozen-lockfile && bun run typecheck && bun test && bun run build && bun run smoke:release
 ```
 
-可用 `TERN_BOT_AGY_OMP_BIN` 覆盖二进制路径，用 `TERN_BOT_AGY_RAW=1` 应急直连原 `agy-bot.mjs` 链路；若二进制缺失或不可执行，会在 stderr 告警并自动回退直连。
+非 Apple Silicon 机器（Intel Mac / Linux）产物文件名不同，可用 `TERN_BOT_AGY_OMP_BIN` 覆盖二进制路径；用 `TERN_BOT_AGY_RAW=1` 应急直连原 `agy-bot.mjs` 链路。若二进制缺失、不可执行、超时或未打隔离补丁，会在 stderr 告警并自动回退直连。新机器仍需具备原生 `agy`（已登录）、Node 22+ 与 Tern「以 ACP 聊天打开 Agent 命令」。
 
 OMP、Pi、AGY 从 Bots 启动或恢复时使用同一个 Bot 的 `feige-<名字>` 库（`bot.json` 的 `hindsightBank` 可覆盖）。Pi 1.8 和 AGY 经 Node 22+ 访问本机 Hindsight `127.0.0.1:8888`。需要认证时给启动环境设置 `TERN_BOT_HINDSIGHT_ENV`，指向含 `HINDSIGHT_API_TENANT_API_KEY` 的私有文件。不要把密钥填进 `bot.json`。召回内容会随请求交给所选模型；正常完成的问答按轮异步提交，不回填旧历史。服务不可用时继续聊天，本轮记忆可能缺失。
 
